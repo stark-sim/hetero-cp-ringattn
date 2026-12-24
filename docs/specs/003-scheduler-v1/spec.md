@@ -1,6 +1,6 @@
 # 003 scheduler-v1 — 调度器 v1：资源注册、准入模型、组生命周期与策略接口
 
-状态：active（2026-12-24 开工）
+状态：closed（2026-12-25 完成；S1-Z 汇总见 tasks.md，图记忆 evidence-scheduler-v1-s1-5-20261225 / evidence-scheduler-v1-s1-z-20261225）
 来源：`docs/specs/000-thesis-program/tasks.md` 的 M1.1–M1.4（FR-1/2/3/4/7）。
 目的：把 coordinator HTTP 服务路径从「固定 FIFO + 内联容量检查」升级为可解释、可对照、可观测的调度器 v1 控制面：
 资源注册表、P/workspace/D 显式准入模型、请求池与组生命周期状态机、可替换策略接口（FCFS / 容量贪心 / SLO-aware）。
