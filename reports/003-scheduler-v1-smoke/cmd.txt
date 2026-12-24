@@ -1,0 +1,72 @@
+# 003 scheduler-v1 / S1-5 — 两域冒烟 + G1/G2 复跑命令
+# 运行时间: 2026-12-25 01:0x–01:18 (CST, 本地)
+# 代码基线: 308980f (S1-4 控制面实现) + d48fc16 (S1-4 graph evidence)
+#   运行前工作区仅含 S1-5 自己的改动 (G2 单测 in rust/src/distributed/coordinator.rs tests,
+#   docs/CAPACITY_MODEL.md, .gitignore, scripts/run_scheduler_v1_smoke.sh,
+#   scripts/compare_logits_dir.py 纯 Python 回退)；无生产控制面/数据面逻辑改动。
+# 原始产物写入 reports/003-scheduler-v1-smoke/raw/ (已由 .gitignore 的 reports/**/raw/ 忽略)。
+
+## 0. 前置：两域环境
+#   Mac (coordinator + worker0, MPS): 100.121.35.138, 模型 /Users/stark_sim/models/qwen2-0.5b
+#   laptop (worker1, CUDA RTX 4060 Laptop 8GB): 100.96.154.1 (user stark), 模型 ~/models/Qwen2-0.5B
+#   非破坏快照 /tmp/hcp-m0.3-src：rust/target 软链共享既有 target；
+#     rust/.cargo/config.toml 已设 [env] LIBTORCH=/home/stark/libtorch, CARGO_NET_OFFLINE=true
+
+## 1. 同步 rust 源码到 laptop 快照并重建 release 二进制
+rsync -az --exclude target --exclude .git rust/ stark@100.96.154.1:/tmp/hcp-m0.3-src/rust/
+ssh stark@100.96.154.1 'bash -lc "cd /tmp/hcp-m0.3-src/rust && touch build.rs && cargo build --features tch-backend --release"'
+# 远程构建结果：Finished `release` profile ... in 13.25s (仅 3 个既有 warning)
+
+## 2. 本机 release 构建 (hcp-ringattn-rust + gen_prompt bin)
+cd /Users/stark_sim/workspace/hetero_projects/hetero-cp-ringattn/rust
+touch build.rs
+HCP_ENABLE_TORCH=1 LIBTORCH=/Users/stark_sim/libtorch \
+  DYLD_LIBRARY_PATH=/Users/stark_sim/libtorch/lib CARGO_NET_OFFLINE=true \
+  cargo build --features tch-backend --release
+# 本地构建结果：Finished `release` profile ... in 16.56s (仅 3 个既有 warning)
+
+## 3. G2 模型级 30k 准入证据 (单测, --nocapture 打印 P/D/workspace 分解)
+cd /Users/stark_sim/workspace/hetero_projects/hetero-cp-ringattn/rust
+HCP_ENABLE_TORCH=1 LIBTORCH=/Users/stark_sim/libtorch \
+  DYLD_LIBRARY_PATH=/Users/stark_sim/libtorch/lib CARGO_NET_OFFLINE=true \
+  cargo test --lib \
+  distributed::coordinator::tests::model_level_30k_qwen_prompts_fit_m03_two_domain_capacities \
+  -- --nocapture
+
+## 4. 两域冒烟 (HTTP 混合请求 + G1 CLI golden logits 对比)
+cd /Users/stark_sim/workspace/hetero_projects/hetero-cp-ringattn
+PHASE=all bash scripts/run_scheduler_v1_smoke.sh
+# 可拆分：PHASE=http / PHASE=g1
+# 关键默认 env (见脚本头部)：
+#   SCHEDULING_POLICY=capacity-greedy, ACTIVATION_RESERVE_MB=5600,
+#   SHORT_A_TOKENS=256, SHORT_B_TOKENS=64, OVERCAP_TOKENS=200000, MAX_NEW_TOKENS=3,
+#   G1_MAX_TOKENS=3
+# HTTP phase coordinator 关键参数：
+#   --distributed-role coordinator --num-domains 2 --listen-addr 0.0.0.0:29510
+#   --http-addr 0.0.0.0:18080 --scheduling-policy capacity-greedy
+#   --activation-reserve-mb 5600 --trace-jsonl raw/trace.jsonl
+# G1 two-domain coordinator 关键参数：
+#   --distributed-role coordinator --num-domains 2 --listen-addr 0.0.0.0:29520
+#   --prompt-file raw/g1_prompt.txt --max-tokens 3 --temperature 0.0 --top-p 1.0
+#   --export-logits-dir raw/g1_two_domain
+# G1 golden (单机 Mac MPS, 1 domain)：
+#   HCP_TCH_DEVICE=mps hcp-ringattn-rust --infer-model-dir /Users/stark_sim/models/qwen2-0.5b \
+#     --infer-prompt-file raw/g1_prompt.txt --infer-max-tokens 3 \
+#     --infer-temperature 0.0 --infer-top-p 1.0 --infer-num-domains 1 \
+#     --export-logits raw/g1_golden
+
+## 5. G1 logits 比较
+# 第一次运行 run_scheduler_v1_smoke.sh 时，脚本内 compare_logits_dir.py 因本机无 numpy
+# 报 ModuleNotFoundError；随后给 compare_logits_dir.py 增加纯 Python 回退并重跑以下命令：
+RAW=reports/003-scheduler-v1-smoke/raw
+python3 -m py_compile scripts/compare_logits_dir.py
+python3 scripts/compare_logits_dir.py "$RAW/g1_golden" "$RAW/g1_two_domain" --json > "$RAW/g1_compare.json"
+python3 scripts/compare_logits_dir.py "$RAW/g1_golden" "$RAW/g1_two_domain"
+
+## 6. Rust 验证 (S1-5 提交前)
+cd /Users/stark_sim/workspace/hetero_projects/hetero-cp-ringattn/rust
+HCP_ENABLE_TORCH=1 LIBTORCH=/Users/stark_sim/libtorch \
+  DYLD_LIBRARY_PATH=/Users/stark_sim/libtorch/lib CARGO_NET_OFFLINE=true cargo test --lib
+HCP_ENABLE_TORCH=1 LIBTORCH=/Users/stark_sim/libtorch \
+  DYLD_LIBRARY_PATH=/Users/stark_sim/libtorch/lib CARGO_NET_OFFLINE=true \
+  cargo check --lib --message-format short

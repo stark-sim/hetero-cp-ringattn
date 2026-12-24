@@ -4,8 +4,10 @@ reports/*
 !reports/.gitkeep
 !reports/**/
 reports/**/*.json
+reports/**/*.jsonl
 reports/**/*.log
 reports/**/*.bin
+reports/**/raw/
 __pycache__/
 *.pyc
 .DS_Store

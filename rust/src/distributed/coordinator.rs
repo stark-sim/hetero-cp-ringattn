@@ -4108,6 +4108,86 @@ mod tests {
     }
 
     #[test]
+    fn model_level_30k_qwen_prompts_fit_m03_two_domain_capacities() {
+        // G2 model-level evidence (NOT a physical 30k run): M0.3 handshake
+        // capacities (Mac 8192 MiB, laptop 6633 MiB), 1536 MiB workspace
+        // reserve, effective tickets [6656, 5097] MiB, capacity-aware split
+        // over a 30k prompt, max_tokens 20. Physical 30k is blocked by the
+        // measured Tailscale relay bandwidth (0.1-0.2 MB/s, M0.3
+        // aborted-seq4096).
+        let raw_capacity_mb = [8192u64, 6633];
+        let reserve_mb = 1536u64;
+        let tickets: Vec<u64> = raw_capacity_mb
+            .iter()
+            .map(|c| c - reserve_mb)
+            .collect();
+        assert_eq!(tickets, vec![6656, 5097]);
+        let prompt_tokens = 30_000usize;
+        let max_tokens = 20usize;
+        let chunks = plan_chunk_sizes(prompt_tokens, &None, true, &tickets, 2).unwrap();
+        assert_eq!(chunks, vec![16990, 13010]);
+
+        let scenarios = [
+            // (name, layers, num_kv_heads, head_dim), bf16 element size.
+            ("Qwen2-0.5B", 24usize, 2usize, 64usize),
+            ("Qwen2.5-7B", 28, 4, 128),
+        ];
+        for (name, layers, kv_heads, head_dim) in scenarios {
+            let geom = KvGeometry {
+                num_kv_heads: kv_heads,
+                head_dim,
+                element_size_bytes: 2,
+            };
+            let layer_caps = service_layer_capacities_sd(
+                &tickets,
+                1,
+                &chunks,
+                max_tokens,
+                layers,
+                &[],
+            )
+            .unwrap();
+            let estimate = evaluate_demand(
+                &raw_capacity_mb,
+                &[0, 0],
+                &chunks,
+                &layer_caps,
+                geom,
+                reserve_mb,
+            )
+            .unwrap_or_else(|e| panic!("{name} 30k should fit: {e}"));
+            // P = layers * chunk * bytes_per_token_per_layer; D is the frozen
+            // decode schedule share; total = P + D (independent cross-check).
+            let bptpl = estimate.bytes_per_token_per_layer;
+            assert_eq!(bptpl, 2 * kv_heads as u64 * head_dim as u64 * 2);
+            for d in 0..2 {
+                let p_expected = layers as u64 * chunks[d] as u64 * bptpl;
+                assert_eq!(estimate.p_kv_bytes_per_domain[d], p_expected);
+                assert_eq!(
+                    estimate.total_kv_bytes_per_domain[d],
+                    estimate.p_kv_bytes_per_domain[d] + estimate.d_kv_bytes_per_domain[d]
+                );
+                assert_eq!(
+                    estimate.workspace_bytes_per_domain[d],
+                    reserve_mb * 1024 * 1024
+                );
+                assert!(
+                    estimate.total_kv_bytes_per_domain[d]
+                        + estimate.workspace_bytes_per_domain[d]
+                        <= raw_capacity_mb[d] * 1024 * 1024
+                );
+            }
+            println!(
+                "[g2 model-level] {name} prompt={prompt_tokens} chunks={chunks:?} bptpl={bptpl} p_kv={:?} d_kv={:?} total_kv={:?} workspace={:?}",
+                estimate.p_kv_bytes_per_domain,
+                estimate.d_kv_bytes_per_domain,
+                estimate.total_kv_bytes_per_domain,
+                estimate.workspace_bytes_per_domain,
+            );
+        }
+    }
+
+    #[test]
     fn plan_pending_decisions_rejects_unadmittable_entries_immediately() {
         let pending = vec![
             pending_view_for_test(1, 10, 5, 0, 100),

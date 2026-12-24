@@ -73,10 +73,14 @@ budget_d = raw_capacity_mb_d * 1 MiB - workspace   （saturating 到 0，不环�
   远小于 raw `[8192, 6633]` MiB → 模型级接受。
 - **Phase3 30k Qwen2.5-3B（36 层，KV/token = 36 KiB）**：每域约 15.4k tokens →
   P ≈ 543 MB/域，与 `docs/PHASE3_KV_WALL_SCAN.md` 记录的「每域每请求 543MB」一致。
-- **Qwen2.5-7B 30k prompt 在 M0.3 两域容量上的模型级估计**：按 tickets `[6656,5097]`
-  拆分约 `[17397, 13322]` tokens → P ≈ `951.4` / `728.6` MiB；workspace 1536 MiB；
-  账本预算 `[6656, 5097]` MiB → 模型级接受（远未触顶）。**这不是 30k 物理 run 的通过
-  证明**，见 §6。
+- **Qwen2.5-7B 30k prompt 在 M0.3 两域容量上的模型级估计**：capacity-aware 按
+  tickets `[6656, 5097]` 拆分为 `[16990, 13010]` tokens（Qwen2-0.5B 同拆分）→
+  Qwen2.5-7B P = `929.14` / `711.48` MiB，D = `0.62` / `0.47` MiB，total ≈
+  `929.76` / `711.96` MiB，workspace 1536 MiB，raw 容量 `[8192, 6633]` MiB →
+  模型级接受（远未触顶）；Qwen2-0.5B 同拆分 total ≈ `199.23` / `152.56` MiB。
+  精确字节断言见单测 `model_level_30k_qwen_prompts_fit_m03_two_domain_capacities`
+  （`rust/src/distributed/coordinator.rs`）。**这不是 30k 物理 run 的通过证明**，
+  见 §6。
 
 ## 5. 重新校准步骤
 

@@ -10,22 +10,74 @@ margin of run A (the gate reference) as a noise-floor indicator.
 Usage: compare_logits_dir.py <dir_a> <dir_b> [--json]
 """
 import argparse
+import array
 import json
 import struct
 import sys
 from pathlib import Path
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # fall back to pure Python when numpy is not installed
+    np = None
 
 
-def read_logits(path: Path) -> np.ndarray:
+def read_logits(path: Path):
+    """Return an ndarray (numpy) or a list of array('f') rows (fallback)."""
     data = path.read_bytes()
     vocab, chunks = struct.unpack_from("<QQ", data, 0)
-    arr = np.frombuffer(data, dtype=np.float32, offset=16)
     expected = vocab * chunks
-    if arr.size != expected:
-        raise ValueError(f"{path}: expected {expected} floats, got {arr.size}")
-    return arr.reshape(chunks, vocab)
+    if np is not None:
+        arr = np.frombuffer(data, dtype=np.float32, offset=16)
+        if arr.size != expected:
+            raise ValueError(f"{path}: expected {expected} floats, got {arr.size}")
+        return arr.reshape(chunks, vocab)
+    floats = array.array("f")
+    floats.frombytes(data[16:16 + expected * 4])
+    if sys.byteorder != "little":
+        floats.byteswap()
+    if len(floats) != expected:
+        raise ValueError(f"{path}: expected {expected} floats, got {len(floats)}")
+    return [floats[i * vocab:(i + 1) * vocab] for i in range(chunks)]
+
+
+def compare_step(la, lb) -> dict:
+    if np is not None:
+        diff = np.abs(la - lb)
+        top2 = np.partition(la, -2)[-2:]
+        return {
+            "max_abs_diff": float(diff.max()),
+            "mean_abs_diff": float(diff.mean()),
+            "argmax_a": int(la.argmax()),
+            "argmax_b": int(lb.argmax()),
+            "argmax_equal": bool(la.argmax() == lb.argmax()),
+            "top1_top2_margin_a": float(top2[1] - top2[0]),
+        }
+    max_diff = 0.0
+    sum_diff = 0.0
+    argmax_a = 0
+    argmax_b = 0
+    best_a = second_a = float("-inf")
+    best_b = float("-inf")
+    for idx, (va, vb) in enumerate(zip(la, lb)):
+        d = abs(va - vb)
+        if d > max_diff:
+            max_diff = d
+        sum_diff += d
+        if va > best_a:
+            second_a, best_a, argmax_a = best_a, va, idx
+        elif va > second_a:
+            second_a = va
+        if vb > best_b:
+            best_b, argmax_b = vb, idx
+    return {
+        "max_abs_diff": max_diff,
+        "mean_abs_diff": sum_diff / len(la),
+        "argmax_a": argmax_a,
+        "argmax_b": argmax_b,
+        "argmax_equal": argmax_a == argmax_b,
+        "top1_top2_margin_a": best_a - second_a,
+    }
 
 
 def main() -> int:
@@ -45,30 +97,25 @@ def main() -> int:
     for fa, fb in zip(files_a, files_b):
         a = read_logits(fa)
         b = read_logits(fb)
-        if a.shape != b.shape:
-            results.append({"pair": [fa.name, fb.name], "error": f"shape mismatch {a.shape} vs {b.shape}"})
+        shape_a = (len(a), len(a[0]) if len(a) else 0)
+        shape_b = (len(b), len(b[0]) if len(b) else 0)
+        if shape_a != shape_b:
+            results.append({"pair": [fa.name, fb.name], "error": f"shape mismatch {shape_a} vs {shape_b}"})
             continue
         steps = []
-        for i in range(a.shape[0]):
+        for i in range(len(a)):
             la, lb = a[i], b[i]
-            diff = np.abs(la - lb)
-            top2 = np.partition(la, -2)[-2:]
-            steps.append({
-                "step": i,
-                "max_abs_diff": float(diff.max()),
-                "mean_abs_diff": float(diff.mean()),
-                "argmax_a": int(la.argmax()),
-                "argmax_b": int(lb.argmax()),
-                "argmax_equal": bool(la.argmax() == lb.argmax()),
-                "top1_top2_margin_a": float(top2[1] - top2[0]),
-            })
+            step = {"step": i}
+            step.update(compare_step(la, lb))
+            steps.append(step)
+        margins = [s["top1_top2_margin_a"] for s in steps]
         results.append({
             "pair": [fa.name, fb.name],
             "steps": steps,
             "all_argmax_equal": all(s["argmax_equal"] for s in steps),
             "worst_max_abs_diff": max(s["max_abs_diff"] for s in steps),
-            "min_margin_a": min(s["top1_top2_margin_a"] for s in steps),
-            "mean_margin_a": float(np.mean([s["top1_top2_margin_a"] for s in steps])),
+            "min_margin_a": min(margins),
+            "mean_margin_a": sum(margins) / len(margins),
         })
 
     if args.json:
