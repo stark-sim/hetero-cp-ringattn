@@ -2,9 +2,12 @@
 """HCP 侧 KV 导出（PD 闭环 producer）：prefill + golden decode + KV dump。
 
 产物 layout（hcp-kv-v1）：
-    <out_dir>/meta.json:        format/prompt_token_ids/seq_len/num_layers/
-                                num_kv_heads/head_dim/dtype/golden_token_ids/
-                                golden_text
+    <out_dir>/meta.json:        format/model_id/prompt_token_ids/seq_len/
+                                num_layers/num_kv_heads/head_dim/dtype/
+                                golden_token_ids/golden_text
+    model_id 派生规则见 hcp_model_identity.py（与消费端
+    hcp-vllm-plugin/hcp_vllm_plugin/model_identity.py 同一规则，
+    例 "qwen2:24:896:14:2:1000000"）。
     <out_dir>/layer_<i>.safetensors: {"kv": [seq_len, 2, num_kv_heads, head_dim]}
                                     （[:,0]=K, [:,1]=V，post-RoPE，模型 dtype）
 
@@ -22,7 +25,37 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from hcp_model_identity import model_identity_from_hf_config  # noqa: E402
 from hcp_transformers_quic_worker import TransformersBackend  # noqa: E402
+
+
+def build_meta(
+    *,
+    model_dir: str,
+    cfg,
+    prompt_token_ids,
+    seq_len: int,
+    num_layers: int,
+    num_kv_heads: int,
+    head_dim: int,
+    dtype: str,
+    golden_token_ids,
+    golden_text: str,
+) -> dict:
+    """Assemble hcp-kv-v1 meta.json (model_id from the shared rule)."""
+    return {
+        "format": "hcp-kv-v1",
+        "model_id": model_identity_from_hf_config(cfg),
+        "model_dir": os.path.abspath(model_dir),
+        "prompt_token_ids": list(prompt_token_ids),
+        "seq_len": seq_len,
+        "num_layers": num_layers,
+        "num_kv_heads": num_kv_heads,
+        "head_dim": head_dim,
+        "dtype": dtype,
+        "golden_token_ids": list(golden_token_ids),
+        "golden_text": golden_text,
+    }
 
 
 def main() -> None:
@@ -72,18 +105,18 @@ def main() -> None:
     golden_text = backend.tokenizer.decode(golden_ids)
     print(f"[pd-export] golden: {golden_text!r}", flush=True)
 
-    meta = {
-        "format": "hcp-kv-v1",
-        "model_dir": os.path.abspath(args.model_dir),
-        "prompt_token_ids": token_ids,
-        "seq_len": seq_len,
-        "num_layers": backend.num_layers,
-        "num_kv_heads": num_kv_heads,
-        "head_dim": head_dim,
-        "dtype": args.dtype,
-        "golden_token_ids": golden_ids,
-        "golden_text": golden_text,
-    }
+    meta = build_meta(
+        model_dir=args.model_dir,
+        cfg=cfg,
+        prompt_token_ids=token_ids,
+        seq_len=seq_len,
+        num_layers=backend.num_layers,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        dtype=args.dtype,
+        golden_token_ids=golden_ids,
+        golden_text=golden_text,
+    )
     with open(os.path.join(args.out_dir, "meta.json"), "w") as f:
         json.dump(meta, f)
     size_mb = sum(

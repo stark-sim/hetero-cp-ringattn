@@ -43,7 +43,8 @@
   - `ring_connector.py` 同逻辑同步处理（producer/consumer 两段）。
 - FR-105：
   - 新 helper `model_identity_from_hf_config(hf_config) -> str`：`"{model_type}:{num_hidden_layers}:{hidden_size}:{num_attention_heads}:{num_key_value_heads}:{rope_theta}"`。
-  - `hcp_pd_export.py`（主仓）写 `meta.json` 增加 `"model_id"`；
+    消费端放 `hcp_vllm_plugin/model_identity.py`，生产端放主仓 `python/hcp_model_identity.py`（两仓独立，同规则各一份，docstring 互相指向）。
+  - `hcp_pd_export.py`（主仓，`build_meta` helper）写 `meta.json` 增加 `"model_id"`；
   - `HcpFileConnector.__init__` 校验 `meta.get("model_id")` 与 vLLM `hf_config` 派生值一致，否则 `ValueError`。
   - 兼容策略：缺失 `model_id` 视为不匹配（fail-closed）。
 - 测试：纯 Python，可用 `unittest` + 轻量 stub（无需 vllm 安装）：构造 fake `hf_config`/`scheduler_output` 验证。
@@ -72,7 +73,8 @@ python3 -m unittest discover -s python/hcp_worker_sdk -p 'test_*.py' -v
 # Plugin（hcp-vllm-plugin 仓库）
 cd /Users/stark_sim/workspace/hetero_projects/hcp-vllm-plugin
 python3 -m py_compile hcp_vllm_plugin/*.py
-python3 -m unittest discover -p 'test_*.py' -v
+python3 -m unittest discover -s tests -p 'test_*.py' -v
+# 注：-s tests 避开 discover 预先 import hcp_vllm_plugin 包（无 vllm 环境下需测试先装 stub）
 ```
 
 ## 3. 风险与回退

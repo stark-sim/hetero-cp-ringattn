@@ -22,11 +22,11 @@
 
 ## G0-C vLLM 连接器（FR-104/105，插件仓 `hcp-vllm-plugin/`）
 
-- [ ] **G0-C1** `file_connector.py`：`build_connector_meta` 覆盖 resumed/cached 请求、只清除已发出的加载项。
+- [x] **G0-C1** `file_connector.py`：`build_connector_meta` 覆盖 resumed/cached 请求、只清除已发出的加载项。
   - DoD：fake SchedulerOutput 单测三例（new / resumed / 保留未发出）。
-- [ ] **G0-C2** `ring_connector.py` 同步同类元数据逻辑。
+- [x] **G0-C2** `ring_connector.py` 同步同类元数据逻辑。
   - DoD：对应单测或走查记录。
-- [ ] **G0-C3** `model_id` 身份字段：`hcp_pd_export.py` 生产 + `file_connector.py` 校验（缺失即错）。
+- [x] **G0-C3** `model_id` 身份字段：`hcp_pd_export.py` 生产 + `file_connector.py` 校验（缺失即错）。
   - DoD：一致/篡改/缺失三例单测通过；派生规则写入文档（file_connector 顶部 docstring）。
 
 ## G0-D 其他（FR-106/107）
