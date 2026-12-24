@@ -14,6 +14,7 @@
 
 pub mod protocol;
 pub mod coordinator;
+pub mod registry;
 pub mod scheduler;
 pub mod transport;
 

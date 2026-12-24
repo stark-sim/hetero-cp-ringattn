@@ -16,6 +16,12 @@ HCP Worker SDK — Python 版
 """
 
 from .types import KvBlock, WorkerCommand, WorkerResponse, WorkerHandshake
+from .handshake import (
+    HANDSHAKE_V2_MAGIC,
+    decode_handshake_any,
+    decode_handshake_v2,
+    encode_handshake_v2,
+)
 from .backend import HcpWorkerBackend
 from .transport import KvTransport, TcpKvTransport, NoOpKvTransport, LinkedMockKvTransport
 from .server import HcpWorkerServer
@@ -25,6 +31,10 @@ __all__ = [
     "WorkerCommand",
     "WorkerResponse",
     "WorkerHandshake",
+    "HANDSHAKE_V2_MAGIC",
+    "decode_handshake_any",
+    "decode_handshake_v2",
+    "encode_handshake_v2",
     "HcpWorkerBackend",
     "KvTransport",
     "TcpKvTransport",

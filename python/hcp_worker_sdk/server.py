@@ -221,7 +221,10 @@ class HcpWorkerServer:
 
     def _send_handshake(self, handshake: WorkerHandshake) -> None:
         assert self.coord_sock is not None
-        self.coord_sock.sendall(handshake.to_bytes())
+        from .handshake import encode_from_env
+
+        data, _version = encode_from_env(handshake.domain_id, handshake.capacity_mb)
+        self.coord_sock.sendall(data)
 
     def _recv_command(self) -> WorkerCommand:
         assert self.coord_sock is not None

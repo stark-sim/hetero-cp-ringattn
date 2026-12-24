@@ -3,6 +3,7 @@
 //! Defines messages exchanged between coordinator and workers,
 //! plus frame I/O helpers (length-prefixed bytes over TcpStream or QUIC streams).
 
+use crate::distributed::registry::WorkerCapabilities;
 use quinn::{RecvStream, SendStream};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -321,6 +322,93 @@ impl WorkerHandshake {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Handshake v2 (capability report, backwards compatible with v1)
+// ---------------------------------------------------------------------------
+
+/// Magic prefix identifying a handshake-v2 frame (003 FR-301).
+pub const HANDSHAKE_V2_MAGIC: [u8; 8] = *b"HCPCAPS2";
+/// Fixed size of the handshake-v2 prefix (magic + payload_len + reserved).
+pub const HANDSHAKE_V2_PREFIX_SIZE: usize = 16;
+/// Upper bound on the JSON payload that follows the v2 prefix.
+pub const MAX_HANDSHAKE_V2_PAYLOAD: usize = 4096;
+
+/// Decoded handshake: either the legacy 16-byte form or a v2 capability report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandshakePayload {
+    Legacy { domain_id: u64, capacity_mb: u64 },
+    Capabilities(WorkerCapabilities),
+}
+
+impl HandshakePayload {
+    /// Normalize either form into `WorkerCapabilities` (legacy fields become
+    /// `unknown` backend/link hints).
+    pub fn into_capabilities(self) -> WorkerCapabilities {
+        match self {
+            Self::Legacy {
+                domain_id,
+                capacity_mb,
+            } => WorkerCapabilities {
+                domain_id,
+                capacity_mb,
+                backend: crate::distributed::registry::WorkerBackendKind::Unknown,
+                link_hint: crate::distributed::registry::LinkHint::Unknown,
+            },
+            Self::Capabilities(caps) => caps,
+        }
+    }
+}
+
+/// Encode a `WorkerCapabilities` handshake-v2 frame:
+/// `magic(8) + payload_len(u32 LE) + reserved(4, zero) + UTF-8 JSON`.
+pub fn encode_handshake_v2(caps: &WorkerCapabilities) -> Vec<u8> {
+    let payload = serde_json::to_vec(caps).expect("WorkerCapabilities JSON cannot fail");
+    assert!(
+        !payload.is_empty() && payload.len() <= MAX_HANDSHAKE_V2_PAYLOAD,
+        "handshake v2 payload length {} out of range",
+        payload.len()
+    );
+    let mut out = Vec::with_capacity(HANDSHAKE_V2_PREFIX_SIZE + payload.len());
+    out.extend_from_slice(&HANDSHAKE_V2_MAGIC);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&[0u8; 4]);
+    out.extend_from_slice(&payload);
+    out
+}
+
+/// Parse the 16-byte handshake prefix and, when it is a v2 frame, pull the
+/// JSON payload through `read_payload`. Fail-closed on every malformed input.
+///
+/// A legacy worker whose `domain_id` bytes collide with `HANDSHAKE_V2_MAGIC`
+/// is indistinguishable from a v2 frame and is rejected (magic collision).
+pub fn parse_handshake_prefix(
+    prefix: [u8; WorkerHandshake::SIZE],
+    read_payload: &mut dyn FnMut(&mut [u8]) -> Result<(), String>,
+) -> Result<HandshakePayload, String> {
+    if prefix[0..8] == HANDSHAKE_V2_MAGIC {
+        let payload_len = u32::from_le_bytes(prefix[8..12].try_into().unwrap()) as usize;
+        if prefix[12..16] != [0u8; 4] {
+            return Err("handshake v2 reserved bytes must be zero".to_string());
+        }
+        if payload_len == 0 || payload_len > MAX_HANDSHAKE_V2_PAYLOAD {
+            return Err(format!(
+                "handshake v2 payload length {payload_len} out of range (1..={MAX_HANDSHAKE_V2_PAYLOAD})"
+            ));
+        }
+        let mut payload = vec![0u8; payload_len];
+        read_payload(&mut payload)?;
+        let caps: WorkerCapabilities = serde_json::from_slice(&payload)
+            .map_err(|e| format!("handshake v2 payload is not valid WorkerCapabilities JSON: {e}"))?;
+        Ok(HandshakePayload::Capabilities(caps))
+    } else {
+        let legacy = WorkerHandshake::from_bytes(&prefix);
+        Ok(HandshakePayload::Legacy {
+            domain_id: legacy.domain_id,
+            capacity_mb: legacy.capacity_mb,
+        })
+    }
+}
+
 /// Write a handshake to a stream.
 #[allow(dead_code)]
 pub fn write_handshake(stream: &mut TcpStream, handshake: &WorkerHandshake) -> Result<(), String> {
@@ -489,6 +577,42 @@ pub fn read_handshake_quic(recv: &mut RecvStream, rt: &Handle) -> Result<WorkerH
             .map_err(|e| format!("read_handshake_quic failed: {e}"))
     })?;
     Ok(WorkerHandshake::from_bytes(&buf))
+}
+
+/// Write a handshake-v2 capability report to a QUIC send stream.
+pub fn write_handshake_quic_v2(
+    send: &mut SendStream,
+    caps: &WorkerCapabilities,
+    rt: &Handle,
+) -> Result<(), String> {
+    let bytes = encode_handshake_v2(caps);
+    rt.block_on(async {
+        send.write_all(&bytes)
+            .await
+            .map_err(|e| format!("write_handshake_quic_v2 failed: {e}"))
+    })
+}
+
+/// Read a v1-or-v2 handshake from a QUIC recv stream. Reads the 16-byte prefix
+/// first and only pulls the JSON payload when the v2 magic matches.
+pub fn read_handshake_quic_payload(
+    recv: &mut RecvStream,
+    rt: &Handle,
+) -> Result<HandshakePayload, String> {
+    let mut prefix = [0u8; WorkerHandshake::SIZE];
+    rt.block_on(async {
+        crate::distributed::transport::quic::read_exact(recv, &mut prefix)
+            .await
+            .map_err(|e| format!("read_handshake_quic_payload prefix failed: {e}"))
+    })?;
+    let mut read_payload = |buf: &mut [u8]| -> Result<(), String> {
+        rt.block_on(async {
+            crate::distributed::transport::quic::read_exact(recv, buf)
+                .await
+                .map_err(|e| format!("read_handshake_quic_payload payload failed: {e}"))
+        })
+    };
+    parse_handshake_prefix(prefix, &mut read_payload)
 }
 
 /// Connect to an address with retry.
@@ -759,5 +883,129 @@ mod tests {
         assert_eq!(p.len(), 2);
         assert_eq!(p[0], (0, vec![1, 2, 3], vec![9, 8]));
         assert_eq!(p[1], (1, vec![4, 5], vec![7, 6]));
+    }
+
+    // --- handshake v2 (003 FR-301) ---
+
+    fn v2_caps() -> WorkerCapabilities {
+        use crate::distributed::registry::{LinkHint, WorkerBackendKind};
+        WorkerCapabilities {
+            domain_id: 1,
+            capacity_mb: 6633,
+            backend: WorkerBackendKind::Cuda,
+            link_hint: LinkHint::Tailscale,
+        }
+    }
+
+    fn parse_v2_bytes(bytes: &[u8]) -> Result<HandshakePayload, String> {
+        let prefix: [u8; 16] = bytes[0..16].try_into().unwrap();
+        let payload = &bytes[16..];
+        let mut cursor = 0usize;
+        let mut read_payload = |buf: &mut [u8]| -> Result<(), String> {
+            if cursor + buf.len() > payload.len() {
+                return Err("truncated payload".to_string());
+            }
+            buf.copy_from_slice(&payload[cursor..cursor + buf.len()]);
+            cursor += buf.len();
+            Ok(())
+        };
+        parse_handshake_prefix(prefix, &mut read_payload)
+    }
+
+    #[test]
+    fn handshake_v2_layout_and_roundtrip() {
+        let caps = v2_caps();
+        let bytes = encode_handshake_v2(&caps);
+        assert_eq!(&bytes[0..8], b"HCPCAPS2");
+        let payload_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        assert_eq!(payload_len, bytes.len() - 16);
+        assert_eq!(&bytes[12..16], &[0, 0, 0, 0]);
+        let json: serde_json::Value = serde_json::from_slice(&bytes[16..]).unwrap();
+        assert_eq!(json["domain_id"], 1);
+        assert_eq!(json["capacity_mb"], 6633);
+        assert_eq!(json["backend"], "cuda");
+        assert_eq!(json["link_hint"], "tailscale");
+
+        let parsed = parse_v2_bytes(&bytes).unwrap();
+        assert_eq!(parsed, HandshakePayload::Capabilities(caps.clone()));
+        assert_eq!(parsed.into_capabilities(), caps);
+    }
+
+    #[test]
+    fn handshake_v1_prefix_parses_as_legacy_without_reading_payload() {
+        let legacy = WorkerHandshake {
+            domain_id: 1,
+            capacity_mb: 8192,
+        };
+        let prefix = legacy.to_bytes();
+        let mut called = false;
+        let mut read_payload = |_: &mut [u8]| -> Result<(), String> {
+            called = true;
+            Ok(())
+        };
+        let parsed = parse_handshake_prefix(prefix, &mut read_payload).unwrap();
+        assert!(!called, "legacy handshake must not read a v2 payload");
+        assert_eq!(
+            parsed,
+            HandshakePayload::Legacy {
+                domain_id: 1,
+                capacity_mb: 8192,
+            }
+        );
+        let caps = parsed.into_capabilities();
+        use crate::distributed::registry::{LinkHint, WorkerBackendKind};
+        assert_eq!(caps.backend, WorkerBackendKind::Unknown);
+        assert_eq!(caps.link_hint, LinkHint::Unknown);
+    }
+
+    #[test]
+    fn handshake_v2_rejects_malformed_frames() {
+        let caps = v2_caps();
+        let good = encode_handshake_v2(&caps);
+
+        // Payload read failure (truncated stream) propagates.
+        let err = parse_v2_bytes(&good[..good.len() - 3]).unwrap_err();
+        assert!(err.contains("truncated payload"), "unexpected: {err}");
+
+        // Non-zero reserved bytes.
+        let mut reserved = good.clone();
+        reserved[13] = 1;
+        let err = parse_v2_bytes(&reserved).unwrap_err();
+        assert!(err.contains("reserved"), "unexpected: {err}");
+
+        // Zero-length payload.
+        let mut zero_len = good.clone();
+        zero_len[8..12].copy_from_slice(&0u32.to_le_bytes());
+        let err = parse_v2_bytes(&zero_len).unwrap_err();
+        assert!(err.contains("out of range"), "unexpected: {err}");
+
+        // Oversized payload length.
+        let mut oversize = good.clone();
+        oversize[8..12].copy_from_slice(&(MAX_HANDSHAKE_V2_PAYLOAD as u32 + 1).to_le_bytes());
+        let err = parse_v2_bytes(&oversize).unwrap_err();
+        assert!(err.contains("out of range"), "unexpected: {err}");
+
+        // Invalid JSON payload.
+        let bad_json = b"not-json";
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&HANDSHAKE_V2_MAGIC);
+        frame.extend_from_slice(&(bad_json.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&[0u8; 4]);
+        frame.extend_from_slice(bad_json);
+        let err = parse_v2_bytes(&frame).unwrap_err();
+        assert!(err.contains("not valid WorkerCapabilities JSON"), "unexpected: {err}");
+
+        // Legacy domain_id whose LE bytes collide with the v2 magic is rejected
+        // (fail-closed magic collision).
+        let colliding_domain = u64::from_le_bytes(HANDSHAKE_V2_MAGIC);
+        let legacy = WorkerHandshake {
+            domain_id: colliding_domain,
+            capacity_mb: 8192,
+        };
+        let mut never_read = |_: &mut [u8]| -> Result<(), String> {
+            panic!("colliding legacy handshake must be rejected before payload read");
+        };
+        let err = parse_handshake_prefix(legacy.to_bytes(), &mut never_read).unwrap_err();
+        assert!(err.contains("out of range"), "unexpected: {err}");
     }
 }

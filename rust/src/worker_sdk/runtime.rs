@@ -10,9 +10,10 @@
 //! 模型计算层通过 `WorkerBackend` trait 解耦，默认实现为 `TchWorkerBackend`。
 
 use crate::distributed::protocol::{
-    recv_command_quic, send_response_quic, write_handshake_quic, WorkerCommand, WorkerHandshake,
-    WorkerResponse,
+    recv_command_quic, send_response_quic, write_handshake_quic, write_handshake_quic_v2,
+    WorkerCommand, WorkerHandshake, WorkerResponse,
 };
+use crate::distributed::registry::{LinkHint, WorkerBackendKind, WorkerCapabilities};
 use crate::model::transport::KvTransport;
 use crate::worker_sdk::backend::WorkerBackend;
 #[cfg(feature = "nixl-backend")]
@@ -22,6 +23,19 @@ use crate::model::transport::block_transport::{BlockDesc, KvBlockTransport as Bl
 use quinn::{RecvStream, SendStream};
 use std::net::SocketAddr;
 use tokio::runtime::Runtime;
+
+/// Resolve the backend kind reported in handshake v2: `HCP_BACKEND_HINT`
+/// (e.g. `rocm` on a CUDA-build HIP box) overrides the device-derived kind
+/// when it names a known backend; unknown/absent hints fall back to the device.
+fn resolve_backend_kind(device: tch::Device) -> WorkerBackendKind {
+    if let Ok(hint) = std::env::var("HCP_BACKEND_HINT") {
+        let parsed = WorkerBackendKind::from_str_lossy(&hint);
+        if parsed != WorkerBackendKind::Unknown {
+            return parsed;
+        }
+    }
+    WorkerBackendKind::from_device(device)
+}
 
 /// HCP Worker 协议运行时。
 ///
@@ -94,16 +108,37 @@ impl WorkerRuntime {
         backend.setup_kv_transports(kv_transports);
         println!("[worker {domain_id}] distributed domain setup complete");
 
-        // 发送 handshake
+        // 发送 handshake（默认 v2 能力报告；HCP_HANDSHAKE_LEGACY=1 回退 16 字节 v1）
         let capacity_mb = backend.capacity_mb();
-        println!("[worker {domain_id}] capacity: {capacity_mb} MB");
-        let handshake = WorkerHandshake {
-            domain_id: domain_id as u64,
-            capacity_mb,
-        };
-        write_handshake_quic(&mut coord_send, &handshake, rt.handle())
-            .map_err(|e| format!("handshake write failed: {e}"))?;
-        println!("[worker {domain_id}] handshake sent to coordinator");
+        let backend_kind = resolve_backend_kind(backend.device());
+        let link_hint = LinkHint::from_str_lossy(&std::env::var("HCP_LINK_HINT").unwrap_or_default());
+        println!(
+            "[worker {domain_id}] capacity: {capacity_mb} MB, backend={}, link={}",
+            backend_kind.as_str(),
+            link_hint.as_str()
+        );
+        let legacy_handshake = std::env::var("HCP_HANDSHAKE_LEGACY")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        if legacy_handshake {
+            let handshake = WorkerHandshake {
+                domain_id: domain_id as u64,
+                capacity_mb,
+            };
+            write_handshake_quic(&mut coord_send, &handshake, rt.handle())
+                .map_err(|e| format!("handshake write failed: {e}"))?;
+            println!("[worker {domain_id}] handshake v1 (legacy) sent to coordinator");
+        } else {
+            let caps = WorkerCapabilities {
+                domain_id: domain_id as u64,
+                capacity_mb,
+                backend: backend_kind,
+                link_hint,
+            };
+            write_handshake_quic_v2(&mut coord_send, &caps, rt.handle())
+                .map_err(|e| format!("handshake v2 write failed: {e}"))?;
+            println!("[worker {domain_id}] handshake v2 sent to coordinator");
+        }
 
         // S3b: create the NIXL block transport and register a small host block
         // so its metadata can be exchanged over the coordinator control plane.

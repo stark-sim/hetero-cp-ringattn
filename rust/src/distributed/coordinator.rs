@@ -16,6 +16,7 @@ use crate::distributed::protocol::{
     recv_response_quic, send_command_quic, validate_stationary_continuation, WorkerCommand,
     WorkerResponse,
 };
+use crate::distributed::registry::WorkerRegistry;
 use crate::distributed::scheduler::{ActiveRequest, BatchScheduler};
 use crate::model::attention::strategy::{
     build_assignment, build_domain_positions, RingSchedulingStrategy,
@@ -2395,7 +2396,11 @@ pub fn run() {
         args.listen_addr
     );
 
-    let mut worker_handshakes: Vec<(usize, u64, quinn::SendStream, quinn::RecvStream)> =
+    let mut worker_handshakes: Vec<(u64, quinn::SendStream, quinn::RecvStream)> =
+        Vec::with_capacity(args.num_domains);
+    // 003 FR-301: workers speak handshake v2 (capability report) or legacy v1;
+    // both normalize into WorkerCapabilities and feed the single registry.
+    let mut worker_capabilities: Vec<crate::distributed::registry::WorkerCapabilities> =
         Vec::with_capacity(args.num_domains);
     for i in 0..args.num_domains {
         let (send, mut recv) = rt
@@ -2424,20 +2429,27 @@ pub fn run() {
             })
             .unwrap_or_else(|e| panic!("accept worker {i} failed: {e}"));
 
-        let handshake = crate::distributed::protocol::read_handshake_quic(&mut recv, rt.handle())
-            .expect("handshake read failed");
+        let payload = crate::distributed::protocol::read_handshake_quic_payload(
+            &mut recv,
+            rt.handle(),
+        )
+        .expect("handshake read failed");
+        let caps = payload.into_capabilities();
         println!(
-            "[coordinator] worker {} connected (accept order {i}), capacity={} MB",
-            handshake.domain_id, handshake.capacity_mb
+            "[coordinator] worker {} connected (accept order {i}), capacity={} MB, backend={}, link={}",
+            caps.domain_id,
+            caps.capacity_mb,
+            caps.backend.as_str(),
+            caps.link_hint.as_str()
         );
-        worker_handshakes.push((
-            handshake.domain_id as usize,
-            handshake.capacity_mb,
-            send,
-            recv,
-        ));
+        worker_handshakes.push((caps.domain_id, send, recv));
+        worker_capabilities.push(caps);
     }
-    worker_handshakes.sort_by_key(|(domain_id, _, _, _)| *domain_id);
+    // The registry is the single source of worker capacity (sorted, dedup-checked,
+    // empty-rejected). Never fall back to per-handshake bookkeeping downstream.
+    let registry = WorkerRegistry::from_capabilities(worker_capabilities)
+        .unwrap_or_else(|e| panic!("invalid worker registry: {e}"));
+    println!("[coordinator] worker registry: {}", registry.summary_line());
     // Subtract the per-domain activation reserve at the single source so that
     // EVERY downstream accounting path (KV admission ledger, capacity-aware
     // sharding, continuation tickets) sees reserve-adjusted capacities.
@@ -2445,17 +2457,25 @@ pub fn run() {
     // activation workspace — without the reserve, accepted load OOMs the
     // worker before the KV budget is reached (phase3-10 wall-scan evidence:
     // pearl OOM at mc=16 with 30k prompts despite all 60 requests admitted).
-    let worker_capacities: Vec<u64> = worker_handshakes
-        .iter()
-        .map(|(_, cap, _, _)| cap.saturating_sub(args.activation_reserve_mb))
-        .collect();
+    let worker_capacities: Vec<u64> = registry.effective_capacities_mb(args.activation_reserve_mb);
     println!(
         "[coordinator] worker capacities after {} MiB activation reserve: {:?} MiB",
         args.activation_reserve_mb, worker_capacities
     );
-    let worker_streams: Vec<(quinn::SendStream, quinn::RecvStream)> = worker_handshakes
+    // Order worker streams by domain_id (same order as the registry).
+    let mut streams_by_domain: HashMap<u64, (quinn::SendStream, quinn::RecvStream)> =
+        worker_handshakes
+            .into_iter()
+            .map(|(domain_id, send, recv)| (domain_id, (send, recv)))
+            .collect();
+    let worker_streams: Vec<(quinn::SendStream, quinn::RecvStream)> = registry
+        .domains()
         .into_iter()
-        .map(|(_, _, send, recv)| (send, recv))
+        .map(|domain_id| {
+            streams_by_domain
+                .remove(&domain_id)
+                .unwrap_or_else(|| panic!("missing stream for registered domain {domain_id}"))
+        })
         .collect();
 
     // Wrap worker_streams in Arc<Mutex> for shared access between concurrent requests.
@@ -2612,6 +2632,8 @@ pub fn run() {
         model_name: "qwen2-0.5b".to_string(), // TODO: derive from config
         queued_counter: queued_counter.clone(),
         active_counter: active_counter.clone(),
+        workers: Arc::new(registry.workers().to_vec()),
+        activation_reserve_mb: args.activation_reserve_mb,
     };
 
     let http_addr = args.http_addr.clone();

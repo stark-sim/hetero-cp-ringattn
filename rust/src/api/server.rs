@@ -19,7 +19,9 @@ use tower_http::cors::CorsLayer;
 use crate::api::types::{
     CompletionChoice, CompletionRequest, CompletionResponse, CompletionStreamChoice,
     CompletionStreamResponse, HealthResponse, InferenceJob, MetricsResponse, StreamChunk, Usage,
+    WorkerInfo,
 };
+use crate::distributed::registry::WorkerCapabilities;
 
 /// Shared state between HTTP handlers and the coordinator.
 #[derive(Clone)]
@@ -33,6 +35,11 @@ pub struct ApiState {
     pub model_name: String,
     pub queued_counter: Arc<AtomicU64>,
     pub active_counter: Arc<AtomicU64>,
+    /// Registered worker capabilities (domain-ordered) served by `GET /workers`.
+    pub workers: Arc<Vec<WorkerCapabilities>>,
+    /// Per-domain activation workspace reserve in MiB used to derive
+    /// `effective_capacity_mb` in `/workers`.
+    pub activation_reserve_mb: u64,
 }
 
 /// Build the axum router.
@@ -41,6 +48,7 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/v1/completions", post(completions_handler))
         .route("/health", get(health_handler))
         .route("/metrics", get(metrics_handler))
+        .route("/workers", get(workers_handler))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -198,6 +206,16 @@ async fn metrics_handler(State(state): State<ApiState>) -> Json<MetricsResponse>
     })
 }
 
+/// `GET /workers`
+async fn workers_handler(State(state): State<ApiState>) -> Json<Vec<WorkerInfo>> {
+    let workers = state
+        .workers
+        .iter()
+        .map(|caps| WorkerInfo::from_capabilities(caps, state.activation_reserve_mb))
+        .collect();
+    Json(workers)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,6 +239,8 @@ mod tests {
                 model_name: "qwen-test".to_string(),
                 queued_counter: Arc::new(AtomicU64::new(0)),
                 active_counter: Arc::new(AtomicU64::new(0)),
+                workers: Arc::new(Vec::new()),
+                activation_reserve_mb: 1536,
             },
             job_rx,
         )
@@ -434,5 +454,69 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         coordinator.await.unwrap();
         assert_eq!(state.failed_counter.load(Ordering::SeqCst), 0);
+    }
+
+    fn workers_request() -> Request<Body> {
+        Request::builder()
+            .method("GET")
+            .uri("/workers")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn workers_endpoint_returns_empty_snapshot_for_empty_registry() {
+        let (state, _jobs) = test_state();
+        let response = build_router(state).oneshot(workers_request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json, serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn workers_endpoint_lists_capabilities_with_effective_capacity() {
+        use crate::distributed::registry::{LinkHint, WorkerBackendKind};
+        let (mut state, _jobs) = test_state();
+        state.workers = Arc::new(vec![
+            WorkerCapabilities {
+                domain_id: 0,
+                capacity_mb: 8192,
+                backend: WorkerBackendKind::Mps,
+                link_hint: LinkHint::Loopback,
+            },
+            WorkerCapabilities {
+                domain_id: 1,
+                capacity_mb: 6633,
+                backend: WorkerBackendKind::Cuda,
+                link_hint: LinkHint::Tailscale,
+            },
+        ]);
+        let response = build_router(state).oneshot(workers_request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let workers = json.as_array().expect("/workers must return a JSON array");
+        assert_eq!(workers.len(), 2);
+        assert_eq!(
+            workers[0],
+            serde_json::json!({
+                "domain_id": 0,
+                "capacity_mb": 8192,
+                "effective_capacity_mb": 6656,
+                "backend": "mps",
+                "link_hint": "loopback"
+            })
+        );
+        assert_eq!(
+            workers[1],
+            serde_json::json!({
+                "domain_id": 1,
+                "capacity_mb": 6633,
+                "effective_capacity_mb": 5097,
+                "backend": "cuda",
+                "link_hint": "tailscale"
+            })
+        );
     }
 }

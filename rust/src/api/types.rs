@@ -102,6 +102,37 @@ pub struct MetricsResponse {
     pub active_requests: u64,
 }
 
+/// Snapshot of one registered worker served by `GET /workers` (003 FR-301).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkerInfo {
+    pub domain_id: u64,
+    pub capacity_mb: u64,
+    pub effective_capacity_mb: u64,
+    pub backend: String,
+    pub link_hint: String,
+}
+
+impl WorkerInfo {
+    /// Project registry capabilities into the `/workers` response shape,
+    /// deriving `effective_capacity_mb` with the same reserve rule the
+    /// coordinator uses for admission (`u64::MAX` sentinel preserved).
+    pub fn from_capabilities(
+        caps: &crate::distributed::registry::WorkerCapabilities,
+        reserve_mb: u64,
+    ) -> Self {
+        Self {
+            domain_id: caps.domain_id,
+            capacity_mb: caps.capacity_mb,
+            effective_capacity_mb: crate::distributed::registry::effective_capacity_mb(
+                caps.capacity_mb,
+                reserve_mb,
+            ),
+            backend: caps.backend.as_str().to_string(),
+            link_hint: caps.link_hint.as_str().to_string(),
+        }
+    }
+}
+
 /// A chunk of streaming inference output.
 pub struct StreamChunk {
     /// Text delta for this chunk (only newly generated text).

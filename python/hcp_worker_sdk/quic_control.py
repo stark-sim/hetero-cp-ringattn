@@ -11,9 +11,10 @@ Protocol (matches Rust distributed_protocol):
 """
 
 import asyncio
+import os
 import ssl
 import struct
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from aioquic.asyncio.client import connect
 from aioquic.quic.configuration import QuicConfiguration
@@ -23,6 +24,14 @@ from .bincode import (
     encode_response, decode_response,
     encode_handshake, decode_handshake,
 )
+from .handshake import (
+    HANDSHAKE_V2_PREFIX_SIZE, decode_handshake_any, decode_handshake_v2,
+    decode_handshake_legacy, encode_handshake_v2, is_handshake_v2, parse_v2_prefix,
+)
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "") in ("1", "true", "TRUE", "yes")
 
 
 class QuicControlClient:
@@ -72,17 +81,48 @@ class QuicControlClient:
             await self._conn_ctx.__aexit__(None, None, None)
         print("[quic client] connection closed")
 
-    async def send_handshake(self, domain_id: int, capacity_mb: int) -> None:
-        """Send 16-byte handshake."""
-        data = encode_handshake(domain_id, capacity_mb)
+    async def send_handshake(
+        self,
+        domain_id: int,
+        capacity_mb: int,
+        backend: Optional[str] = None,
+        link_hint: Optional[str] = None,
+    ) -> None:
+        """Send the handshake.
+
+        Legacy 16-byte v1 by default; handshake v2 (capability report) when
+        ``backend``/``link_hint`` is passed explicitly or when the
+        ``HCP_HANDSHAKE_V2=1`` environment toggle is set (hints default from
+        ``HCP_BACKEND_HINT`` / ``HCP_LINK_HINT``).
+        """
+        use_v2 = backend is not None or link_hint is not None or _env_flag("HCP_HANDSHAKE_V2")
+        if use_v2:
+            backend = backend if backend is not None else os.environ.get("HCP_BACKEND_HINT", "unknown")
+            link_hint = link_hint if link_hint is not None else os.environ.get("HCP_LINK_HINT", "unknown")
+            data = encode_handshake_v2(domain_id, capacity_mb, backend, link_hint)
+            version = "v2"
+        else:
+            data = encode_handshake(domain_id, capacity_mb)
+            version = "v1"
         self.writer.write(data)
         await self.writer.drain()
-        print(f"[quic client] handshake sent: domain_id={domain_id}, capacity_mb={capacity_mb}")
+        print(
+            f"[quic client] handshake {version} sent: domain_id={domain_id}, "
+            f"capacity_mb={capacity_mb}"
+        )
 
-    async def recv_handshake(self) -> Tuple[int, int]:
-        """Receive 16-byte handshake (for coordinator mode)."""
-        data = await self._read_exact(16)
-        return decode_handshake(data)
+    async def recv_handshake(self) -> Dict[str, Any]:
+        """Receive a v1 or v2 handshake (for coordinator mode).
+
+        Returns a normalized dict with domain_id / capacity_mb / backend /
+        link_hint (legacy v1 yields backend=link_hint="unknown").
+        """
+        prefix = await self._read_exact(16)
+        if is_handshake_v2(prefix):
+            payload_len = parse_v2_prefix(prefix)
+            payload = await self._read_exact(payload_len)
+            return decode_handshake_v2(prefix + payload)
+        return decode_handshake_legacy(prefix)
 
     async def send_command(self, kind: str, **kwargs) -> None:
         """Send a length-prefixed bincode command."""
