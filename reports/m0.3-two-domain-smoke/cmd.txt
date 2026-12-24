@@ -1,0 +1,29 @@
+# M0.3 two-domain smoke — exact command and environment (2026-12-24, repo HEAD 32701c9)
+# Run from: /Users/stark_sim/workspace/hetero_projects/hetero-cp-ringattn
+
+export LIBTORCH=/Users/stark_sim/libtorch
+export DYLD_LIBRARY_PATH=/Users/stark_sim/libtorch/lib:${DYLD_LIBRARY_PATH:-}
+export CARGO_NET_OFFLINE=true
+
+GPU_HOST=100.96.154.1 \
+GPU_USER=stark \
+GPU_REPO_DIR=/tmp/hcp-m0.3-src \
+GPU_ADDR=100.96.154.1 \
+MAC_ADDR=100.121.35.138 \
+RUN_ID=m0.3-two-domain-smoke \
+MODEL_DIR=/Users/stark_sim/models/qwen2-0.5b \
+SEQ_LEN=256 \
+MAX_NEW_TOKENS=3 \
+bash scripts/run_cross_node_2domain_smoke.sh \
+  > reports/m0.3-two-domain-smoke/driver.log 2>&1
+
+# --- laptop (100.96.154.1) source prep (non-destructive; main worktree untouched) ---
+# laptop ~/hetero-cp-ringattn was at old commit 717a8e0 with local modifications, so
+# latest pushed source (32701c9) was rsync'ed to /tmp/hcp-m0.3-src instead of pulling:
+#   rsync -a --exclude target --exclude 'reports/*' rust/{src,build.rs,Cargo.toml,Cargo.lock,tests,examples} \
+#     stark@100.96.154.1:/tmp/hcp-m0.3-src/rust/
+#   rsync -a src include stark@100.96.154.1:/tmp/hcp-m0.3-src/
+#   ln -sfn /home/stark/hetero-cp-ringattn/rust/target /tmp/hcp-m0.3-src/rust/target
+#   rust/.cargo/config.toml: [env] LIBTORCH="/home/stark/libtorch", CARGO_NET_OFFLINE="true"
+#   git init + local bare origin /tmp/hcp-m0.3-origin.git (so script's `git pull --ff-only` is a no-op)
+#   remote build: LIBTORCH=/home/stark/libtorch cargo build --features tch-backend --release  (11.8s incremental)

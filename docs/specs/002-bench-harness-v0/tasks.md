@@ -15,8 +15,9 @@
 
 ## M0.3 两域冒烟记录
 
-- [ ] **B0-5** 两域最小复现（FR-207）：执行或记录阻塞，产物落 `reports/m0.3-two-domain-smoke/`。
+- [x] **B0-5** 两域最小复现（FR-207）：执行或记录阻塞，产物落 `reports/m0.3-two-domain-smoke/`。
   - DoD：`summary.md` 记录命令/commit/结果或阻塞原因；不伪造成功。
+  - 结果：通过（Mac MPS + laptop 4060 CUDA，`SEQ_LEN=256`/3 decode，script rc=0；4096 首跑过慢中止归档 `aborted-seq4096/`）。
 
 ## 收尾
 
