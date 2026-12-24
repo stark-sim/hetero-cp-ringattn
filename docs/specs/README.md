@@ -1,0 +1,38 @@
+# SDD（Spec-Driven Development）工作约定
+
+本目录承载硕士毕设「异构生态调度系统」的规格驱动开发文档。
+代码仓库：`hetero-cp-ringattn`（主仓；图记忆在 `graph-memory/`，总工作区图在上级 `graph-memory/`）。
+
+## 流程
+
+1. **spec**：先写清楚要解决什么、给谁用、可验收的功能需求（FR）与非目标。没有验收标准的条目不许进入 tasks。
+2. **plan**：技术方案、改动点（文件/模块）、测试与验证命令、风险与回退。
+3. **tasks**：有序、可勾选的任务清单；每个任务 ≤ 1 个提交检查点，含「完成定义（DoD）」。
+4. **implement**：按 tasks 顺序实现；每个任务完成即验证（单测/编译/实验），在 tasks.md 勾选并在 graph-memory 记 evidence（source 写 commit / 命令）。
+5. **变更**：需求或方案变更时先改 spec/plan 再改代码；一个规格目录内保持 spec→plan→tasks 一致。
+
+## 目录约定
+
+```
+docs/specs/<NNN>-<feature>/
+  spec.md   # 问题、用户场景、FR、验收、非目标
+  plan.md   # 设计、改动点、验证、风险
+  tasks.md  # 任务清单与 DoD（勾选驱动）
+```
+
+- `000-thesis-program`：毕设总程序（总目标、架构、里程碑、实验矩阵）。
+- `001-...` 起：按可独立交付的特性拆分；编号只增不复用。
+- 一个特性完成后不改写历史结论，后续变更开新编号并在旧文档标注 `superseded by NNN`。
+
+## 门控与诚实边界
+
+- 任何性能/价值结论必须带可部署基线对照；没有实测就不写进结论。
+- 实验证据写 `reports/` 或 `docs/`，摘要写 graph-memory；`source` 必须可追溯（commit / 命令 / 文件）。
+- 需求变更、范围扩大时先更新 `spec.md` 的「非目标」与「验收」。
+
+## 规格清单
+
+| 编号 | 名称 | 状态 | 依赖 |
+|---|---|---|---|
+| 000 | thesis-program | active | — |
+| 001 | g0-fail-closed | active | 000 |

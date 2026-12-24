@@ -1,0 +1,40 @@
+# 000 thesis-program — 任务清单（WBS）
+
+约定：`[x]` 完成；`[~]` 进行中；`[ ]` 未开始。每项完成后在此勾选并在图记忆写 evidence。
+
+## P0 立项与规格
+
+- [x] **P0.1 方向与动机落图**（2026-12-24）：根图 `task-thesis-hetero-ecosystem-scheduling-20261224`、`decision-thesis-hetero-scheduling-direction-20261224`（PART_OF + GOVERNS 边）。
+- [x] **P0.2 SDD 规格体系**：`docs/specs/README.md` + `000-thesis-program/{spec,plan,tasks}.md`。
+- [ ] **P0.3 实验矩阵与指标字典**：把 E1–E7 开展成字段级 metrics（goodput、TTFT/TPOT 分位、注入计数、峰值显存、传输字节、staleness 等）与报告模板。
+
+## M0 可信基座
+
+- [ ] **M0.1 001-g0-fail-closed**（子规格 `docs/specs/001-g0-fail-closed/`）：五项 P1 修复 + 负对照。
+- [ ] **M0.2 bench harness v0**：混合负载生成器（短/长请求 trace）、统一 JSONL 日志、延迟/显存/字节统计脚本，落 `experiments/bench/`。
+- [ ] **M0.3 本地两域最小复现**：Mac MPS worker + laptop 4060 worker 跑通现有 coordinator 路径，并记录命令与原始日志（产出 002 规格前的冒烟记录）。
+
+## M1 调度器 v1（对应 003-scheduler-v1，待开 spec）
+
+- [ ] **M1.1 资源注册与能力模型**：worker 握手扩展（容量、后端、链路提示）+ 注册表。
+- [ ] **M1.2 准入模型**：P 侧 KV/workspace + D 侧完整 KV 估算，以实测校准；接 `ActiveKvReservation`。
+- [ ] **M1.3 请求池 CP=1 + 弹性 CP 组生命周期**：组建立/释放可观测；G1/G2 实验（当前 commit 正确性 gate + 30k 准入）。
+- [ ] **M1.4 策略接口与 FCFS/容量贪心策略**。
+
+## M2 对照与边界
+
+- [ ] **M2.1 调度策略对照（E2）**：静态 ring / 仅 CP=1 / 池+固定 CP=2 / 池+自适应。
+- [ ] **M2.2 开销分解与带宽敏感（E4）**：传输字节、阶段耗时、限速注入曲线；GQA wire 修正影响评估。
+- [ ] **M2.3 容量边界扫描（E3）**。
+- [ ] **M2.4 同构基线与外部效度（E5）**：尽力恢复 3/4 后端；否则标注归档证据边界。
+- [ ] **M2.5 离散事件仿真器（E7）**：用实测参数校准，扫 worker 数/异构度/带宽/混合比/配额。
+
+## M3 RL 扩展（005-rl-scheduling，待开 spec）
+
+- [ ] **M3.1 解耦 rollout/learner 调度原型**：adapter 版本/租约、staleness 上限。
+- [ ] **M3.2 小规模 RL 三组对照（E6）**：0.5B/1.5B LoRA。
+
+## M4 论文
+
+- [ ] **M4.1 写作大纲→章节**（对应 spec 的验收项逐条勾选）。
+- [ ] **M4.2 复现包**：一条命令跑关键实验；reports/ commit/SHA-256 清单。
