@@ -12,6 +12,7 @@
 //! - 完成的请求立即移出，不影响其他请求
 
 use crate::api::types::{InferenceJob, InferenceResult};
+use crate::distributed::policy::PendingView;
 use std::collections::{HashMap, VecDeque};
 
 /// 一个处于 decode batch 中的活跃请求。
@@ -48,6 +49,58 @@ pub struct ActiveRequest {
     pub stream_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::api::types::StreamChunk>>,
 }
 
+/// 调度器记录的 pending 请求画像（003 FR-304）。
+///
+/// `enqueue_seq` 与 `enqueued_ms` 由 [`BatchScheduler::enqueue_with_profile`]
+/// 盖章，确保序号单调、画像元数据与 job 一致。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestProfile {
+    pub request_id: u64,
+    pub prompt_tokens: usize,
+    pub max_tokens: usize,
+    pub slo_ttft_ms: Option<u64>,
+    pub slo_tpot_ms: Option<u64>,
+    pub enqueue_seq: u64,
+    pub enqueued_ms: u64,
+}
+
+impl RequestProfile {
+    /// 从 job 构造画像；`prompt_tokens` 由调用方（tokenizer）提供。
+    /// `enqueue_seq`/`enqueued_ms` 此处为占位 0，入队时由调度器覆盖。
+    pub fn for_job(job: &InferenceJob, prompt_tokens: usize) -> Self {
+        Self {
+            request_id: job.request_id,
+            prompt_tokens,
+            max_tokens: job.max_tokens,
+            slo_ttft_ms: job.slo_ttft_ms,
+            slo_tpot_ms: job.slo_tpot_ms,
+            enqueue_seq: 0,
+            enqueued_ms: 0,
+        }
+    }
+
+    /// 转为策略层只读视图；`waited_ms` 用饱和减法避免时钟回退下溢。
+    pub fn to_view(&self, now_ms: u64, admissible_now: bool) -> PendingView {
+        PendingView {
+            request_id: self.request_id,
+            prompt_tokens: self.prompt_tokens,
+            max_tokens: self.max_tokens,
+            slo_ttft_ms: self.slo_ttft_ms,
+            slo_tpot_ms: self.slo_tpot_ms,
+            enqueue_seq: self.enqueue_seq,
+            enqueue_ms: self.enqueued_ms,
+            waited_ms: now_ms.saturating_sub(self.enqueued_ms),
+            admissible_now,
+        }
+    }
+}
+
+/// pending 队列条目：job 本体 + 调度画像。
+pub struct PendingJob {
+    pub job: InferenceJob,
+    pub profile: RequestProfile,
+}
+
 /// Batch 调度器。
 ///
 /// 调度策略（Phase 1）：
@@ -56,8 +109,10 @@ pub struct ActiveRequest {
 /// - 每次 iteration 对所有 active 请求发送 DecodeBatch
 /// - 请求完成后立即从 active 移出
 pub struct BatchScheduler {
-    /// 等待 prefill 的请求队列。
-    pending: VecDeque<InferenceJob>,
+    /// 等待 prefill 的请求队列（job + 调度画像）。
+    pending: VecDeque<PendingJob>,
+    /// 下一个入队请求将获得的全局序号（wrapping 防溢出 panic）。
+    next_enqueue_seq: u64,
     /// 当前 decode batch 中的活跃请求。
     active: HashMap<u64, ActiveRequest>,
     /// Batch 最大容量。
@@ -68,14 +123,44 @@ impl BatchScheduler {
     pub fn new(max_batch_size: usize) -> Self {
         Self {
             pending: VecDeque::new(),
+            next_enqueue_seq: 0,
             active: HashMap::new(),
             max_batch_size: max_batch_size.max(1),
         }
     }
 
-    /// 将新请求加入 pending 队列。
+    /// 下一个入队请求将获得的 `enqueue_seq`（不改状态）。
+    pub fn next_enqueue_seq(&self) -> u64 {
+        self.next_enqueue_seq
+    }
+
+    /// 将新请求加入 pending 队列（无画像兼容入口）。
+    ///
+    /// `prompt_tokens` 记 0、`enqueued_ms` 记 0，其余画像字段取自 job，
+    /// `enqueue_seq` 仍正常盖章。带 tokenizer 画像的入口见
+    /// [`BatchScheduler::enqueue_with_profile`]。
     pub fn enqueue(&mut self, job: InferenceJob) {
-        self.pending.push_back(job);
+        let profile = RequestProfile::for_job(&job, 0);
+        self.enqueue_with_profile(job, profile, 0);
+    }
+
+    /// 带画像入队：以 job 为准覆盖 `request_id/max_tokens/slo_*`，
+    /// 由调度器盖章 `enqueue_seq`/`enqueued_ms`，保留调用方给出的
+    /// `prompt_tokens`。
+    pub fn enqueue_with_profile(
+        &mut self,
+        job: InferenceJob,
+        mut profile: RequestProfile,
+        now_ms: u64,
+    ) {
+        profile.request_id = job.request_id;
+        profile.max_tokens = job.max_tokens;
+        profile.slo_ttft_ms = job.slo_ttft_ms;
+        profile.slo_tpot_ms = job.slo_tpot_ms;
+        profile.enqueue_seq = self.next_enqueue_seq;
+        profile.enqueued_ms = now_ms;
+        self.next_enqueue_seq = self.next_enqueue_seq.wrapping_add(1);
+        self.pending.push_back(PendingJob { job, profile });
     }
 
     /// 是否还可以接纳新请求到 active batch。
@@ -86,10 +171,54 @@ impl BatchScheduler {
     /// 尝试从 pending 队列中取出一个请求（如果 batch 未满）。
     pub fn try_dequeue_pending(&mut self) -> Option<InferenceJob> {
         if self.can_admit() {
+            self.pending.pop_front().map(|entry| entry.job)
+        } else {
+            None
+        }
+    }
+
+    /// 同 `try_dequeue_pending`，但保留调度画像（供策略/组生命周期路径使用）。
+    pub fn try_dequeue_pending_entry(&mut self) -> Option<PendingJob> {
+        if self.can_admit() {
             self.pending.pop_front()
         } else {
             None
         }
+    }
+
+    /// 只读访问 pending 队列条目（按入队顺序，`index` 与策略视图一致）。
+    pub fn pending_entries(&self) -> &VecDeque<PendingJob> {
+        &self.pending
+    }
+
+    /// 按策略选中的索引移除并返回 pending 条目；越界返回 `None`（fail-closed）。
+    pub fn remove_pending(&mut self, index: usize) -> Option<PendingJob> {
+        self.pending.remove(index)
+    }
+
+    /// 构造策略层视图；`admissible_now` 默认全部为 false，由调用方准入探测后覆盖。
+    pub fn pending_profile_view(&self, now_ms: u64) -> Vec<PendingView> {
+        self.pending
+            .iter()
+            .map(|entry| entry.profile.to_view(now_ms, false))
+            .collect()
+    }
+
+    /// 构造策略层视图并带入每条 pending 的准入探测结果；缺失的标记按
+    /// false 处理（fail-closed，不能凭空接纳）。
+    pub fn pending_profile_view_with_admissible(
+        &self,
+        now_ms: u64,
+        admissible_now: &[bool],
+    ) -> Vec<PendingView> {
+        self.pending
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let admissible = admissible_now.get(index).copied().unwrap_or(false);
+                entry.profile.to_view(now_ms, admissible)
+            })
+            .collect()
     }
 
     /// 将一个已完成 prefill 的请求加入 active pool。
@@ -151,6 +280,7 @@ impl BatchScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::distributed::policy::{FcfsPolicy, PolicyDecision, SchedulingPolicy, SchedulingView};
 
     fn make_job(request_id: u64) -> InferenceJob {
         let (tx, _rx) = tokio::sync::oneshot::channel();
@@ -163,9 +293,22 @@ mod tests {
             session_id: None,
             keep_kv: false,
             append: false,
+            slo_ttft_ms: None,
+            slo_tpot_ms: None,
             tx,
             stream_tx: None,
         }
+    }
+
+    fn make_job_with_slo(
+        request_id: u64,
+        slo_ttft_ms: Option<u64>,
+        slo_tpot_ms: Option<u64>,
+    ) -> InferenceJob {
+        let mut job = make_job(request_id);
+        job.slo_ttft_ms = slo_ttft_ms;
+        job.slo_tpot_ms = slo_tpot_ms;
+        job
     }
 
     #[test]
@@ -416,5 +559,168 @@ mod tests {
         let req = scheduler.get_active_mut(1).unwrap();
         assert_eq!(req.next_token, 999);
         assert_eq!(req.generated_ids, vec![10, 42]);
+    }
+
+    #[test]
+    fn test_enqueue_with_profile_stamps_seq_and_timestamp() {
+        let mut scheduler = BatchScheduler::new(2);
+        assert_eq!(scheduler.next_enqueue_seq(), 0);
+
+        let mut job1 = make_job_with_slo(11, Some(250), Some(40));
+        job1.max_tokens = 10;
+        let mut profile1 = RequestProfile::for_job(&job1, 42);
+        // Stale metadata passed by the caller must be overwritten from the job,
+        // while the caller-computed prompt_tokens is preserved.
+        profile1.request_id = 999;
+        profile1.max_tokens = 999;
+        profile1.slo_ttft_ms = None;
+        profile1.slo_tpot_ms = None;
+        profile1.enqueue_seq = 777;
+        profile1.enqueued_ms = 999_999;
+        scheduler.enqueue_with_profile(job1, profile1, 1_000);
+
+        let job2 = make_job(12);
+        let profile2 = RequestProfile::for_job(&job2, 7);
+        scheduler.enqueue_with_profile(job2, profile2, 2_500);
+
+        assert_eq!(scheduler.next_enqueue_seq(), 2);
+        assert_eq!(scheduler.pending_count(), 2);
+        let entries = scheduler.pending_entries();
+        assert_eq!(entries[0].job.request_id, 11);
+        assert_eq!(entries[0].profile.request_id, 11);
+        assert_eq!(entries[0].profile.prompt_tokens, 42);
+        assert_eq!(entries[0].profile.max_tokens, 10);
+        assert_eq!(entries[0].profile.slo_ttft_ms, Some(250));
+        assert_eq!(entries[0].profile.slo_tpot_ms, Some(40));
+        assert_eq!(entries[0].profile.enqueue_seq, 0);
+        assert_eq!(entries[0].profile.enqueued_ms, 1_000);
+        assert_eq!(entries[1].job.request_id, 12);
+        assert_eq!(entries[1].profile.request_id, 12);
+        assert_eq!(entries[1].profile.prompt_tokens, 7);
+        assert_eq!(entries[1].profile.enqueue_seq, 1);
+        assert_eq!(entries[1].profile.enqueued_ms, 2_500);
+    }
+
+    #[test]
+    fn test_pending_profile_view_uses_admissible_flags_and_waited_ms() {
+        let mut scheduler = BatchScheduler::new(2);
+        let mut j1 = make_job_with_slo(1, Some(100), None);
+        j1.max_tokens = 5;
+        let p1 = RequestProfile::for_job(&j1, 120);
+        scheduler.enqueue_with_profile(j1, p1, 1_000);
+        let mut j2 = make_job_with_slo(2, None, Some(20));
+        j2.max_tokens = 8;
+        let p2 = RequestProfile::for_job(&j2, 60);
+        scheduler.enqueue_with_profile(j2, p2, 1_500);
+
+        // Default view marks everything inadmissible (fail-closed).
+        let default_view = scheduler.pending_profile_view(1_400);
+        assert_eq!(default_view.len(), 2);
+        assert!(default_view.iter().all(|p| !p.admissible_now));
+        assert_eq!(default_view[0].waited_ms, 400);
+        // Clock rollback/saturating guard: enqueued at 1500, now 1400 -> 0.
+        assert_eq!(default_view[1].waited_ms, 0);
+
+        // Missing flags default to false; present flags are reflected.
+        let view = scheduler.pending_profile_view_with_admissible(1_400, &[true]);
+        assert!(view[0].admissible_now);
+        assert!(!view[1].admissible_now);
+        assert_eq!(view[0].request_id, 1);
+        assert_eq!(view[0].prompt_tokens, 120);
+        assert_eq!(view[0].max_tokens, 5);
+        assert_eq!(view[0].slo_ttft_ms, Some(100));
+        assert_eq!(view[0].slo_tpot_ms, None);
+        assert_eq!(view[0].enqueue_seq, 0);
+        assert_eq!(view[0].enqueue_ms, 1_000);
+        assert_eq!(view[1].request_id, 2);
+        assert_eq!(view[1].slo_tpot_ms, Some(20));
+        assert_eq!(view[1].enqueue_seq, 1);
+
+        let empty = BatchScheduler::new(1);
+        assert!(empty.pending_profile_view(0).is_empty());
+        assert!(empty.pending_profile_view_with_admissible(0, &[true]).is_empty());
+    }
+
+    #[test]
+    fn test_remove_pending_selected_index_preserves_order_and_handles_oob() {
+        let mut scheduler = BatchScheduler::new(2);
+        for id in [1u64, 2, 3] {
+            let job = make_job(id);
+            let profile = RequestProfile::for_job(&job, id as usize * 10);
+            scheduler.enqueue_with_profile(job, profile, id * 1_000);
+        }
+
+        let removed = scheduler.remove_pending(1).expect("index 1 must exist");
+        assert_eq!(removed.job.request_id, 2);
+        assert_eq!(removed.profile.prompt_tokens, 20);
+        assert_eq!(scheduler.pending_count(), 2);
+        let remaining: Vec<u64> = scheduler
+            .pending_entries()
+            .iter()
+            .map(|e| e.job.request_id)
+            .collect();
+        assert_eq!(remaining, vec![1, 3]);
+
+        assert!(scheduler.remove_pending(5).is_none());
+        assert_eq!(scheduler.pending_count(), 2);
+    }
+
+    #[test]
+    fn test_enqueue_legacy_still_uses_fcfs_queue_with_zero_profile() {
+        let mut scheduler = BatchScheduler::new(2);
+        scheduler.enqueue(make_job(7));
+        assert_eq!(scheduler.pending_count(), 1);
+        let entry = &scheduler.pending_entries()[0];
+        assert_eq!(entry.job.request_id, 7);
+        assert_eq!(entry.profile.request_id, 7);
+        assert_eq!(entry.profile.prompt_tokens, 0);
+        assert_eq!(entry.profile.enqueued_ms, 0);
+        assert_eq!(entry.profile.enqueue_seq, 0);
+        assert_eq!(scheduler.next_enqueue_seq(), 1);
+
+        let job = scheduler.try_dequeue_pending().unwrap();
+        assert_eq!(job.request_id, 7);
+        assert_eq!(scheduler.pending_count(), 0);
+    }
+
+    #[test]
+    fn test_try_dequeue_pending_entry_returns_profile_and_respects_capacity() {
+        let mut scheduler = BatchScheduler::new(1);
+        let job = make_job_with_slo(5, Some(10), None);
+        let profile = RequestProfile::for_job(&job, 33);
+        scheduler.enqueue_with_profile(job, profile, 500);
+
+        let entry = scheduler
+            .try_dequeue_pending_entry()
+            .expect("entry must dequeue");
+        assert_eq!(entry.job.request_id, 5);
+        assert_eq!(entry.profile.prompt_tokens, 33);
+        assert_eq!(entry.profile.enqueue_seq, 0);
+        assert_eq!(entry.profile.enqueued_ms, 500);
+        assert!(scheduler.try_dequeue_pending_entry().is_none());
+    }
+
+    #[test]
+    fn test_scheduler_pending_view_feeds_policy_selection() {
+        let mut scheduler = BatchScheduler::new(2);
+        for id in [1u64, 2] {
+            let job = make_job(id);
+            let profile = RequestProfile::for_job(&job, 10);
+            scheduler.enqueue_with_profile(job, profile, 100);
+        }
+
+        // Head inadmissible -> FCFS waits even though index 1 is admissible.
+        let blocked = SchedulingView::new(
+            250,
+            scheduler.pending_profile_view_with_admissible(250, &[false, true]),
+        );
+        assert_eq!(FcfsPolicy.select(&blocked), PolicyDecision::Wait);
+
+        // Head admissible -> FCFS admits index 0.
+        let open = SchedulingView::new(
+            250,
+            scheduler.pending_profile_view_with_admissible(250, &[true, true]),
+        );
+        assert_eq!(FcfsPolicy.select(&open), PolicyDecision::Admit { index: 0 });
     }
 }

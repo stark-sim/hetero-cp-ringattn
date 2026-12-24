@@ -15,6 +15,7 @@
 pub mod protocol;
 pub mod coordinator;
 pub mod admission;
+pub mod policy;
 pub mod registry;
 pub mod scheduler;
 pub mod transport;

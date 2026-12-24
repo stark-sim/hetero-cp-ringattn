@@ -84,6 +84,8 @@ async fn completions_handler(
             session_id: req.session_id.clone(),
             keep_kv: req.keep_kv,
             append: req.append,
+            slo_ttft_ms: req.slo_ttft_ms,
+            slo_tpot_ms: req.slo_tpot_ms,
             tx: oneshot::channel().0, // dummy oneshot for type compatibility
             stream_tx: Some(chunk_tx),
         };
@@ -139,6 +141,8 @@ async fn completions_handler(
         session_id: req.session_id.clone(),
         keep_kv: req.keep_kv,
         append: req.append,
+        slo_ttft_ms: req.slo_ttft_ms,
+        slo_tpot_ms: req.slo_tpot_ms,
         tx,
         stream_tx: None,
     };
@@ -266,6 +270,8 @@ mod tests {
             assert_eq!(job.max_tokens, 3);
             assert_eq!(job.temperature, 0.25);
             assert_eq!(job.top_p, 0.9);
+            assert_eq!(job.slo_ttft_ms, None);
+            assert_eq!(job.slo_tpot_ms, None);
             assert!(job.stream_tx.is_none());
             assert!(job
                 .tx
@@ -312,6 +318,8 @@ mod tests {
             let mut job = jobs.recv().await.expect("handler must enqueue one job");
             assert_eq!(job.request_id, 1);
             assert_eq!(job.prompt, "stream prompt");
+            assert_eq!(job.slo_ttft_ms, Some(150));
+            assert_eq!(job.slo_tpot_ms, None);
             let chunks = job.stream_tx.take().expect("streaming job needs chunk tx");
             chunks
                 .send(StreamChunk {
@@ -331,7 +339,7 @@ mod tests {
 
         let response = app
             .oneshot(completion_request(
-                r#"{"prompt":"stream prompt","max_tokens":2,"stream":true}"#,
+                r#"{"prompt":"stream prompt","max_tokens":2,"stream":true,"slo_ttft_ms":150}"#,
             ))
             .await
             .unwrap();
@@ -452,6 +460,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        coordinator.await.unwrap();
+        assert_eq!(state.failed_counter.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn slo_fields_are_propagated_to_the_job_and_absent_from_response() {
+        let (state, mut jobs) = test_state();
+        let app = build_router(state.clone());
+        let coordinator = tokio::spawn(async move {
+            let job = jobs.recv().await.expect("handler must enqueue one job");
+            assert_eq!(job.slo_ttft_ms, Some(250));
+            assert_eq!(job.slo_tpot_ms, Some(40));
+            assert!(job
+                .tx
+                .send(InferenceResult {
+                    text: " ok".to_string(),
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    finish_reason: Some("length".to_string()),
+                })
+                .is_ok());
+        });
+
+        let response = app
+            .oneshot(completion_request(
+                r#"{"prompt":"p","max_tokens":1,"slo_ttft_ms":250,"slo_tpot_ms":40}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        // SLO hints are scheduler-internal: response JSON shape is unchanged.
+        assert!(json.get("slo_ttft_ms").is_none());
+        assert!(json.get("slo_tpot_ms").is_none());
         coordinator.await.unwrap();
         assert_eq!(state.failed_counter.load(Ordering::SeqCst), 0);
     }

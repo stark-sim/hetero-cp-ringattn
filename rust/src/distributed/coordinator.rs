@@ -138,6 +138,9 @@ struct CoordinatorArgs {
     /// validates that NIXL agent metadata + block descriptors travel through
     /// the coordinator without a separate side-channel port.
     nixl_exchange: bool,
+    /// Pending-queue scheduling policy name (003 FR-304):
+    /// `fcfs` | `capacity-greedy` | `slo-aware`. Default `fcfs`.
+    scheduling_policy: String,
 }
 
 fn parse_args() -> CoordinatorArgs {
@@ -165,6 +168,7 @@ fn parse_args() -> CoordinatorArgs {
     let mut max_batch_size = 4usize;
     let mut activation_reserve_mb = 1536u64;
     let mut nixl_exchange = false;
+    let mut scheduling_policy = crate::distributed::policy::DEFAULT_POLICY_NAME.to_string();
 
     let mut args = std::env::args().skip(1); // skip binary name
     while let Some(arg) = args.next() {
@@ -240,6 +244,12 @@ fn parse_args() -> CoordinatorArgs {
             "--session-continuation-tokens" => {
                 session_continuation_tokens = args.next().unwrap().parse().unwrap();
             }
+            "--scheduling-policy" => {
+                let s = args.next().unwrap();
+                crate::distributed::policy::policy_from_name(&s)
+                    .unwrap_or_else(|e| panic!("invalid --scheduling-policy: {e}"));
+                scheduling_policy = s;
+            }
             _ => eprintln!("[coordinator] unknown arg: {arg}"),
         }
     }
@@ -269,6 +279,7 @@ fn parse_args() -> CoordinatorArgs {
         max_batch_size,
         activation_reserve_mb,
         nixl_exchange,
+        scheduling_policy,
     }
 }
 
@@ -2277,6 +2288,16 @@ pub fn run() {
     println!(
         "[coordinator] starting, num_domains={}, workers={:?}, listen={}",
         args.num_domains, args.worker_addrs, args.listen_addr
+    );
+    // 003 FR-304: resolve the pending-queue scheduling policy once at startup.
+    // The boxed policy stays alive for the HTTP scheduling loop; printing the
+    // resolved name up front makes experiment logs self-describing.
+    let scheduling_policy: Box<dyn crate::distributed::policy::SchedulingPolicy> =
+        crate::distributed::policy::policy_from_name(&args.scheduling_policy)
+            .unwrap_or_else(|e| panic!("invalid --scheduling-policy: {e}"));
+    println!(
+        "[coordinator] scheduling policy: {}",
+        scheduling_policy.name()
     );
 
     // Load tokenizer and config

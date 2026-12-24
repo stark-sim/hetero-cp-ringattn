@@ -31,6 +31,15 @@ pub struct CompletionRequest {
     /// session's frozen KV (stationary continuation, no prefix recompute).
     #[serde(default)]
     pub append: bool,
+    /// Optional TTFT (time to first token) SLO hint in milliseconds for
+    /// scheduling policies (003 FR-304). Advisory only: carried to the
+    /// scheduler view, never enforced by the HTTP layer and absent from the
+    /// response JSON.
+    #[serde(default)]
+    pub slo_ttft_ms: Option<u64>,
+    /// Optional TPOT (time per output token) SLO hint in milliseconds.
+    #[serde(default)]
+    pub slo_tpot_ms: Option<u64>,
 }
 
 impl CompletionRequest {
@@ -155,6 +164,9 @@ pub struct InferenceJob {
     pub session_id: Option<String>,
     pub keep_kv: bool,
     pub append: bool,
+    /// SLO hints mirrored from `CompletionRequest` for scheduling policies.
+    pub slo_ttft_ms: Option<u64>,
+    pub slo_tpot_ms: Option<u64>,
     /// For non-streaming: channel to send back the final result.
     pub tx: tokio::sync::oneshot::Sender<InferenceResult>,
     /// For streaming: channel to send per-token chunks.
@@ -201,7 +213,34 @@ mod tests {
         assert!(req.session_id.is_none());
         assert!(!req.keep_kv);
         assert!(!req.append);
+        assert!(req.slo_ttft_ms.is_none());
+        assert!(req.slo_tpot_ms.is_none());
         assert!(req.validate_session_fields().is_ok());
+    }
+
+    #[test]
+    fn request_with_slo_fields_deserializes_optional_values() {
+        let req: CompletionRequest = serde_json::from_str(
+            r#"{"prompt":"p","slo_ttft_ms":250,"slo_tpot_ms":40}"#,
+        )
+        .unwrap();
+        assert_eq!(req.slo_ttft_ms, Some(250));
+        assert_eq!(req.slo_tpot_ms, Some(40));
+        // SLO hints are advisory and do not interact with session validation.
+        assert!(req.validate_session_fields().is_ok());
+    }
+
+    #[test]
+    fn request_with_partial_slo_fields_keeps_missing_one_none() {
+        let ttft_only: CompletionRequest =
+            serde_json::from_str(r#"{"prompt":"p","slo_ttft_ms":100}"#).unwrap();
+        assert_eq!(ttft_only.slo_ttft_ms, Some(100));
+        assert_eq!(ttft_only.slo_tpot_ms, None);
+
+        let tpot_only: CompletionRequest =
+            serde_json::from_str(r#"{"prompt":"p","slo_tpot_ms":25}"#).unwrap();
+        assert_eq!(tpot_only.slo_ttft_ms, None);
+        assert_eq!(tpot_only.slo_tpot_ms, Some(25));
     }
 
     #[test]

@@ -8,7 +8,7 @@
   - DoD：注册表/握手 v1+v2/非法输入单测通过；`GET /workers` 路由单测；Python `py_compile` + `test_sdk_handshake.py` 通过；`cargo test --lib distributed::` 相关全绿。
 - [x] **S1-2 准入模型（FR-302）**：`rust/src/distributed/admission.rs`（P/workspace/D 分解、`evaluate_demand`、`kv_budgets_bytes`、`ActiveKvReservation` 迁入）+ coordinator prefill 准入切换 + `docs/CAPACITY_MODEL.md`。
   - DoD：admission 纯函数单测（分解/越界一字节/联合预算/未知容量/溢出/非法计划）与 ledger 迁移测试全绿；coordinator 既有准入测试不回归；CAPACITY_MODEL.md 写明公式与实测来源。
-- [ ] **S1-3 策略接口与策略（FR-304）**：`rust/src/distributed/policy.rs`（FCFS/CapacityGreedy/SloAware + 工厂）+ scheduler pending profile + `CompletionRequest`/`InferenceJob` SLO 字段 + `--scheduling-policy` 开关。
+- [x] **S1-3 策略接口与策略（FR-304）**：`rust/src/distributed/policy.rs`（FCFS/CapacityGreedy/SloAware + 工厂）+ scheduler pending profile + `CompletionRequest`/`InferenceJob` SLO 字段 + `--scheduling-policy` 开关。
   - DoD：三策略纯逻辑单测全绿；HTTP SLO 字段解析/透传单测；默认 `fcfs`。
 - [ ] **S1-4 请求池与组生命周期（FR-303）**：`rust/src/distributed/groups.rs` + coordinator 主循环接入（不可容纳即拒绝、策略选队、组状态机、计数与 trace 新字段）。
   - DoD：GroupRegistry 状态机单测（恰好一次释放/重复释放幂等/未知 id）；调度决策纯逻辑单测（立即拒绝/贪心越过队头/FCFS 队头等待/SLO 排序）；`/metrics` 新字段与 trace 字段测试；`cargo test --lib` 全绿。
