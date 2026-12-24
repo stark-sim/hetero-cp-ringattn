@@ -1,6 +1,6 @@
 # 002 bench-harness-v0 — 指标字典 + 混合负载 bench harness v0
 
-状态：active（2026-12-24 开出）
+状态：closed（2026-12-24 完成；B0-Z 汇总见 tasks.md，图记忆 evidence-bench-harness-v0-20261224）
 来源：`docs/specs/000-thesis-program/tasks.md` 的 P0.3 / M0.2（M0.3 记录并入）。
 目的：在调度器 v1（`003-scheduler-v1`）之前，把 E1–E7 的字段级指标字典、混合负载 trace 生成、统一 JSONL 事件日志与聚合/报告脚本落地为可离线单测、可复现的实验基座；并记录两域最小复现冒烟（或阻塞）。
 

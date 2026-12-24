@@ -21,4 +21,23 @@
 
 ## 收尾
 
-- [ ] **B0-Z** 更新 `000-thesis-program/tasks.md`（P0.3/M0.2 勾选）+ 图记忆 evidence（commit 与命令）。
+- [x] **B0-Z** 更新 `000-thesis-program/tasks.md`（P0.3/M0.2 勾选）+ 图记忆 evidence（commit 与命令）。
+
+## B0-Z 汇总（2026-12-24）
+
+| FR | 任务 | 提交 | 验证结果 |
+|---|---|---|---|
+| FR-205 / P0.3 | B0-1 | `32701c9` | `docs/METRICS.md`：schema/公式/E1–E7 映射/报告模板，字段与 `experiments/bench/` 逐一对应 |
+| FR-201/202 | B0-2 | `7518cf6` | `TraceGenTest` + `SchemaTest` 全绿（确定性字节一致、范围/比例、非法事件拒绝） |
+| FR-203/204 | B0-3 | `7518cf6` | `MetricsTest` 手工样例精确值（TTFT/TPOT 分位、goodput、error/rejected、SLO 违约 fail-closed、空输入）与 `ReportTest` SHA-256/元数据头全绿 |
+| FR-206 | B0-4 | `7518cf6` | `py_compile` OK；`unittest discover` **31 tests OK**；CLI `gen-trace`/`aggregate`/`demo` 往返通过 |
+| FR-207 / M0.3 | B0-5 | `9721aa9` | `reports/m0.3-two-domain-smoke/`：Mac MPS + laptop 4060 CUDA，script rc=0（`SEQ_LEN=256`/3 decode）；4096 首跑过慢中止并归档 `aborted-seq4096/` |
+| 收尾 | B0-Z | 本提交 | 000 tasks P0.3/M0.2/M0.3 勾选；spec 标 closed；图记忆 evidence（子图 + 根图） |
+
+验证命令（2026-12-24，Python 3.9.6）：
+
+- `python3 -m py_compile experiments/bench/*.py experiments/bench/tests/test_bench.py` → OK
+- `python3 -m unittest discover -s experiments/bench/tests -p 'test_*.py' -v` → `Ran 31 tests ... OK`
+- `python3 -m experiments.bench.cli demo --out-dir /tmp/bench-demo-002 --seed 0 --num-requests 20` → 20 requests / 154 synthetic events；`report.md` 含 `data_source=synthetic-fixture` 与 artifacts SHA-256
+- `python3 -m experiments.bench.cli gen-trace --out /tmp/trace-002b.jsonl --seed 1 --num-requests 20` → 20 行
+
