@@ -387,11 +387,78 @@ fn export_logits_dump(
     Ok(())
 }
 
+/// Run `cleanup` exactly once when `outcome` is `Err`, then pass the outcome
+/// through unchanged. Keeps the G0 error-path release contract unit-testable
+/// without real QUIC streams.
+fn release_on_error<T, F: FnOnce()>(outcome: Result<T, String>, cleanup: F) -> Result<T, String> {
+    if outcome.is_err() {
+        cleanup();
+    }
+    outcome
+}
+
+/// Best-effort `ReleaseRequest` to every worker on a request error path so a
+/// partially prefilled request cannot leak its `request_contexts`/KV. Workers
+/// treat an unknown request id as a no-op, so covering pre-dispatch errors is
+/// safe.
+fn release_request_on_workers(
+    worker_streams: &mut [(quinn::SendStream, quinn::RecvStream)],
+    request_id: u64,
+    rt: &tokio::runtime::Runtime,
+) {
+    for (send, _recv) in worker_streams.iter_mut() {
+        let cmd = WorkerCommand::ReleaseRequest { request_id };
+        let _ = send_command_quic(send, &cmd, rt.handle());
+    }
+}
+
 /// Process a single inference request against the connected workers.
 ///
 /// Returns `InferenceResult` on success, `String` error message on failure.
+///
+/// Wrapper contract (G0/FR-101): on any error, a best-effort `ReleaseRequest`
+/// is sent to every worker so a partially-prefilled request cannot leave
+/// worker-side KV/context allocated.
 #[allow(clippy::too_many_arguments)]
 fn process_single_request(
+    request_id: u64,
+    prompt_text: &str,
+    max_tokens: usize,
+    temperature: f64,
+    top_p: f64,
+    tokenizer: &tokenizers::Tokenizer,
+    config: &ModelConfig,
+    worker_streams: &mut [(quinn::SendStream, quinn::RecvStream)],
+    chunk_sizes_override: &Option<Vec<usize>>,
+    capacity_aware: bool,
+    worker_capacities: &[u64],
+    rt: &tokio::runtime::Runtime,
+    export_logits_dir: Option<&str>,
+    strategy: RingSchedulingStrategy,
+) -> Result<InferenceResult, String> {
+    let outcome = process_single_request_inner(
+        request_id,
+        prompt_text,
+        max_tokens,
+        temperature,
+        top_p,
+        tokenizer,
+        config,
+        worker_streams,
+        chunk_sizes_override,
+        capacity_aware,
+        worker_capacities,
+        rt,
+        export_logits_dir,
+        strategy,
+    );
+    release_on_error(outcome, || {
+        release_request_on_workers(worker_streams, request_id, rt)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_single_request_inner(
     request_id: u64,
     prompt_text: &str,
     max_tokens: usize,
@@ -869,8 +936,47 @@ impl Drop for ReservationGuard<'_> {
 /// Prefill a single request and return an `ActiveRequest` ready for decode batch.
 ///
 /// On prefill failure, sends an error result via `job.tx` and returns `Err`.
+///
+/// Wrapper contract (G0/FR-101): on any error, a best-effort `ReleaseRequest`
+/// is sent to every worker in addition to the `ReservationGuard` ledger
+/// release, so both accounting and worker-side KV/context are cleaned up.
 #[allow(clippy::too_many_arguments)]
 fn prefill_single_request(
+    job: InferenceJob,
+    tokenizer: &tokenizers::Tokenizer,
+    config: &ModelConfig,
+    worker_streams: &mut [(quinn::SendStream, quinn::RecvStream)],
+    chunk_sizes_override: &Option<Vec<usize>>,
+    capacity_aware: bool,
+    worker_capacities: &[u64],
+    kv_ledger: &mut ActiveKvReservation,
+    rt: &tokio::runtime::Runtime,
+    strategy: RingSchedulingStrategy,
+    continuation_budget: usize,
+    export_logits_dir: Option<&str>,
+) -> Result<ActiveRequest, String> {
+    let request_id = job.request_id;
+    let outcome = prefill_single_request_inner(
+        job,
+        tokenizer,
+        config,
+        worker_streams,
+        chunk_sizes_override,
+        capacity_aware,
+        worker_capacities,
+        kv_ledger,
+        rt,
+        strategy,
+        continuation_budget,
+        export_logits_dir,
+    );
+    release_on_error(outcome, || {
+        release_request_on_workers(worker_streams, request_id, rt)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_single_request_inner(
     job: InferenceJob,
     tokenizer: &tokenizers::Tokenizer,
     config: &ModelConfig,
@@ -2953,6 +3059,22 @@ fn shutdown_workers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_on_error_runs_cleanup_once_on_err() {
+        let mut calls = 0;
+        let outcome: Result<u32, String> = release_on_error(Err("boom".to_string()), || calls += 1);
+        assert_eq!(outcome, Err("boom".to_string()));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn release_on_error_skips_cleanup_on_ok() {
+        let mut calls = 0;
+        let outcome: Result<u32, String> = release_on_error(Ok(7), || calls += 1);
+        assert_eq!(outcome, Ok(7));
+        assert_eq!(calls, 0);
+    }
 
     #[test]
     fn legacy_decode_owner_is_position_mod_domains() {

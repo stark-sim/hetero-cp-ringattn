@@ -4,11 +4,11 @@
 
 ## G0-A Rust coordinator 错误路径释放（FR-101）
 
-- [ ] **G0-A1** `release_request_on_workers` helper + `process_single_request` wrapper。
+- [x] **G0-A1** `release_request_on_workers` helper + `process_single_request` wrapper。
   - DoD：编译通过；新增单测验证 Err 路径调用 release；既有测试不退化。
-- [ ] **G0-A2** `prefill_single_request` wrapper + 保留 `ReservationGuard` 语义。
+- [x] **G0-A2** `prefill_single_request` wrapper + 保留 `ReservationGuard` 语义。
   - DoD：编译通过；测试通过；走查确认成功路径 release 语义不变。
-- [ ] **G0-A3** 检查 `append_continuation_request` / session 路径失败时是否释放 worker 请求状态（session 保留 KV 属预期，非失败路径）。
+- [x] **G0-A3** 检查 `append_continuation_request` / session 路径失败时是否释放 worker 请求状态（session 保留 KV 属预期，非失败路径）。
   - DoD：结论写入 evidence（若需修复则并入上一项）。
 
 ## G0-B Python worker（FR-102/103）
