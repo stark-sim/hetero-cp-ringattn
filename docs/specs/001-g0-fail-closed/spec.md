@@ -1,6 +1,6 @@
 # 001 g0-fail-closed — G0 门控：fail-closed 与资源释放
 
-状态：active（2026-12-24 开出）
+状态：closed（2026-12-24 完成；G0-Z 汇总见 `tasks.md`，图记忆 `evidence-g0-z-close-audit-20261224`）
 来源：`evidence-hcp-current-code-review-20261107` 五项 P1 在 HEAD 5f49bb0 仍全部存在
 （2026-12-24 复核：根图 `evidence-multiline-hcp-g0-audit-20261224`、子图 `evidence-g0-static-audit-20261224`）。
 目的：在产出任何「当前 commit 正确性 gate / 性能对照」数据之前，先把错误路径与资源生命周期收口到可自证可信。
