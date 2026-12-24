@@ -1,0 +1,258 @@
+"""Command-line entry for bench harness v0 (FR-206).
+
+Subcommands::
+
+    python3 -m experiments.bench.cli gen-trace --out trace.jsonl [options]
+    python3 -m experiments.bench.cli aggregate --trace trace.jsonl --events events.jsonl [options]
+    python3 -m experiments.bench.cli demo --out-dir DIR [--seed N] [--num-requests N]
+
+``demo`` writes a synthetic fixture tagged ``data_source=synthetic-fixture``;
+it exercises the pipeline and is NOT a runtime measurement.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+from experiments.bench.metrics import aggregate
+from experiments.bench.report import build_artifacts, render_markdown, write_report
+from experiments.bench.schema import load_events, write_events
+from experiments.bench.synth import synthesize_events
+from experiments.bench.trace_gen import (
+    TraceConfig,
+    config_to_dict,
+    load_trace,
+    write_trace,
+)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _git_commit() -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    commit = proc.stdout.strip()
+    return commit or "unknown"
+
+
+def _base_meta(command: str) -> Dict[str, Any]:
+    return {
+        "generated_at": _utc_now(),
+        "commit": _git_commit(),
+        "command": command,
+    }
+
+
+def _parse_meta(pairs: List[str]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    meta: Dict[str, Any] = {}
+    params: Dict[str, Any] = {}
+    for pair in pairs:
+        if "=" not in pair:
+            raise SystemExit(f"--meta expects key=value, got {pair!r}")
+        key, val = pair.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise SystemExit(f"--meta key must be non-empty in {pair!r}")
+        if key.startswith("param."):
+            params[key[len("param."):]] = val
+        elif key.startswith("params."):
+            params[key[len("params."):]] = val
+        else:
+            meta[key] = val
+    return meta, params
+
+
+def _ensure_parent(path: Optional[str]) -> None:
+    if path:
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+
+
+def _cmd_gen_trace(args: argparse.Namespace, command: str) -> int:
+    del command
+    cfg = TraceConfig(
+        seed=args.seed,
+        num_requests=args.num_requests,
+        long_ratio=args.long_ratio,
+        short_prompt_tokens=(args.short_prompt_min, args.short_prompt_max),
+        long_prompt_tokens=(args.long_prompt_min, args.long_prompt_max),
+        short_output_tokens=(args.short_output_min, args.short_output_max),
+        long_output_tokens=(args.long_output_min, args.long_output_max),
+        arrival_rate_per_s=args.arrival_rate,
+        start_ms=args.start_ms,
+        long_slo_ttft_ms=args.long_slo_ttft_ms,
+        long_slo_tpot_ms=args.long_slo_tpot_ms,
+    )
+    _ensure_parent(args.out)
+    requests = write_trace(args.out, cfg)
+    print(f"wrote {len(requests)} requests to {args.out}")
+    return 0
+
+
+def _cmd_aggregate(args: argparse.Namespace, command: str) -> int:
+    _ensure_parent(args.out_json)
+    _ensure_parent(args.out_md)
+    trace = load_trace(args.trace)
+    events = load_events(args.events)
+    metrics = aggregate(trace, events)
+    meta = _base_meta(command)
+    extra_meta, params = _parse_meta(args.meta or [])
+    meta.update(extra_meta)
+    for key in ("model", "hardware", "data_source"):
+        val = getattr(args, key)
+        if val is not None:
+            meta[key] = val
+    if params:
+        meta["params"] = params
+    artifacts = build_artifacts([args.trace, args.events])
+    if args.out_json or args.out_md:
+        write_report(
+            metrics,
+            meta=meta,
+            artifacts=artifacts,
+            out_json=args.out_json,
+            out_md=args.out_md,
+        )
+        if args.out_json:
+            print(f"wrote json report: {args.out_json}")
+        if args.out_md:
+            print(f"wrote markdown report: {args.out_md}")
+    else:
+        print(render_markdown(metrics, meta=meta, artifacts=artifacts))
+    return 0
+
+
+def _cmd_demo(args: argparse.Namespace, command: str) -> int:
+    os.makedirs(args.out_dir, exist_ok=True)
+    trace_path = os.path.join(args.out_dir, "trace.jsonl")
+    events_path = os.path.join(args.out_dir, "events.jsonl")
+    metrics_path = os.path.join(args.out_dir, "metrics.json")
+    report_path = os.path.join(args.out_dir, "report.md")
+    cfg = TraceConfig(seed=args.seed, num_requests=args.num_requests)
+    trace = write_trace(trace_path, cfg)
+    events = synthesize_events(trace, seed=args.seed)
+    write_events(events_path, events)
+    metrics = aggregate(trace, events)
+    meta = _base_meta(command)
+    meta.update(
+        {
+            "model": "none",
+            "hardware": "none",
+            "data_source": "synthetic-fixture",
+            "params": dict(config_to_dict(cfg), synth_seed=args.seed),
+        }
+    )
+    artifacts = build_artifacts([trace_path, events_path])
+    write_report(
+        metrics,
+        meta=meta,
+        artifacts=artifacts,
+        out_json=metrics_path,
+        out_md=report_path,
+    )
+    print(
+        f"wrote {len(trace)} trace requests and {len(events)} synthetic events "
+        f"to {args.out_dir}"
+    )
+    print(f"wrote json report: {metrics_path}")
+    print(f"wrote markdown report: {report_path}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python3 -m experiments.bench.cli",
+        description=(
+            "Bench harness v0 (002-bench-harness-v0): deterministic trace "
+            "generator, bench-event-v1 schema, metrics aggregator and reports."
+        ),
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    gen = sub.add_parser(
+        "gen-trace",
+        help="generate a deterministic mixed short/long trace JSONL",
+    )
+    gen.add_argument("--out", required=True, help="output trace JSONL path")
+    gen.add_argument("--seed", type=int, default=0)
+    gen.add_argument("--num-requests", type=int, default=100)
+    gen.add_argument("--long-ratio", type=float, default=0.1)
+    gen.add_argument("--short-prompt-min", type=int, default=64)
+    gen.add_argument("--short-prompt-max", type=int, default=512)
+    gen.add_argument("--long-prompt-min", type=int, default=4096)
+    gen.add_argument("--long-prompt-max", type=int, default=32768)
+    gen.add_argument("--short-output-min", type=int, default=16)
+    gen.add_argument("--short-output-max", type=int, default=128)
+    gen.add_argument("--long-output-min", type=int, default=64)
+    gen.add_argument("--long-output-max", type=int, default=512)
+    gen.add_argument(
+        "--arrival-rate",
+        type=float,
+        default=2.0,
+        help="mean arrivals per second",
+    )
+    gen.add_argument("--start-ms", type=int, default=0)
+    gen.add_argument("--long-slo-ttft-ms", type=int, default=None)
+    gen.add_argument("--long-slo-tpot-ms", type=int, default=None)
+    gen.set_defaults(func=_cmd_gen_trace)
+
+    agg = sub.add_parser(
+        "aggregate",
+        help="aggregate trace + bench-event-v1 events into metrics/report",
+    )
+    agg.add_argument("--trace", required=True)
+    agg.add_argument("--events", required=True)
+    agg.add_argument("--out-json", default=None)
+    agg.add_argument("--out-md", default=None)
+    agg.add_argument("--model", default=None)
+    agg.add_argument("--hardware", default=None)
+    agg.add_argument("--data-source", default=None)
+    agg.add_argument(
+        "--meta",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="extra metadata (repeatable); param.X=... goes to meta.params.X",
+    )
+    agg.set_defaults(func=_cmd_aggregate)
+
+    demo = sub.add_parser(
+        "demo",
+        help=(
+            "run gen-trace -> synthetic events -> aggregate; writes a "
+            "synthetic fixture tagged data_source=synthetic-fixture "
+            "(NOT measurements)"
+        ),
+    )
+    demo.add_argument("--out-dir", required=True)
+    demo.add_argument("--seed", type=int, default=0)
+    demo.add_argument("--num-requests", type=int, default=20)
+    demo.set_defaults(func=_cmd_demo)
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+    ns = parser.parse_args(raw_argv)
+    command = " ".join(["python3", "-m", "experiments.bench.cli"] + raw_argv)
+    return int(ns.func(ns, command))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
