@@ -63,6 +63,8 @@ impl KvGeometry {
 pub enum AdmissionError {
     #[error("KV admission requires at least one domain")]
     NoDomains,
+    #[error("KV admission domain {domain} out of range for {domains} domains")]
+    DomainOutOfRange { domain: usize, domains: usize },
     #[error("KV admission domain count mismatch: {domains} domains vs {capacities} entries")]
     CountMismatch { domains: usize, capacities: usize },
     #[error("KV admission requires at least one layer")]
@@ -256,6 +258,241 @@ pub fn evaluate_demand(
         workspace_bytes_per_domain: vec![workspace; domains],
         total_kv_bytes_per_domain,
     })
+}
+
+/// 004: per-layer KV capacities for a standalone CP=1 request. The request owns
+/// its domain exclusively, so every layer reserves `prompt_tokens + max_tokens`
+/// positions (prompt prefix plus the full decode horizon).
+pub fn standalone_layer_capacities(
+    prompt_tokens: usize,
+    max_tokens: usize,
+    layers: usize,
+) -> Result<Vec<usize>, AdmissionError> {
+    if layers == 0 {
+        return Err(AdmissionError::NoLayers);
+    }
+    let capacity = prompt_tokens
+        .checked_add(max_tokens)
+        .ok_or(AdmissionError::ArithmeticOverflow)?;
+    Ok(vec![capacity; layers])
+}
+
+/// 004: evaluate a CP=1 request against a single domain using single-element
+/// slices `[raw[domain]]` / `[active[domain]]` and reusing `evaluate_demand`.
+/// All other domains are ignored, keeping the one-byte boundary, unknown
+/// capacity, overflow, and zero-geometry checks fail-closed.
+pub fn evaluate_standalone_demand(
+    raw_capacity_mb: &[u64],
+    active_kv_bytes: &[u64],
+    domain: usize,
+    prompt_tokens: usize,
+    max_tokens: usize,
+    layers: usize,
+    geom: &KvGeometry,
+    workspace_reserve_mb: u64,
+) -> Result<DemandEstimate, AdmissionError> {
+    if raw_capacity_mb.len() != active_kv_bytes.len() {
+        return Err(AdmissionError::CountMismatch {
+            domains: raw_capacity_mb.len(),
+            capacities: active_kv_bytes.len(),
+        });
+    }
+    if raw_capacity_mb.is_empty() {
+        return Err(AdmissionError::NoDomains);
+    }
+    if domain >= raw_capacity_mb.len() {
+        return Err(AdmissionError::DomainOutOfRange {
+            domain,
+            domains: raw_capacity_mb.len(),
+        });
+    }
+    let layer_capacities = standalone_layer_capacities(prompt_tokens, max_tokens, layers)?;
+    evaluate_demand(
+        &raw_capacity_mb[domain..domain + 1],
+        &active_kv_bytes[domain..domain + 1],
+        &[prompt_tokens],
+        &[layer_capacities],
+        *geom,
+        workspace_reserve_mb,
+    )
+}
+
+/// 004: verdict of pure-function CP=1 domain selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cp1DomainDecision {
+    Admissible {
+        domain: usize,
+        estimate: DemandEstimate,
+    },
+    WaitForCapacity,
+    NotAdmissible {
+        reason: String,
+    },
+}
+
+/// Rewrite the slice-relative domain index (always 0 inside single-domain
+/// evaluation) back to the cluster domain id for operator-facing errors.
+fn relabel_single_domain_error(error: AdmissionError, domain: usize) -> AdmissionError {
+    match error {
+        AdmissionError::CapacityExceeded {
+            active_kv_bytes,
+            required_kv_bytes,
+            workspace_bytes,
+            capacity_bytes,
+            ..
+        } => AdmissionError::CapacityExceeded {
+            domain,
+            active_kv_bytes,
+            required_kv_bytes,
+            workspace_bytes,
+            capacity_bytes,
+        },
+        AdmissionError::UnknownCapacity { .. } => AdmissionError::UnknownCapacity { domain },
+        other => other,
+    }
+}
+
+/// 004: pick the CP=1 domain with the largest remaining headroom
+/// (`capacity - workspace - active - total_kv`), breaking ties toward the
+/// smaller domain id. When no domain fits under the current ledger but an idle
+/// domain would fit, returns `WaitForCapacity`; when no single idle domain can
+/// ever fit, returns `NotAdmissible` with the capacity numbers in `reason`.
+pub fn select_cp1_domain(
+    raw_capacity_mb: &[u64],
+    active_kv_bytes: &[u64],
+    prompt_tokens: usize,
+    max_tokens: usize,
+    layers: usize,
+    geom: &KvGeometry,
+    workspace_reserve_mb: u64,
+) -> Cp1DomainDecision {
+    select_cp1_domain_excluding(
+        raw_capacity_mb,
+        active_kv_bytes,
+        &[],
+        prompt_tokens,
+        max_tokens,
+        layers,
+        geom,
+        workspace_reserve_mb,
+    )
+}
+
+/// 004: `select_cp1_domain` variant that skips domains the coordinator has
+/// already occupied (active CP=1 owners / active ring). The idle-ledger retry
+/// still scans every domain so `WaitForCapacity` vs `NotAdmissible` reflects
+/// raw capacity feasibility, not transient occupancy.
+pub fn select_cp1_domain_excluding(
+    raw_capacity_mb: &[u64],
+    active_kv_bytes: &[u64],
+    excluded_domains: &[usize],
+    prompt_tokens: usize,
+    max_tokens: usize,
+    layers: usize,
+    geom: &KvGeometry,
+    workspace_reserve_mb: u64,
+) -> Cp1DomainDecision {
+    if raw_capacity_mb.len() != active_kv_bytes.len() {
+        return Cp1DomainDecision::NotAdmissible {
+            reason: format!(
+                "capacity: raw capacity domains {} != active domains {}",
+                raw_capacity_mb.len(),
+                active_kv_bytes.len()
+            ),
+        };
+    }
+    let domains = raw_capacity_mb.len();
+    if domains == 0 {
+        return Cp1DomainDecision::NotAdmissible {
+            reason: "capacity: no domains".to_string(),
+        };
+    }
+    if layers == 0 {
+        return Cp1DomainDecision::NotAdmissible {
+            reason: format!("capacity: {}", AdmissionError::NoLayers),
+        };
+    }
+    if let Err(err) = standalone_layer_capacities(prompt_tokens, max_tokens, layers) {
+        return Cp1DomainDecision::NotAdmissible {
+            reason: format!("capacity: {err}"),
+        };
+    }
+    if let Err(err) = geom.bytes_per_token_per_layer() {
+        return Cp1DomainDecision::NotAdmissible {
+            reason: format!("capacity: {err}"),
+        };
+    }
+    let workspace = match workspace_bytes(workspace_reserve_mb) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return Cp1DomainDecision::NotAdmissible {
+                reason: format!("capacity: {err}"),
+            }
+        }
+    };
+
+    let mut best: Option<(usize, DemandEstimate, u64)> = None;
+    for domain in 0..domains {
+        if excluded_domains.contains(&domain) {
+            continue;
+        }
+        let Ok(estimate) = evaluate_standalone_demand(
+            raw_capacity_mb,
+            active_kv_bytes,
+            domain,
+            prompt_tokens,
+            max_tokens,
+            layers,
+            geom,
+            workspace_reserve_mb,
+        ) else {
+            continue;
+        };
+        let capacity_bytes = raw_capacity_mb[domain].saturating_mul(BYTES_PER_MIB);
+        let used = active_kv_bytes[domain]
+            .saturating_add(estimate.total_kv_bytes_per_domain[0])
+            .saturating_add(workspace);
+        let headroom = capacity_bytes.saturating_sub(used);
+        let replace = match &best {
+            None => true,
+            Some((_, _, best_headroom)) => headroom > *best_headroom,
+        };
+        if replace {
+            best = Some((domain, estimate, headroom));
+        }
+    }
+    if let Some((domain, estimate, _)) = best {
+        return Cp1DomainDecision::Admissible { domain, estimate };
+    }
+
+    let zeros = vec![0u64; domains];
+    let mut first_error: Option<(usize, AdmissionError)> = None;
+    for domain in 0..domains {
+        match evaluate_standalone_demand(
+            raw_capacity_mb,
+            &zeros,
+            domain,
+            prompt_tokens,
+            max_tokens,
+            layers,
+            geom,
+            workspace_reserve_mb,
+        ) {
+            Ok(_) => return Cp1DomainDecision::WaitForCapacity,
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some((domain, err));
+                }
+            }
+        }
+    }
+    let (domain, err) = first_error.unwrap_or((0, AdmissionError::NoDomains));
+    Cp1DomainDecision::NotAdmissible {
+        reason: format!(
+            "capacity: no single domain fits request: {}",
+            relabel_single_domain_error(err, domain)
+        ),
+    }
 }
 
 /// Per-domain KV byte budgets for the active-request ledger: raw capacity in
@@ -889,5 +1126,423 @@ mod tests {
         }
         assert_eq!(ledger.used_bytes(), &[40, 40]);
         assert_eq!(ledger.reserved_bytes(2), Some(&[40, 40][..]));
+    }
+
+    #[test]
+    fn standalone_layer_capacities_adds_prompt_and_max_tokens_per_layer() {
+        assert_eq!(
+            standalone_layer_capacities(256, 3, QWEN_LAYERS).unwrap(),
+            vec![259usize; QWEN_LAYERS]
+        );
+        assert_eq!(standalone_layer_capacities(1, 0, 2).unwrap(), vec![1, 1]);
+        assert_eq!(standalone_layer_capacities(0, 0, 1).unwrap(), vec![0]);
+        assert_eq!(
+            standalone_layer_capacities(1, 1, 0),
+            Err(AdmissionError::NoLayers)
+        );
+        assert_eq!(
+            standalone_layer_capacities(usize::MAX, 1, QWEN_LAYERS),
+            Err(AdmissionError::ArithmeticOverflow)
+        );
+    }
+
+    #[test]
+    fn evaluate_standalone_demand_matches_qwen_prompt_256_max_3() {
+        let estimate = evaluate_standalone_demand(
+            &[8192, 6633],
+            &[0, 0],
+            0,
+            256,
+            3,
+            QWEN_LAYERS,
+            &qwen_geometry(),
+            1536,
+        )
+        .unwrap();
+        assert_eq!(estimate.bytes_per_token_per_layer, 512);
+        // 24 * 256 * 512 = 3,145,728; 24 * 3 * 512 = 36,864; total 3,182,592.
+        assert_eq!(estimate.p_kv_bytes_per_domain, vec![3_145_728]);
+        assert_eq!(estimate.d_kv_bytes_per_domain, vec![36_864]);
+        assert_eq!(estimate.total_kv_bytes_per_domain, vec![3_182_592]);
+        assert_eq!(
+            estimate.workspace_bytes_per_domain,
+            vec![1536 * BYTES_PER_MIB]
+        );
+
+        // Domain 1 is evaluated on its own slice with the same demand shape.
+        let domain1 = evaluate_standalone_demand(
+            &[8192, 6633],
+            &[0, 0],
+            1,
+            256,
+            3,
+            QWEN_LAYERS,
+            &qwen_geometry(),
+            1536,
+        )
+        .unwrap();
+        assert_eq!(domain1.total_kv_bytes_per_domain, vec![3_182_592]);
+    }
+
+    #[test]
+    fn evaluate_standalone_demand_is_one_byte_strict_and_fail_closed() {
+        let raw = [1540u64];
+        let capacity = 1540 * BYTES_PER_MIB;
+        let workspace = 1536 * BYTES_PER_MIB;
+        let total = 3_182_592u64;
+        let active_exact = capacity - workspace - total;
+        evaluate_standalone_demand(
+            &raw,
+            &[active_exact],
+            0,
+            256,
+            3,
+            QWEN_LAYERS,
+            &qwen_geometry(),
+            1536,
+        )
+        .unwrap();
+        let error = evaluate_standalone_demand(
+            &raw,
+            &[active_exact + 1],
+            0,
+            256,
+            3,
+            QWEN_LAYERS,
+            &qwen_geometry(),
+            1536,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            AdmissionError::CapacityExceeded {
+                domain: 0,
+                active_kv_bytes: active_exact + 1,
+                required_kv_bytes: total,
+                workspace_bytes: workspace,
+                capacity_bytes: capacity,
+            }
+        );
+
+        assert_eq!(
+            evaluate_standalone_demand(
+                &[4096],
+                &[0, 0],
+                0,
+                256,
+                3,
+                QWEN_LAYERS,
+                &qwen_geometry(),
+                0
+            ),
+            Err(AdmissionError::CountMismatch {
+                domains: 1,
+                capacities: 2,
+            })
+        );
+        assert_eq!(
+            evaluate_standalone_demand(
+                &[],
+                &[],
+                0,
+                256,
+                3,
+                QWEN_LAYERS,
+                &qwen_geometry(),
+                0
+            ),
+            Err(AdmissionError::NoDomains)
+        );
+        assert_eq!(
+            evaluate_standalone_demand(
+                &[4096],
+                &[0],
+                1,
+                256,
+                3,
+                QWEN_LAYERS,
+                &qwen_geometry(),
+                0
+            ),
+            Err(AdmissionError::DomainOutOfRange {
+                domain: 1,
+                domains: 1,
+            })
+        );
+        assert_eq!(
+            evaluate_standalone_demand(
+                &[4096],
+                &[0],
+                0,
+                256,
+                3,
+                0,
+                &qwen_geometry(),
+                0
+            ),
+            Err(AdmissionError::NoLayers)
+        );
+        assert_eq!(
+            evaluate_standalone_demand(
+                &[u64::MAX],
+                &[0],
+                0,
+                256,
+                3,
+                QWEN_LAYERS,
+                &qwen_geometry(),
+                0
+            ),
+            Err(AdmissionError::UnknownCapacity { domain: 0 })
+        );
+        assert_eq!(
+            evaluate_standalone_demand(
+                &[4096],
+                &[0],
+                0,
+                usize::MAX,
+                1,
+                QWEN_LAYERS,
+                &qwen_geometry(),
+                0
+            ),
+            Err(AdmissionError::ArithmeticOverflow)
+        );
+    }
+
+    #[test]
+    fn select_cp1_domain_picks_only_admissible_domain() {
+        // 4 MiB fits 256+3 idle (3,182,592 bytes); 2 MiB cannot.
+        match select_cp1_domain(&[2, 4], &[0, 0], 256, 3, QWEN_LAYERS, &qwen_geometry(), 0) {
+            Cp1DomainDecision::Admissible { domain, estimate } => {
+                assert_eq!(domain, 1);
+                assert_eq!(estimate.total_kv_bytes_per_domain, vec![3_182_592]);
+            }
+            other => panic!("expected domain 1 admissible, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn select_cp1_domain_prefers_largest_headroom_and_breaks_ties_low() {
+        let tie = select_cp1_domain(
+            &[4096, 4096],
+            &[0, 0],
+            256,
+            3,
+            QWEN_LAYERS,
+            &qwen_geometry(),
+            0,
+        );
+        assert!(matches!(
+            tie,
+            Cp1DomainDecision::Admissible { domain: 0, .. }
+        ));
+
+        let larger = select_cp1_domain(
+            &[4096, 8192],
+            &[0, 0],
+            256,
+            3,
+            QWEN_LAYERS,
+            &qwen_geometry(),
+            0,
+        );
+        assert!(matches!(
+            larger,
+            Cp1DomainDecision::Admissible { domain: 1, .. }
+        ));
+
+        // Same raw capacity, domain 0 carries active load -> domain 1 wins.
+        let active = select_cp1_domain(
+            &[4096, 4096],
+            &[1000, 0],
+            256,
+            3,
+            QWEN_LAYERS,
+            &qwen_geometry(),
+            0,
+        );
+        assert!(matches!(
+            active,
+            Cp1DomainDecision::Admissible { domain: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn select_cp1_domain_skips_full_domain_and_excluded_occupied_domains() {
+        let total = 3_182_592u64;
+        // Both 4 MiB with workspace 0; domain 0 is one byte short of fitting.
+        let active0 = 4 * BYTES_PER_MIB - total + 1;
+        let decision = select_cp1_domain(
+            &[4, 4],
+            &[active0, 0],
+            256,
+            3,
+            QWEN_LAYERS,
+            &qwen_geometry(),
+            0,
+        );
+        assert!(matches!(
+            decision,
+            Cp1DomainDecision::Admissible { domain: 1, .. }
+        ));
+
+        // Without exclusion domain 1 wins on headroom; excluding it falls back
+        // to domain 0. Excluding every domain while idle capacity exists waits.
+        let skipped = select_cp1_domain_excluding(
+            &[4, 8],
+            &[0, 0],
+            &[1],
+            256,
+            3,
+            QWEN_LAYERS,
+            &qwen_geometry(),
+            0,
+        );
+        assert!(matches!(
+            skipped,
+            Cp1DomainDecision::Admissible { domain: 0, .. }
+        ));
+        let all_occupied = select_cp1_domain_excluding(
+            &[4, 8],
+            &[0, 0],
+            &[0, 1],
+            256,
+            3,
+            QWEN_LAYERS,
+            &qwen_geometry(),
+            0,
+        );
+        assert_eq!(all_occupied, Cp1DomainDecision::WaitForCapacity);
+    }
+
+    #[test]
+    fn select_cp1_domain_distinguishes_wait_for_capacity_from_not_admissible() {
+        let total = 3_182_592u64;
+        let active = 4 * BYTES_PER_MIB - total + 1;
+        assert_eq!(
+            select_cp1_domain(
+                &[4, 4],
+                &[active, active],
+                256,
+                3,
+                QWEN_LAYERS,
+                &qwen_geometry(),
+                0
+            ),
+            Cp1DomainDecision::WaitForCapacity
+        );
+
+        // 3 MiB < 3,182,592 bytes: fails even on an idle domain.
+        match select_cp1_domain(&[3, 3], &[0, 0], 256, 3, QWEN_LAYERS, &qwen_geometry(), 0) {
+            Cp1DomainDecision::NotAdmissible { reason } => {
+                assert!(
+                    reason.contains("no single domain fits request"),
+                    "reason: {reason}"
+                );
+                assert!(reason.contains("domain 0"), "reason: {reason}");
+                assert!(reason.contains("capacity="), "reason: {reason}");
+            }
+            other => panic!("expected NotAdmissible, got {other:?}"),
+        }
+        match select_cp1_domain(
+            &[3, 3],
+            &[100, 100],
+            256,
+            3,
+            QWEN_LAYERS,
+            &qwen_geometry(),
+            0,
+        ) {
+            Cp1DomainDecision::NotAdmissible { reason } => {
+                assert!(reason.contains("domain 0"), "reason: {reason}");
+            }
+            other => panic!("expected NotAdmissible, got {other:?}"),
+        }
+
+        // 1540 MiB - 1536 MiB workspace leaves 4 MiB for KV.
+        assert_eq!(
+            select_cp1_domain(
+                &[1540, 1540],
+                &[active, active],
+                256,
+                3,
+                QWEN_LAYERS,
+                &qwen_geometry(),
+                1536
+            ),
+            Cp1DomainDecision::WaitForCapacity
+        );
+        assert!(matches!(
+            select_cp1_domain(
+                &[1540, 1540],
+                &[0, 0],
+                256,
+                3,
+                QWEN_LAYERS,
+                &qwen_geometry(),
+                1536
+            ),
+            Cp1DomainDecision::Admissible { domain: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn select_cp1_domain_fail_closed_on_unknown_capacity_zero_layers_and_overflow() {
+        assert!(matches!(
+            select_cp1_domain(
+                &[u64::MAX, 4],
+                &[0, 0],
+                256,
+                3,
+                QWEN_LAYERS,
+                &qwen_geometry(),
+                0
+            ),
+            Cp1DomainDecision::Admissible { domain: 1, .. }
+        ));
+        match select_cp1_domain(
+            &[u64::MAX, u64::MAX],
+            &[0, 0],
+            256,
+            3,
+            QWEN_LAYERS,
+            &qwen_geometry(),
+            0,
+        ) {
+            Cp1DomainDecision::NotAdmissible { reason } => {
+                assert!(reason.contains("unknown capacity"), "reason: {reason}");
+                assert!(reason.contains("domain 0"), "reason: {reason}");
+            }
+            other => panic!("expected NotAdmissible, got {other:?}"),
+        }
+        assert!(matches!(
+            select_cp1_domain(&[4096], &[0], 256, 3, 0, &qwen_geometry(), 0),
+            Cp1DomainDecision::NotAdmissible { reason } if reason.contains("at least one layer")
+        ));
+        assert!(matches!(
+            select_cp1_domain(&[4096], &[0], usize::MAX, 1, QWEN_LAYERS, &qwen_geometry(), 0),
+            Cp1DomainDecision::NotAdmissible { reason } if reason.contains("overflow")
+        ));
+        assert!(matches!(
+            select_cp1_domain(&[4096], &[0, 0], 256, 3, QWEN_LAYERS, &qwen_geometry(), 0),
+            Cp1DomainDecision::NotAdmissible { reason } if reason.contains("!=")
+        ));
+        assert!(matches!(
+            select_cp1_domain(&[], &[], 256, 3, QWEN_LAYERS, &qwen_geometry(), 0),
+            Cp1DomainDecision::NotAdmissible { reason } if reason.contains("no domains")
+        ));
+        let zero_geom = KvGeometry {
+            num_kv_heads: 0,
+            ..qwen_geometry()
+        };
+        assert!(matches!(
+            select_cp1_domain(&[4096], &[0], 256, 3, QWEN_LAYERS, &zero_geom, 0),
+            Cp1DomainDecision::NotAdmissible { reason } if reason.contains("non-zero KV")
+        ));
+        assert!(matches!(
+            select_cp1_domain(&[4096], &[0], 256, 3, QWEN_LAYERS, &qwen_geometry(), u64::MAX),
+            Cp1DomainDecision::NotAdmissible { reason } if reason.contains("overflow")
+        ));
     }
 }
