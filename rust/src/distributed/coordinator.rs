@@ -12,6 +12,9 @@
 use crate::api::types::{InferenceJob, InferenceResult, StreamChunk};
 use crate::api::{build_router, ApiState};
 use crate::capacity::{admit_reserved_kv_bytes, capacity_mb_to_bytes};
+use crate::distributed::admission::{
+    evaluate_demand, kv_budgets_bytes, ActiveKvReservation, KvGeometry, ReservationGuard,
+};
 use crate::distributed::protocol::{
     recv_response_quic, send_command_quic, validate_stationary_continuation, WorkerCommand,
     WorkerResponse,
@@ -842,97 +845,8 @@ impl TraceSink {
     }
 }
 
-/// Per-request KV byte occupancy ledger for the HTTP service loop.
-///
-/// Tracks how many bytes each worker's KV budget is currently reserved by
-/// active requests. A request is admitted only if, on every domain, the active
-/// sum plus its own reservation stays within the worker budget. This is
-/// correctness accounting only — no paging, preemption, priority, eviction,
-/// or repair planning.
-struct ActiveKvReservation {
-    budgets: Vec<u64>,
-    per_domain_used: Vec<u64>,
-    by_request: HashMap<u64, Vec<u64>>,
-}
-
-impl ActiveKvReservation {
-    fn new(budgets: Vec<u64>) -> Self {
-        let domains = budgets.len();
-        Self {
-            budgets,
-            per_domain_used: vec![0; domains],
-            by_request: HashMap::new(),
-        }
-    }
-
-    /// Atomically reserve `required` bytes across all domains for `request_id`.
-    /// Succeeds only if every domain stays within budget; on failure nothing is
-    /// recorded. A live request cannot reserve twice.
-    fn try_reserve(&mut self, request_id: u64, required: &[u64]) -> Result<(), String> {
-        if self.by_request.contains_key(&request_id) {
-            return Err(format!("request {request_id} already has a KV reservation"));
-        }
-        if required.len() != self.budgets.len() {
-            return Err(format!(
-                "request {request_id} reservation has {} domains, ledger has {}",
-                required.len(),
-                self.budgets.len()
-            ));
-        }
-        let mut used = self.per_domain_used.clone();
-        for (domain, &bytes) in required.iter().enumerate() {
-            used[domain] = used[domain].checked_add(bytes).ok_or_else(|| {
-                format!("request {request_id} KV reservation overflow on domain {domain}")
-            })?;
-            if used[domain] > self.budgets[domain] {
-                return Err(format!(
-                    "request {request_id} KV reservation exceeds budget on domain {domain}: active+new={} budget={}",
-                    used[domain], self.budgets[domain]
-                ));
-            }
-        }
-        self.per_domain_used = used;
-        self.by_request.insert(request_id, required.to_vec());
-        Ok(())
-    }
-
-    /// Release one request's reservation exactly once. Repeated release of the
-    /// same id is a no-op; unknown ids are ignored, so accounting never goes
-    /// negative.
-    fn release(&mut self, request_id: u64) {
-        let Some(required) = self.by_request.remove(&request_id) else {
-            return;
-        };
-        for (domain, &bytes) in required.iter().enumerate() {
-            self.per_domain_used[domain] = self.per_domain_used[domain].saturating_sub(bytes);
-        }
-    }
-
-    fn reserved_bytes(&self, request_id: u64) -> Option<&[u64]> {
-        self.by_request.get(&request_id).map(Vec::as_slice)
-    }
-
-    fn used_bytes(&self) -> &[u64] {
-        &self.per_domain_used
-    }
-}
-
-/// RAII guard: releases the reservation if prefill fails after reserving, and
-/// keeps it once the request is admitted. Guarantees exactly-once release on
-/// every error path without scattering manual cleanup.
-struct ReservationGuard<'a> {
-    ledger: &'a mut ActiveKvReservation,
-    request_id: u64,
-    committed: bool,
-}
-
-impl Drop for ReservationGuard<'_> {
-    fn drop(&mut self) {
-        if !self.committed {
-            self.ledger.release(self.request_id);
-        }
-    }
-}
+// ActiveKvReservation and ReservationGuard live in distributed::admission
+// (003 FR-302) and are imported above; the ledger stays next to the model.
 
 /// Prefill a single request and return an `ActiveRequest` ready for decode batch.
 ///
@@ -950,6 +864,8 @@ fn prefill_single_request(
     chunk_sizes_override: &Option<Vec<usize>>,
     capacity_aware: bool,
     worker_capacities: &[u64],
+    raw_worker_capacities: &[u64],
+    workspace_reserve_mb: u64,
     kv_ledger: &mut ActiveKvReservation,
     rt: &tokio::runtime::Runtime,
     strategy: RingSchedulingStrategy,
@@ -965,6 +881,8 @@ fn prefill_single_request(
         chunk_sizes_override,
         capacity_aware,
         worker_capacities,
+        raw_worker_capacities,
+        workspace_reserve_mb,
         kv_ledger,
         rt,
         strategy,
@@ -985,6 +903,8 @@ fn prefill_single_request_inner(
     chunk_sizes_override: &Option<Vec<usize>>,
     capacity_aware: bool,
     worker_capacities: &[u64],
+    raw_worker_capacities: &[u64],
+    workspace_reserve_mb: u64,
     kv_ledger: &mut ActiveKvReservation,
     rt: &tokio::runtime::Runtime,
     strategy: RingSchedulingStrategy,
@@ -1068,9 +988,10 @@ fn prefill_single_request_inner(
     // Apply ring scheduling strategy (vanilla/striped/zigzag).
     let domain_inputs = apply_ring_strategy(&prompt_ids, &chunk_sizes, strategy);
 
-    // Byte-level KV admission: freeze this request's per-domain per-layer
-    // reservation and prove it fits before any worker sees a Prefill command.
-    // Unknown capacity, unit overflow, and one-byte-short all fail closed here.
+    // Byte-level KV admission (003 FR-302): freeze this request's per-domain
+    // per-layer reservation and prove active + (P + D) + workspace fits raw
+    // worker capacity before any worker sees a Prefill command. Unknown
+    // capacity, unit overflow, and one-byte-short all fail closed here.
     // keep_kv requests additionally reserve per-domain continuation headroom
     // for later append segments of the same session.
     let continuation_headroom = if job.keep_kv {
@@ -1097,26 +1018,21 @@ fn prefill_single_request_inner(
             return Err(format!("SD service KV byte admission failed: {error}"));
         }
     };
-    let budget_bytes = match capacity_mb_to_bytes(worker_capacities) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            let _ = job.tx.send(InferenceResult {
-                text: format!("[error: service KV byte admission failed: {error}]"),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                finish_reason: Some("error".to_string()),
-            });
-            return Err(format!("service KV byte admission failed: {error}"));
-        }
+    let geom = KvGeometry {
+        num_kv_heads: config.num_kv_heads(),
+        head_dim: config.head_dim(),
+        element_size_bytes: config.kv_element_size_bytes(),
     };
-    let admission = match admit_reserved_kv_bytes(
+    let active_before = kv_ledger.used_bytes().to_vec();
+    let estimate = match evaluate_demand(
+        raw_worker_capacities,
+        &active_before,
+        &chunk_sizes,
         &reservation,
-        &budget_bytes,
-        config.num_kv_heads(),
-        config.head_dim(),
-        config.kv_element_size_bytes(),
+        geom,
+        workspace_reserve_mb,
     ) {
-        Ok(admission) => admission,
+        Ok(estimate) => estimate,
         Err(error) => {
             let _ = job.tx.send(InferenceResult {
                 text: format!("[error: service KV byte admission failed: {error}]"),
@@ -1127,15 +1043,12 @@ fn prefill_single_request_inner(
             return Err(format!("service KV byte admission failed: {error}"));
         }
     };
-    println!(
-        "[coordinator] service request {} KV byte admission: required={:?} budget={budget_bytes:?} bytes_per_token_per_layer={} status=accepted",
-        job.request_id, admission.required_bytes_per_domain, admission.bytes_per_token_per_layer
-    );
 
     // Active-request accounting: atomically check active sum + this request
     // against every worker budget before dispatch. A guard releases the
     // reservation on any later prefill error; the caller commits it on success.
-    if let Err(error) = kv_ledger.try_reserve(job.request_id, &admission.required_bytes_per_domain)
+    if let Err(error) =
+        kv_ledger.try_reserve(job.request_id, &estimate.total_kv_bytes_per_domain)
     {
         let _ = job.tx.send(InferenceResult {
             text: format!("[error: {error}]"),
@@ -1145,11 +1058,17 @@ fn prefill_single_request_inner(
         });
         return Err(error);
     }
-    let mut reservation_guard = ReservationGuard {
-        ledger: kv_ledger,
-        request_id: job.request_id,
-        committed: false,
-    };
+    let mut reservation_guard = ReservationGuard::new(kv_ledger, job.request_id);
+    println!(
+        "[coordinator] service request {} KV byte admission: p_kv={:?} d_kv={:?} workspace={:?} active={:?} total_kv={:?} bytes_per_token_per_layer={} status=accepted",
+        job.request_id,
+        estimate.p_kv_bytes_per_domain,
+        estimate.d_kv_bytes_per_domain,
+        estimate.workspace_bytes_per_domain,
+        active_before,
+        estimate.total_kv_bytes_per_domain,
+        estimate.bytes_per_token_per_layer
+    );
 
     // Legacy chunk boundaries (only meaningful for vanilla; kept for ActiveRequest compatibility).
     let mut chunk_boundaries = vec![0usize];
@@ -2659,11 +2578,14 @@ pub fn run() {
     let mut scheduler = BatchScheduler::new(max_batch_size);
     println!("[coordinator] entering HTTP iterative scheduling mode (max_batch_size={max_batch_size}). Press Ctrl+C to exit.");
 
-    // Active-request KV byte ledger for the whole HTTP service lifetime.
-    // worker_capacities is already activation-reserve-adjusted at the source
-    // (right after the handshake), so all accounting paths agree.
-    let kv_budgets = capacity_mb_to_bytes(&worker_capacities)
-        .expect("worker capacities must be convertible to byte budgets");
+    // Active-request KV byte ledger for the whole HTTP service lifetime
+    // (003 FR-302): budget = raw worker capacity minus the per-domain
+    // activation workspace reserve; evaluate_demand checks active + total_kv
+    // + workspace against raw capacity. `worker_capacities` stays
+    // reserve-adjusted for sharding and frozen-schedule tickets.
+    let raw_capacity_mb: Vec<u64> = registry.capacities_mb();
+    let kv_budgets = kv_budgets_bytes(&raw_capacity_mb, args.activation_reserve_mb)
+        .expect("raw worker capacities must be convertible to byte budgets");
     let mut kv_ledger = ActiveKvReservation::new(kv_budgets);
 
     // 6c.0 observability: optional per-request JSONL trace sink. Disabled when
@@ -2814,6 +2736,8 @@ pub fn run() {
                                 &args.chunk_sizes,
                                 args.capacity_aware,
                                 &worker_capacities,
+                                &raw_capacity_mb,
+                                args.activation_reserve_mb,
                                 &mut kv_ledger,
                                 &rt,
                                 args.ring_strategy,
@@ -3229,71 +3153,6 @@ mod tests {
         assert!(record["completed_elapsed_ms"].as_u64().is_some());
         // cleanup
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn kv_ledger_accepts_two_individually_fitting_requests() {
-        let budgets = vec![100, 100];
-        let mut ledger = ActiveKvReservation::new(budgets);
-        ledger.try_reserve(1, &[40, 40]).unwrap();
-        ledger.try_reserve(2, &[40, 40]).unwrap();
-        assert_eq!(ledger.used_bytes(), &[80, 80]);
-        assert_eq!(ledger.reserved_bytes(1), Some(&[40, 40][..]));
-        assert_eq!(ledger.reserved_bytes(2), Some(&[40, 40][..]));
-    }
-
-    #[test]
-    fn kv_ledger_rejects_second_request_over_joint_budget() {
-        let budgets = vec![100, 100];
-        let mut ledger = ActiveKvReservation::new(budgets);
-        ledger.try_reserve(1, &[80, 80]).unwrap();
-        // Second request fits alone but not jointly: must fail atomically and
-        // leave the ledger untouched so the first request's reservation stands.
-        let error = ledger.try_reserve(2, &[60, 60]).unwrap_err();
-        assert!(error.contains("exceeds budget on domain 0"));
-        assert!(ledger.reserved_bytes(2).is_none());
-        assert_eq!(ledger.used_bytes(), &[80, 80]);
-        // Budget restores after the first request completes.
-        ledger.release(1);
-        assert_eq!(ledger.used_bytes(), &[0, 0]);
-        ledger.try_reserve(2, &[60, 60]).unwrap();
-        assert_eq!(ledger.reserved_bytes(2), Some(&[60, 60][..]));
-    }
-
-    #[test]
-    fn kv_ledger_duplicate_reserve_and_repeated_release_are_safe() {
-        let budgets = vec![100];
-        let mut ledger = ActiveKvReservation::new(budgets);
-        ledger.try_reserve(1, &[30]).unwrap();
-        assert!(ledger.try_reserve(1, &[30]).is_err());
-        // Repeated release is a no-op, never double-refund or negative.
-        ledger.release(1);
-        ledger.release(1);
-        ledger.release(999);
-        assert_eq!(ledger.used_bytes(), &[0]);
-        // A new request can take the freed budget.
-        ledger.try_reserve(2, &[30]).unwrap();
-        assert_eq!(ledger.used_bytes(), &[30]);
-    }
-
-    #[test]
-    fn kv_ledger_rejects_overflow_and_shape_mismatch() {
-        let budgets = vec![100];
-        let mut ledger = ActiveKvReservation::new(budgets);
-        // Overflow only triggers when the domain already has a live reservation.
-        ledger.try_reserve(1, &[50]).unwrap();
-        assert!(ledger
-            .try_reserve(2, &[u64::MAX])
-            .unwrap_err()
-            .contains("overflow"));
-        assert!(ledger
-            .try_reserve(3, &[10, 10])
-            .unwrap_err()
-            .contains("domains"));
-        // Failed attempts leave no accounting behind.
-        assert_eq!(ledger.used_bytes(), &[50]);
-        assert!(ledger.reserved_bytes(2).is_none());
-        assert!(ledger.reserved_bytes(3).is_none());
     }
 
     #[test]

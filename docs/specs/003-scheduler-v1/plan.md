@@ -53,7 +53,7 @@
 
 修改 `rust/src/distributed/coordinator.rs`：
 - prefill 准入处：`admission::evaluate_demand(...)` 计算分解与判定；账本预算由 `kv_budgets_bytes(raw_capacity_mb, activation_reserve_mb)` 建立（`raw_capacity_mb` 从注册表拿原始容量；`worker_capacities` 仍是扣减后的 tickets 供 sharding/schedule 使用）。
-- 日志：`service request {id} admission: p_kv={..} d_kv={..} workspace={..} active={..} status=accepted`。
+- 日志：`service request {id} KV byte admission: p_kv={..} d_kv={..} workspace={..} active={..} total_kv={..} bytes_per_token_per_layer={..} status=accepted`（保留 `KV byte admission` 与 `status=accepted` 关键字以兼容 `scripts/phase3_10_kv_wall_*.sh` 的日志抓取）。
 - 错误文本保持语义（内部错误转 `job.tx` 与 `Err`，fail-closed）。
 
 新增 `docs/CAPACITY_MODEL.md`：公式、参数表、实测来源与边界（`docs/PHASE3_KV_WALL_SCAN.md`、`reports/m0.3-two-domain-smoke/summary.md` 握手容量 8192/6633 MiB）、校准步骤（如何用新扫描更新 `workspace_reserve_mb` 与默认值）、未实证项声明。

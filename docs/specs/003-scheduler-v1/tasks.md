@@ -6,7 +6,7 @@
 
 - [x] **S1-1 资源注册与握手 v2（FR-301）**：`rust/src/distributed/registry.rs` + `protocol.rs` 握手 v2（向后兼容 v1）+ `worker_sdk/runtime.rs` 发 v2 + Python SDK v2 编解码/开关 + coordinator 接线（`WorkerRegistry` 唯一容量源）+ `GET /workers`。
   - DoD：注册表/握手 v1+v2/非法输入单测通过；`GET /workers` 路由单测；Python `py_compile` + `test_sdk_handshake.py` 通过；`cargo test --lib distributed::` 相关全绿。
-- [ ] **S1-2 准入模型（FR-302）**：`rust/src/distributed/admission.rs`（P/workspace/D 分解、`evaluate_demand`、`kv_budgets_bytes`、`ActiveKvReservation` 迁入）+ coordinator prefill 准入切换 + `docs/CAPACITY_MODEL.md`。
+- [x] **S1-2 准入模型（FR-302）**：`rust/src/distributed/admission.rs`（P/workspace/D 分解、`evaluate_demand`、`kv_budgets_bytes`、`ActiveKvReservation` 迁入）+ coordinator prefill 准入切换 + `docs/CAPACITY_MODEL.md`。
   - DoD：admission 纯函数单测（分解/越界一字节/联合预算/未知容量/溢出/非法计划）与 ledger 迁移测试全绿；coordinator 既有准入测试不回归；CAPACITY_MODEL.md 写明公式与实测来源。
 - [ ] **S1-3 策略接口与策略（FR-304）**：`rust/src/distributed/policy.rs`（FCFS/CapacityGreedy/SloAware + 工厂）+ scheduler pending profile + `CompletionRequest`/`InferenceJob` SLO 字段 + `--scheduling-policy` 开关。
   - DoD：三策略纯逻辑单测全绿；HTTP SLO 字段解析/透传单测；默认 `fcfs`。
