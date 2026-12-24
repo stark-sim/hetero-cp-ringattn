@@ -14,11 +14,11 @@
 - [x] **M0.2 bench harness v0**：混合负载生成器（短/长请求 trace）、统一 JSONL 日志、延迟/显存/字节统计脚本，落 `experiments/bench/`。→ `002-bench-harness-v0`（2026-12-24 完成；31 tests OK）。
 - [x] **M0.3 本地两域最小复现**：Mac MPS worker + laptop 4060 worker 跑通现有 coordinator 路径，并记录命令与原始日志（产出 002 规格前的冒烟记录）。（2026-12-24 完成：`reports/m0.3-two-domain-smoke/summary.md`）
 
-## M1 调度器 v1（对应 003-scheduler-v1，待开 spec）
+## M1 调度器 v1（对应 003-scheduler-v1）
 
 - [ ] **M1.1 资源注册与能力模型**：worker 握手扩展（容量、后端、链路提示）+ 注册表。
 - [ ] **M1.2 准入模型**：P 侧 KV/workspace + D 侧完整 KV 估算，以实测校准；接 `ActiveKvReservation`。
-- [ ] **M1.3 请求池 CP=1 + 弹性 CP 组生命周期**：组建立/释放可观测；G1/G2 实验（当前 commit 正确性 gate + 30k 准入）。
+- [ ] **M1.3 请求池 CP=1 + 弹性 CP 组生命周期**：组建立/释放可观测；G1/G2 实验（当前 commit 正确性 gate + 30k 准入）。注：003 交付控制面（请求池、组状态机、拒绝/策略/可观测），多域 ring 上每请求 CP=1 单域数据面需 worker 数据面改造，拆到 004 规格承接（见 003 spec §4 非目标）。
 - [ ] **M1.4 策略接口与 FCFS/容量贪心策略**。
 
 ## M2 对照与边界

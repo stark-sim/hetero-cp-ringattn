@@ -37,3 +37,4 @@ docs/specs/<NNN>-<feature>/
 | 000 | thesis-program | active | — |
 | 001 | g0-fail-closed | closed | 000 |
 | 002 | bench-harness-v0 | closed | 000, 001 |
+| 003 | scheduler-v1 | active | 000, 001, 002 |
