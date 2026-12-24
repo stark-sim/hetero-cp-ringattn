@@ -6,12 +6,12 @@
 
 - [x] **P0.1 方向与动机落图**（2026-12-24）：根图 `task-thesis-hetero-ecosystem-scheduling-20261224`、`decision-thesis-hetero-scheduling-direction-20261224`（PART_OF + GOVERNS 边）。
 - [x] **P0.2 SDD 规格体系**：`docs/specs/README.md` + `000-thesis-program/{spec,plan,tasks}.md`。
-- [ ] **P0.3 实验矩阵与指标字典**：把 E1–E7 开展成字段级 metrics（goodput、TTFT/TPOT 分位、注入计数、峰值显存、传输字节、staleness 等）与报告模板。
+- [~] **P0.3 实验矩阵与指标字典**：把 E1–E7 开展成字段级 metrics（goodput、TTFT/TPOT 分位、注入计数、峰值显存、传输字节、staleness 等）与报告模板。→ 并入 `002-bench-harness-v0`（`docs/METRICS.md`）。
 
 ## M0 可信基座
 
-- [ ] **M0.1 001-g0-fail-closed**（子规格 `docs/specs/001-g0-fail-closed/`）：五项 P1 修复 + 负对照。
-- [ ] **M0.2 bench harness v0**：混合负载生成器（短/长请求 trace）、统一 JSONL 日志、延迟/显存/字节统计脚本，落 `experiments/bench/`。
+- [x] **M0.1 001-g0-fail-closed**（子规格 `docs/specs/001-g0-fail-closed/`）：五项 P1 修复 + 负对照。
+- [~] **M0.2 bench harness v0**：混合负载生成器（短/长请求 trace）、统一 JSONL 日志、延迟/显存/字节统计脚本，落 `experiments/bench/`。→ `002-bench-harness-v0`。
 - [ ] **M0.3 本地两域最小复现**：Mac MPS worker + laptop 4060 worker 跑通现有 coordinator 路径，并记录命令与原始日志（产出 002 规格前的冒烟记录）。
 
 ## M1 调度器 v1（对应 003-scheduler-v1，待开 spec）

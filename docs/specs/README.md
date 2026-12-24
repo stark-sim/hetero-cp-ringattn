@@ -35,4 +35,5 @@ docs/specs/<NNN>-<feature>/
 | 编号 | 名称 | 状态 | 依赖 |
 |---|---|---|---|
 | 000 | thesis-program | active | — |
-| 001 | g0-fail-closed | active | 000 |
+| 001 | g0-fail-closed | closed | 000 |
+| 002 | bench-harness-v0 | active | 000, 001 |
