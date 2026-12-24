@@ -1,0 +1,265 @@
+# METRICS — 异构调度实验指标字典与事件 schema
+
+状态：v0（2026-12-24，`002-bench-harness-v0` / P0.3 交付物）
+实现：[`experiments/bench/`](../experiments/bench/README.md)（纯 Python 3.9，零第三方依赖）
+版本常量：事件 schema `bench-event-v1`，指标 schema `bench-metrics-v0`
+
+本文件是 E1–E7 实验的字段级契约：trace 记录格式、事件日志格式、指标精确定义与报告模板。
+所有字段名与 `experiments/bench/{trace_gen,schema,metrics,report}.py` 中的实现逐一对应；
+修改实现必须先改本文件。
+
+## 1. 诚实边界（强约束）
+
+- **未采集字段一律输出 `null`，不估算、不插值、不伪造**。报告表渲染为 `n/a`。
+- v0 聚合器不绑定具体 runtime：`bench-event-v1` 事件可由真实 worker、仿真器或测试夹具产出；
+  夹具必须显式标记（见 §7），不得把 `data_source=synthetic-fixture` 的报告写入论文实测表格。
+- 时间统一为**整数毫秒**（`ts_ms` / `arrival_ms`）；字节为 bytes；显存为 MB（`peak_mem_mb`）。
+- 本字典只定义字段与公式；E1–E7 的数据来源随各实验实现（`003-scheduler-v1` 及后续 spec）。
+
+## 2. Trace JSONL（`FR-201`）
+
+每行一条请求记录（JSON 对象，`keys` 排序、紧凑分隔符、LF 换行，同配置+seed 字节一致）：
+
+| 字段 | 类型 | 必填 | 含义 |
+|---|---|---|---|
+| `request_id` | string | 是 | 请求 ID，生成器输出 `r00000`… |
+| `arrival_ms` | int | 是 | 到达时间戳（ms），非递减 |
+| `kind` | string | 是 | `short` 或 `long` |
+| `prompt_tokens` | int | 是 | 输入 token 数 |
+| `max_output_tokens` | int | 是 | 输出 token 上限 |
+| `slo_ttft_ms` | int | 否 | 长请求 TTFT SLO 阈值（仅 long 记录） |
+| `slo_tpot_ms` | int | 否 | 长请求 TPOT SLO 阈值（仅 long 记录） |
+
+生成模型（`TraceConfig`）：到达间隔服从指数分布（均值 `1000 / arrival_rate_per_s` ms，首条位于 `start_ms`），
+`kind` 以概率 `long_ratio` 取 `long`；prompt / output token 在配置范围内均匀整数采样；
+随机源仅 `random.Random(seed)`，消费顺序固定（到达 → kind → prompt → output）。
+
+## 3. 事件 JSONL（`bench-event-v1`，`FR-202`）
+
+### 3.1 必填字段
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `v` | string | 固定 `"bench-event-v1"`，不匹配即拒绝 |
+| `ts_ms` | int ≥ 0 | 事件时间戳（ms） |
+| `request_id` | string | 非空，对应 trace 记录 |
+| `event` | string | 枚举见 §3.3 |
+
+### 3.2 可选 payload（缺省即省略；不得为凑字段编造）
+
+| 字段 | 类型 | 单位 | 说明 |
+|---|---|---|---|
+| `kind` | `"short"` \| `"long"` | — | 请求类别（冗余标注） |
+| `domain` | string | — | 执行域标签，如 `mac-mps:0`、`laptop-cuda:0` |
+| `tokens` | int ≥ 0 | tokens | 事件关联 token 数（如 prefill 的 prompt 数） |
+| `prompt_tokens` | int ≥ 0 | tokens | 输入 token 数 |
+| `output_tokens` | int ≥ 0 | tokens | 输出 token 数（`finished` 事件上用于 TPOT） |
+| `bytes_in` | number ≥ 0 | bytes | 该请求接收的 KV / 线上字节（`finished` 上计和） |
+| `bytes_out` | number ≥ 0 | bytes | 该请求发出的 KV / 线上字节（`finished` 上计和） |
+| `peak_mem_mb` | number ≥ 0 | MB | 观测到的峰值设备显存 |
+| `inject_count` | int ≥ 0 | 次 | 注入的对端块 / 探针计数（扰动实验，E4） |
+| `error` | string | — | `error` 事件的错误信息 |
+| `reason` | string | — | `rejected` 等事件的原因 |
+
+校验规则：未知字段/未知 event/版本不符/类型错误（bool 不算 int）/负值/空 `request_id` 一律抛
+`EventValidationError`；`load_events` 错误信息带 `path:行号`；`make_event` 跳过值为 `None` 的 payload。
+
+### 3.3 事件枚举（10 种）
+
+`arrival`、`admitted`、`rejected`、`prefill_start`、`prefill_end`、`first_token`、
+`decode_start`、`decode_end`、`finished`、`error`
+
+典型生命周期：
+
+- 短请求：`arrival → admitted → prefill_start → prefill_end → first_token → decode_start → decode_end → finished`
+- 被拒绝：`arrival → rejected`（`reason` 可选）
+- 失败：`arrival → admitted → … → error`
+
+## 4. 指标精确定义（`bench-metrics-v0`，`FR-203`）
+
+输入：trace（JSONL）+ events（JSONL）。按 `request_id` 关联；trace 中每条记录是分母基准。
+输出为一棵 JSON（字段如下），同时是报告渲染的数据源。
+
+### 4.1 观测窗口 `window_ms`
+
+```
+ts_pool = {trace[i].arrival_ms} ∪ {event.ts_ms for all events}
+window_ms = max(1, max(ts_pool) - min(ts_pool))      # 空输入时为 1
+```
+
+注意：不在 trace 中的事件（`notes.unmatched_events`）不进入任何请求统计，但其 `ts_ms` 计入窗口上界。
+
+### 4.2 计数与比率（`counts`）
+
+| 字段 | 定义 |
+|---|---|
+| `total` | trace 请求总数 |
+| `finished` | 存在 `finished` 事件的请求数 |
+| `error` | 存在 `error` 事件的请求数 |
+| `rejected` | 存在 `rejected` 事件的请求数 |
+| `completed_rate` | `finished / total`；`total == 0` 时为 `null` |
+| `long_total` | trace 中 `kind == "long"` 的请求数 |
+| `long_accepted` | 长请求中「存在 `admitted` 或 `finished` 事件」的数量 |
+| `long_acceptance_rate` | `long_accepted / long_total`；`long_total == 0` 时为 `null` |
+| `long_finished` | 长请求中存在 `finished` 事件的数量 |
+| `long_completion_rate` | `long_finished / long_total`；`long_total == 0` 时为 `null` |
+
+### 4.3 延迟分位（`latency.ttft_ms` / `latency.tpot_ms`）
+
+每个统计块：`{count, mean, p50, p90, p99}`；空样本 `count=0` 且其余为 `null`。
+
+**分位公式**（线性插值，`percentile(values, p)`）：样本升序排列为 \(x_0 \le \dots \le x_{n-1}\)，
+
+```
+rank = (n - 1) * p / 100
+lo = floor(rank), hi = min(lo + 1, n - 1), frac = rank - lo
+value = x_lo + (x_hi - x_lo) * frac          # p<=0 取 x_0；p>=100 取 x_{n-1}
+```
+
+**TTFT**：
+
+- 到达时间 `arrival_ts` = 该请求首个 `arrival` 事件的 `ts_ms`；若没有 `arrival` 事件，回退 trace 的 `arrival_ms`（trace 必填）。
+- `ttft_ms = first_token.ts_ms - arrival_ts`；按请求取首个 `first_token` 事件。
+- 缺 `first_token` 事件的请求**不进入** TTFT 样本，`notes.ttft_excluded` 加 1（包括 rejected / error 请求）。
+
+**TPOT**：
+
+- 仅当请求存在 `first_token` 与 `finished` 事件且 `finished.output_tokens > 1` 时：
+  `tpot_ms = (finished.ts_ms - first_token.ts_ms) / (output_tokens - 1)`。
+- 其余请求（未完成、缺 `output_tokens`、`output_tokens <= 1`）不进入 TPOT 样本，`notes.tpot_excluded` 加 1。
+
+### 4.4 SLO 与 goodput（`throughput`）
+
+对每个 `finished` 请求：
+
+- trace 记录提供 `slo_ttft_ms`：要求 TTFT 可计算且 `ttft_ms <= slo_ttft_ms`；
+- trace 记录提供 `slo_tpot_ms`：要求 TPOT 可计算且 `tpot_ms <= slo_tpot_ms`；
+- 未提供的 SLO 维度不约束；两个都未提供 → 视为满足。
+- **fail-closed**：提供了阈值但对应指标为 `null`（无法评估）或超出阈值 → 记 `slo_violated`。
+- 全部满足 → `slo_met`。
+
+```
+goodput_per_s = slo_met / (window_ms / 1000.0)
+```
+
+`throughput = {goodput_per_s, slo_met, slo_violated}`。空输入/全违约时 `goodput_per_s = 0.0`。
+
+### 4.5 资源与字节（`resources`）
+
+| 字段 | 定义 |
+|---|---|
+| `peak_mem_mb` | 关联到 trace 请求的全部事件中 `peak_mem_mb` 的最大值；从未采集则为 `null` |
+| `bytes_in` | 仅对存在 `finished` 的请求，取其 `finished` 事件的 `bytes_in` 求和；无则为 `null` |
+| `bytes_out` | 同上，对 `bytes_out` 求和 |
+| `inject_count` | 关联到 trace 请求的全部事件中 `inject_count` 求和（含 rejected/error 请求事件）；无则为 `null` |
+
+### 4.6 诊断计数（`notes`）
+
+| 字段 | 定义 |
+|---|---|
+| `ttft_excluded` | 未进入 TTFT 样本的 trace 请求数 |
+| `tpot_excluded` | 未进入 TPOT 样本的 trace 请求数 |
+| `unmatched_events` | `request_id` 不在 trace 中的事件数（忽略除窗口外的所有统计） |
+
+### 4.7 输出 JSON 结构
+
+```json
+{
+  "schema_version": "bench-metrics-v0",
+  "event_schema_version": "bench-event-v1",
+  "window_ms": 1520,
+  "counts": {"total": 4, "finished": 2, "error": 1, "rejected": 1,
+             "completed_rate": 0.5,
+             "long_total": 2, "long_accepted": 1, "long_acceptance_rate": 0.5,
+             "long_finished": 1, "long_completion_rate": 0.5},
+  "latency": {
+    "ttft_ms": {"count": 2, "mean": 125.0, "p50": 125.0, "p90": 145.0, "p99": 149.5},
+    "tpot_ms": {"count": 2, "mean": 36.25, "p50": 36.25, "p90": 47.25, "p99": 49.725}
+  },
+  "throughput": {"goodput_per_s": 1.3157894736842106, "slo_met": 2, "slo_violated": 0},
+  "resources": {"peak_mem_mb": 1024.0, "bytes_in": 3000.0, "bytes_out": 2800.0, "inject_count": 3},
+  "notes": {"ttft_excluded": 2, "tpot_excluded": 2, "unmatched_events": 0}
+}
+```
+
+（数值取自 `experiments/bench/tests/test_bench.py::SAMPLE_TRACE/SAMPLE_EVENTS` 手工样例。）
+
+## 5. E1–E7 → 指标字段映射
+
+只列「观测什么 → 用哪些字段/事件」，不预填任何实验结论。所有实验对照臂需在同报告
+`meta.params` / `meta.hardware` / `meta.model` 中固定并注明。
+
+| 实验（000 plan §3） | 主要观测 | 映射到本字典的字段 / 事件 |
+|---|---|---|
+| **E1 正确性 gate** | logits/argmax 差、注入计数、负对照 | 正确性 diff 在实验脚本输出（非本字典字段）；传输入口/次数用 `resources.inject_count`、`finished` 事件的 `inject_count` 与 `bytes_in`/`bytes_out`；`notes.unmatched_events` 作对齐自检 |
+| **E2 调度策略** | 混合负载 goodput、TTFT P50/P99、长请求成功率 | `throughput.goodput_per_s`、`throughput.slo_met/slo_violated`、`latency.ttft_ms.{p50,p99}`、`counts.long_acceptance_rate`、`counts.long_completion_rate`、`counts.completed_rate`；trace 需带 `slo_ttft_ms`/`slo_tpot_ms` |
+| **E3 容量边界** | 成功率、峰值显存 vs 模型 | `counts.completed_rate`、`counts.long_completion_rate`、`counts.error`、`counts.rejected`、`resources.peak_mem_mb`；扫描维度（域数/上下文长度/模型）写入 `meta.params` |
+| **E4 开销分解** | 传输字节、阶段耗时、CP 阈值曲线 | `resources.bytes_in/bytes_out`、`resources.inject_count`、`latency.tpot_ms.*`；阶段耗时由事件时间戳差计算（`prefill_end.ts_ms - prefill_start.ts_ms` 等），在分析脚本按事件枚举抽取 |
+| **E5 同构基线** | 最强单域 / 同构多卡 TP 同负载对照 | 与 E2 相同字段；`meta.hardware`/`meta.model`/`meta.params` 标注臂别；不可得时以归档证据边界说明 |
+| **E6 RL 调度** | samples/s、learner 利用率、staleness 分布、reward–steps | v0 仅通用字段：`counts`、`throughput`、`resources.inject_count`；`samples/s` 可由 `counts.finished / (window_ms/1000)` 近似；staleness/reward 属非目标（随 `005-rl-scheduling` 扩展 schema，版本号递增） |
+| **E7 仿真 sweep** | 策略空间全景 + 与 2 节点实测误差 | 复用全部字段；仿真器输出同为 `bench-event-v1` JSONL，报告 `meta.data_source` 填 `simulator:<name>`，实测与仿真分别出报告再对比 |
+
+## 6. 报告模板（`FR-204`）
+
+`write_report(metrics, meta, artifacts, out_json, out_md)` 同时产出：
+
+- **JSON**：`{"meta": {...}, "artifacts": [{"path", "sha256"}, ...], "metrics": {...}}`（`indent=2, sort_keys=True`）
+- **Markdown** 结构固定：
+
+```markdown
+# Bench report
+
+Metrics schema: `bench-metrics-v0`
+
+## Metadata
+
+| key | value |
+|---|---|
+| generated_at | 2026-12-24T00:00:00Z |
+| commit | <git HEAD 或 unknown> |
+| command | python3 -m experiments.bench.cli aggregate ... |
+| model | <模型标识> |
+| hardware | <硬件/域描述> |
+| data_source | runtime:<producer> / simulator:<name> / synthetic-fixture |
+| <extra meta key> | ... |
+| params.<name> | ... |
+
+## Metrics
+
+| metric | value |
+|---|---|
+| window_ms | ... |
+| counts.total | ... |
+| ...（§4.7 全部叶子字段，逐行）... | |
+
+## Artifacts
+
+| path | sha256 |
+|---|---|
+| trace.jsonl | <hex> |
+| events.jsonl | <hex> |
+```
+
+- 元数据头固定顺序：`generated_at`、`commit`、`command`、`model`、`hardware`、`data_source`，
+  其后为额外 key（`--meta k=v`），最后 `params.*`（`--meta param.k=v`）。
+- `generated_at` 为 UTC ISO-8601（`YYYY-MM-DDTHH:MM:SSZ`）；`commit` 取 `git rev-parse HEAD`，失败记 `unknown`；
+  `command` 为逻辑调用命令 `python3 -m experiments.bench.cli <args>`。
+- `artifacts` 至少包含输入的 `trace` 与 `events` 文件，SHA-256 由 `sha256_file`（`hashlib.sha256` 流式读取）计算。
+- 浮点渲染 `.3f`；`None` 渲染 `n/a`；布尔渲染 `true`/`false`。
+
+## 7. 合成夹具（只用于管道测试/演示）
+
+`experiments/bench/synth.py::synthesize_events` 提供确定性合成事件（`arrival/admitted/rejected/
+prefill_start/prefill_end/first_token/decode_start/decode_end/finished/error`），
+并支持可配置的 `reject_ratio`、`error_ratio`、每 token 解码耗时等。
+
+- 其输出**不是运行时测量**；`cli.py demo` 生成的报告强制标注 `data_source=synthetic-fixture`、`model=none`、`hardware=none`。
+- 单元测试用其验证管道；论文与实验报告禁止引用合成夹具数值作为结果。
+- 真实运行时埋点随 `003-scheduler-v1` 接入，由各 producer 在 `meta.data_source` 标明来源。
+
+## 8. v0 非目标与后续
+
+- 不做分窗时序/时间序列聚合（v0 为整窗单一聚合；E2/E5 曲线与 E7 sweep 后续扩展）。
+- 不做端到端 vLLM / worker 自动埋点（003）。
+- 不做 RL 专属指标（staleness、reward；005）。
+- 不做显著性检验与置信区间（分析脚本按论文需要另做，原始数据仍在 JSONL/JSON）。

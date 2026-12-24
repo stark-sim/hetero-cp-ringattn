@@ -29,7 +29,7 @@
 关键约定：
 - 时间统一整数毫秒 `ts_ms` / `arrival_ms`；窗口 `window_ms = max(ts_ms) - min(arrival_ms)`，下限 1ms。
 - 分位 `percentile(values, p)`：排序后 `rank = (n-1) * p / 100`，线性插值；空列表返回 None。
-- TTFT 取 `first_token.ts_ms - arrival.ts_ms`；若请求缺 `arrival` 或 `first_token` 则该请求不进入 TTFT 样本并在 `excluded` 计数。
+- TTFT 取 `first_token.ts_ms - arrival.ts_ms`（`arrival` 取首个 `arrival` 事件时间戳，缺失时回退 trace 的 `arrival_ms`）；缺 `first_token` 的请求不进入 TTFT 样本并计入 `notes.ttft_excluded`。
 - TPOT 取 `(finished.ts_ms - first_token.ts_ms) / (output_tokens - 1)`，`output_tokens <= 1` 时该请求 TPOT 为 null 不进入样本。
 - SLO 判定：trace 中请求提供 `slo_ttft_ms`/`slo_tpot_ms` 时，相应指标存在且 <= 阈值才算满足；未提供 SLO 的请求默认满足（goodput 等同于完成速率）。
 - 合成事件夹具仅用于测试（`tests` 内部构造），明确不冒充运行时数据。

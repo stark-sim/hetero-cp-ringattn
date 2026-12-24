@@ -4,13 +4,13 @@
 
 ## 指标字典与 harness v0
 
-- [ ] **B0-1** `docs/METRICS.md`：`bench-event-v1` schema + 指标精确定义 + E1–E7 字段映射 + 报告模板（P0.3 / FR-205）。
+- [x] **B0-1** `docs/METRICS.md`：`bench-event-v1` schema + 指标精确定义 + E1–E7 字段映射 + 报告模板（P0.3 / FR-205）。
   - DoD：字段名与 `experiments/bench/` 实现逐一对应。
-- [ ] **B0-2** `trace_gen.py` + `schema.py`：确定性混合负载 trace 与事件校验（FR-201/202）。
+- [x] **B0-2** `trace_gen.py` + `schema.py`：确定性混合负载 trace 与事件校验（FR-201/202）。
   - DoD：同 seed 字节一致；非法事件被拒绝；单测通过。
-- [ ] **B0-3** `metrics.py` + `report.py`：聚合、分位、goodput、SLO、SHA-256 报告（FR-203/204）。
+- [x] **B0-3** `metrics.py` + `report.py`：聚合、分位、goodput、SLO、SHA-256 报告（FR-203/204）。
   - DoD：手工样例精确值测试（error/rejected/SLO 违约/空输入）通过；报告含元数据头与哈希。
-- [ ] **B0-4** `cli.py` + `tests/test_bench.py` + `experiments/bench/README.md`：CLI 往返与全套单测（FR-206）。
+- [x] **B0-4** `cli.py` + `tests/test_bench.py` + `experiments/bench/README.md`：CLI 往返与全套单测（FR-206）。
   - DoD：`py_compile` OK；`python3 -m unittest discover -s experiments/bench/tests -p 'test_*.py' -v` 全绿；`gen-trace → aggregate` 往返通过。
 
 ## M0.3 两域冒烟记录
