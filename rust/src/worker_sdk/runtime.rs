@@ -402,6 +402,53 @@ impl WorkerRuntime {
                         peers.len()
                     );
                 }
+                WorkerCommand::StandalonePrefill {
+                    request_id,
+                    chunk,
+                    seq_offset,
+                    position_ids,
+                    layer_kv_capacities,
+                } => {
+                    let seq_offset = seq_offset as usize;
+                    let pos_slice = position_ids.as_deref();
+                    let (logits_vec, global_seq_len) = self
+                        .backend
+                        .standalone_prefill_request(
+                            request_id,
+                            &chunk,
+                            seq_offset,
+                            pos_slice,
+                            layer_kv_capacities.as_deref(),
+                        )
+                        .map_err(|e| format!("standalone prefill failed: {e}"))?;
+
+                    let logits_bytes: Vec<u8> =
+                        logits_vec.iter().flat_map(|&v| v.to_le_bytes()).collect();
+
+                    let resp = WorkerResponse::PrefillDone {
+                        request_id,
+                        last_logits_bytes: logits_bytes,
+                        global_seq_len,
+                    };
+                    send_response_quic(&mut self.coord_send, &resp, &rt_handle)
+                        .map_err(|e| format!("send StandalonePrefillDone failed: {e}"))?;
+                }
+                WorkerCommand::StandaloneDecode { request_id, token } => {
+                    let logits_vec = self
+                        .backend
+                        .standalone_decode_request(request_id, token)
+                        .map_err(|e| format!("standalone decode failed: {e}"))?;
+
+                    let logits_bytes: Vec<u8> =
+                        logits_vec.iter().flat_map(|&v| v.to_le_bytes()).collect();
+
+                    let resp = WorkerResponse::DecodeDone {
+                        request_id,
+                        logits_bytes,
+                    };
+                    send_response_quic(&mut self.coord_send, &resp, &rt_handle)
+                        .map_err(|e| format!("send StandaloneDecodeDone failed: {e}"))?;
+                }
                 WorkerCommand::Shutdown => {
                     println!("[worker {domain_id}] shutting down");
                     break;

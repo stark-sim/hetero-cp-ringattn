@@ -104,6 +104,32 @@ pub trait WorkerBackend: Send {
         self.decode(token)
     }
 
+    /// 004: request-aware standalone CP=1 prefill (no KV ring exchange).
+    ///
+    /// The full prompt runs on a single domain with expected-domains = 1.
+    /// Default implementation fails closed: backends that cannot execute
+    /// standalone requests must never silently fall back to ring exchange.
+    fn standalone_prefill_request(
+        &mut self,
+        request_id: u64,
+        chunk: &[i64],
+        seq_offset: usize,
+        position_ids: Option<&[i64]>,
+        _layer_kv_capacities: Option<&[usize]>,
+    ) -> Result<(Vec<f32>, usize), String> {
+        let _ = (request_id, chunk, seq_offset, position_ids);
+        Err("standalone CP=1 prefill is not supported by this backend".to_string())
+    }
+
+    /// 004: request-aware standalone CP=1 single-token decode (no ring exchange).
+    ///
+    /// Default implementation fails closed for the same reason as
+    /// `standalone_prefill_request`.
+    fn standalone_decode_request(&mut self, request_id: u64, token: i64) -> Result<Vec<f32>, String> {
+        let _ = (request_id, token);
+        Err("standalone CP=1 decode is not supported by this backend".to_string())
+    }
+
     /// 执行 batch decode forward（多个请求同时解码）。
     ///
     /// 默认实现是逐个调用 `decode_request()`。后端可以 override 此方法来提供
@@ -215,4 +241,53 @@ pub trait WorkerBackend: Send {
     ///
     /// `WorkerRuntime` 用此值在反序列化 peer KV tensor 时指定目标设备。
     fn device(&self) -> Device;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StubBackend;
+
+    impl WorkerBackend for StubBackend {
+        fn setup_kv_transports(&mut self, _transports: Vec<Box<dyn KvTransport>>) {}
+
+        fn prefill(
+            &mut self,
+            _chunk: &[i64],
+            _seq_offset: usize,
+            _position_ids: Option<&[i64]>,
+        ) -> Result<(Vec<f32>, usize), String> {
+            Err("stub prefill".to_string())
+        }
+
+        fn decode(&mut self, _token: i64) -> Result<Vec<f32>, String> {
+            Err("stub decode".to_string())
+        }
+
+        fn sync_global_seq_len(&mut self, _len: usize) {}
+
+        fn capacity_mb(&self) -> u64 {
+            0
+        }
+
+        fn num_layers(&self) -> usize {
+            1
+        }
+
+        fn device(&self) -> Device {
+            Device::Cpu
+        }
+    }
+
+    #[test]
+    fn standalone_defaults_fail_closed() {
+        let mut backend = StubBackend;
+        let err = backend
+            .standalone_prefill_request(1, &[1, 2], 0, None, None)
+            .unwrap_err();
+        assert!(err.contains("standalone CP=1 prefill"), "unexpected: {err}");
+        let err = backend.standalone_decode_request(1, 7).unwrap_err();
+        assert!(err.contains("standalone CP=1 decode"), "unexpected: {err}");
+    }
 }

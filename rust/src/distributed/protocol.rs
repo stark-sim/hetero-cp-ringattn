@@ -78,6 +78,19 @@ pub enum WorkerCommand {
     NixlPeers { peers: Vec<(u64, Vec<u8>, Vec<u8>)> },
     /// Shutdown the worker.
     Shutdown,
+    /// 004: CP=1 standalone prefill on a single domain (no KV ring exchange).
+    /// The full prompt chunk runs locally with effective domains = 1; responses
+    /// reuse `PrefillDone` and cleanup reuses `ReleaseRequest`.
+    StandalonePrefill {
+        request_id: u64,
+        chunk: Vec<i64>,
+        seq_offset: i64,
+        position_ids: Option<Vec<i64>>,
+        layer_kv_capacities: Option<Vec<usize>>,
+    },
+    /// 004: CP=1 standalone single-token decode on the request's owning domain.
+    /// Responses reuse `DecodeDone`.
+    StandaloneDecode { request_id: u64, token: i64 },
 }
 
 /// Response messages sent from worker to coordinator.
@@ -883,6 +896,52 @@ mod tests {
         assert_eq!(p.len(), 2);
         assert_eq!(p[0], (0, vec![1, 2, 3], vec![9, 8]));
         assert_eq!(p[1], (1, vec![4, 5], vec![7, 6]));
+    }
+
+    #[test]
+    fn standalone_commands_roundtrip_and_keep_legacy_tags() {
+        // Legacy enum tags 0..=9 must stay stable (Python SDK depends on them).
+        let shutdown = bincode::serialize(&WorkerCommand::Shutdown).unwrap();
+        assert_eq!(u32::from_le_bytes(shutdown[0..4].try_into().unwrap()), 9);
+
+        let prefill = WorkerCommand::StandalonePrefill {
+            request_id: 77,
+            chunk: vec![3, 5, 8],
+            seq_offset: 0,
+            position_ids: Some(vec![0, 1, 2]),
+            layer_kv_capacities: Some(vec![5, 5]),
+        };
+        let bytes = serialize(&prefill).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 10);
+        let decoded: WorkerCommand = deserialize(&bytes).unwrap();
+        let WorkerCommand::StandalonePrefill {
+            request_id,
+            chunk,
+            seq_offset,
+            position_ids,
+            layer_kv_capacities,
+        } = decoded
+        else {
+            panic!("expected StandalonePrefill command");
+        };
+        assert_eq!(request_id, 77);
+        assert_eq!(chunk, vec![3, 5, 8]);
+        assert_eq!(seq_offset, 0);
+        assert_eq!(position_ids, Some(vec![0, 1, 2]));
+        assert_eq!(layer_kv_capacities, Some(vec![5, 5]));
+
+        let decode = WorkerCommand::StandaloneDecode {
+            request_id: 77,
+            token: 42,
+        };
+        let bytes = serialize(&decode).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 11);
+        let decoded: WorkerCommand = deserialize(&bytes).unwrap();
+        let WorkerCommand::StandaloneDecode { request_id, token } = decoded else {
+            panic!("expected StandaloneDecode command");
+        };
+        assert_eq!(request_id, 77);
+        assert_eq!(token, 42);
     }
 
     // --- handshake v2 (003 FR-301) ---

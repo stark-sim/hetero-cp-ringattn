@@ -4,7 +4,7 @@
 
 ## 任务
 
-- [ ] **S4-1 worker standalone CP=1 数据面（FR-401）**：`protocol.rs` 追加 `StandalonePrefill`/`StandaloneDecode` variant；`WorkerBackend` trait 默认方法（Err）；`HcpRingAttentionBackend` `standalone` 模式（`set_standalone`、`use_decode_ring` 排除、`effective_domains`/`has_transport`）；`TchWorkerBackend` standalone prefill/decode + `RequestContext.standalone`；`runtime.rs` 命令分支；`python/hcp_worker_sdk/bincode.py` tag 10/11 明确报错。
+- [x] **S4-1 worker standalone CP=1 数据面（FR-401）**：`protocol.rs` 追加 `StandalonePrefill`/`StandaloneDecode` variant；`WorkerBackend` trait 默认方法（Err）；`HcpRingAttentionBackend` `standalone` 模式（`set_standalone`、`use_decode_ring` 排除、`effective_domains`/`has_transport`）；`TchWorkerBackend` standalone prefill/decode + `RequestContext.standalone`；`runtime.rs` 命令分支；`python/hcp_worker_sdk/bincode.py` tag 10/11 明确报错。
   - DoD：attention 层 standalone vs 单域 reference 输出一致且 mock transport 字节 0；tch_backend 层 `num_domains=2` standalone prefill+多步 decode vs `num_domains=1` reference argmax 一致、max/mean 差在阈值内；默认方法 Err 单测；ring 既有测试全绿；`cargo test --lib` 全绿；`py_compile` + Python 既有测试通过。
 - [ ] **S4-2 CP=1 单域准入与域选择（FR-402）**：`admission.rs` 新增 `standalone_layer_capacities` / `evaluate_standalone_demand` / `Cp1DomainDecision` / `select_cp1_domain`（可排除被占域）。
   - DoD：纯单测覆盖 headroom 选择/平手/被占跳过/一字节越界/空账本 Wait vs NotAdmissible/未知容量/溢出/零层；`admission::` 既有测试不回归。

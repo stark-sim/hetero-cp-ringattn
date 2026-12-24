@@ -41,6 +41,9 @@ pub struct RequestContext {
     pub kv_caches: KvCaches,
     pub global_seq_len: usize,
     pub is_prefill_done: bool,
+    /// 004: true when this request executes as standalone CP=1 (effective
+    /// domains = 1, no KV ring exchange).
+    pub standalone: bool,
 }
 
 /// 默认的 tch-rs Worker 后端。
@@ -129,6 +132,7 @@ impl TchWorkerBackend {
         seq_offset: usize,
         position_ids: Option<&[i64]>,
         layer_kv_capacities: Option<&[usize]>,
+        standalone: bool,
     ) -> Result<(Vec<f32>, usize), String> {
         let next_kv_caches = if let Some(capacities) = layer_kv_capacities {
             if capacities.len() != self.model.config.num_layers {
@@ -175,6 +179,7 @@ impl TchWorkerBackend {
             layer
                 .attention
                 .set_distributed(self.domain_id, seq_offset, None);
+            layer.attention.set_standalone(standalone);
         }
 
         if let Some(pos) = position_ids {
@@ -206,8 +211,14 @@ impl TchWorkerBackend {
         seq_offset: usize,
         position_ids: Option<&[i64]>,
         layer_kv_capacities: Option<&[usize]>,
+        standalone: bool,
     ) -> Result<(Vec<f32>, usize), String> {
         if self.request_contexts.contains_key(&request_id) {
+            if standalone {
+                return Err(format!(
+                    "request {request_id} already exists; standalone CP=1 prefill cannot extend an existing context"
+                ));
+            }
             let positions = position_ids.ok_or_else(|| {
                 format!(
                     "request {request_id} already exists; positioned continuation requires explicit position_ids"
@@ -222,13 +233,14 @@ impl TchWorkerBackend {
         }
 
         let (logits_vec, global_seq_len) =
-            self.do_prefill(chunk, seq_offset, position_ids, layer_kv_capacities)?;
+            self.do_prefill(chunk, seq_offset, position_ids, layer_kv_capacities, standalone)?;
         self.request_contexts.insert(
             request_id,
             RequestContext {
                 kv_caches: std::mem::replace(&mut self.kv_caches, self.model.create_kv_caches()),
                 global_seq_len: self.model.global_seq_len,
                 is_prefill_done: self.model.is_prefill_done,
+                standalone,
             },
         );
         Ok((logits_vec, global_seq_len))
@@ -302,6 +314,10 @@ impl TchWorkerBackend {
         self.model.global_seq_len = context.global_seq_len;
         self.model.is_prefill_done = context.is_prefill_done;
         self.model.prefill_position_ids = None;
+        // Continuation segments are ring-only (keep_kv/append requires ring).
+        for layer in self.model.layers.iter_mut() {
+            layer.attention.set_standalone(false);
+        }
         self.model
             .set_prefill_position_ids(position_ids, self.device);
 
@@ -921,10 +937,13 @@ impl WorkerBackend for TchWorkerBackend {
         seq_offset: usize,
         position_ids: Option<&[i64]>,
     ) -> Result<(Vec<f32>, usize), String> {
-        self.do_prefill(chunk, seq_offset, position_ids, None)
+        self.do_prefill(chunk, seq_offset, position_ids, None, false)
     }
 
     fn decode(&mut self, token: i64) -> Result<Vec<f32>, String> {
+        for layer in self.model.layers.iter_mut() {
+            layer.attention.set_standalone(false);
+        }
         let input = Tensor::from_slice(&[token])
             .unsqueeze(0)
             .to_device(self.device);
@@ -948,7 +967,7 @@ impl WorkerBackend for TchWorkerBackend {
         seq_offset: usize,
         position_ids: Option<&[i64]>,
     ) -> Result<(Vec<f32>, usize), String> {
-        self.do_request_prefill(request_id, chunk, seq_offset, position_ids, None)
+        self.do_request_prefill(request_id, chunk, seq_offset, position_ids, None, false)
     }
 
     fn prefill_request_with_reservation(
@@ -965,7 +984,45 @@ impl WorkerBackend for TchWorkerBackend {
             seq_offset,
             position_ids,
             layer_kv_capacities,
+            false,
         )
+    }
+
+    /// 004: standalone CP=1 prefill on this worker (effective domains = 1).
+    fn standalone_prefill_request(
+        &mut self,
+        request_id: u64,
+        chunk: &[i64],
+        seq_offset: usize,
+        position_ids: Option<&[i64]>,
+        layer_kv_capacities: Option<&[usize]>,
+    ) -> Result<(Vec<f32>, usize), String> {
+        self.do_request_prefill(
+            request_id,
+            chunk,
+            seq_offset,
+            position_ids,
+            layer_kv_capacities,
+            true,
+        )
+    }
+
+    /// 004: standalone CP=1 decode; rejects requests whose context is not standalone.
+    fn standalone_decode_request(
+        &mut self,
+        request_id: u64,
+        token: i64,
+    ) -> Result<Vec<f32>, String> {
+        let ctx = self
+            .request_contexts
+            .get(&request_id)
+            .ok_or_else(|| format!("request {request_id} not found"))?;
+        if !ctx.standalone {
+            return Err(format!(
+                "request {request_id} is not a standalone CP=1 request"
+            ));
+        }
+        self.decode_request(request_id, token)
     }
 
     /// Request-aware decode: uses the request's isolated KV cache.
@@ -978,6 +1035,10 @@ impl WorkerBackend for TchWorkerBackend {
         // Restore model state from the request's context before forward.
         self.model.global_seq_len = ctx.global_seq_len;
         self.model.is_prefill_done = ctx.is_prefill_done;
+        let standalone = ctx.standalone;
+        for layer in self.model.layers.iter_mut() {
+            layer.attention.set_standalone(standalone);
+        }
 
         let input = Tensor::from_slice(&[token])
             .unsqueeze(0)
@@ -3604,5 +3665,180 @@ mod tests {
             positions.sort_unstable();
             assert_eq!(positions, (0_i64..=8).collect::<Vec<_>>());
         }
+    }
+
+    // 004 FR-401: a num_domains=2 TchWorkerBackend executing a request in
+    // standalone CP=1 mode (prefill + multi-step decode) must match the
+    // num_domains=1 single-domain reference and never touch the ring transport.
+    #[test]
+    fn standalone_cp1_prefill_decode_matches_single_domain_reference() {
+        use crate::model::transport::{KvBlock, KvTransport, RingPacket};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountingTransport {
+            sends: Arc<AtomicUsize>,
+            packets: Arc<AtomicUsize>,
+        }
+
+        impl KvTransport for CountingTransport {
+            fn submit_send(&mut self, _block: &KvBlock) -> Result<(), String> {
+                self.sends.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn poll_recv(&mut self) -> Result<Option<KvBlock>, String> {
+                Ok(None)
+            }
+
+            fn flush_send(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn recv_kv_block(&mut self) -> Result<Option<KvBlock>, String> {
+                Ok(None)
+            }
+
+            fn supports_ring_packets(&self) -> bool {
+                true
+            }
+
+            fn submit_send_packet(&mut self, _packet: &RingPacket) -> Result<(), String> {
+                self.packets.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn poll_recv_packet(&mut self) -> Result<Option<RingPacket>, String> {
+                Ok(None)
+            }
+
+            fn recv_packet(&mut self) -> Result<Option<RingPacket>, String> {
+                Ok(None)
+            }
+        }
+
+        fn make_config() -> ModelConfig {
+            ModelConfig {
+                architectures: Some(vec!["LlamaForCausalLM".to_string()]),
+                hidden_size: 32,
+                num_layers: 2,
+                num_heads: 4,
+                num_kv_heads: Some(1),
+                intermediate_size: 64,
+                vocab_size: 100,
+                rope_theta: 10000.0,
+                rms_norm_eps: 1e-6,
+                tie_word_embeddings: false,
+                torch_dtype: Some("float32".to_string()),
+                hidden_act: "silu".to_string(),
+                max_position_embeddings: Some(128),
+                attention_dropout: 0.0,
+                bos_token_id: None,
+                eos_token_id: None,
+                use_cache: true,
+                sliding_window: None,
+                use_sliding_window: None,
+                partial_rotary_factor: 1.0,
+            }
+        }
+
+        let device = Device::Cpu;
+        let config = make_config();
+        tch::manual_seed(4042);
+        let weights = create_synthetic_weights(&config, device);
+
+        let sends = Arc::new(AtomicUsize::new(0));
+        let packets = Arc::new(AtomicUsize::new(0));
+        let mut standalone = TchWorkerBackend::from_model(
+            LlamaModel::from_weights(config.clone(), &weights, device, 2).unwrap(),
+            device,
+            0,
+        );
+        let transports: Vec<Box<dyn KvTransport>> = (0..config.num_layers)
+            .map(|_| {
+                Box::new(CountingTransport {
+                    sends: sends.clone(),
+                    packets: packets.clone(),
+                }) as Box<dyn KvTransport>
+            })
+            .collect();
+        standalone.setup_kv_transports(transports);
+
+        let mut reference = TchWorkerBackend::from_model(
+            LlamaModel::from_weights(config.clone(), &weights, device, 1).unwrap(),
+            device,
+            0,
+        );
+
+        let prompt: Vec<i64> = vec![3, 7, 11, 5, 9];
+        let positions: Vec<i64> = (0..prompt.len() as i64).collect();
+        let max_tokens = 3usize;
+        let capacities = vec![prompt.len() + max_tokens; config.num_layers];
+
+        let (logits_s, gsl_s) = standalone
+            .standalone_prefill_request(901, &prompt, 0, Some(&positions), Some(&capacities))
+            .unwrap();
+        let (logits_r, gsl_r) = reference
+            .prefill_request(901, &prompt, 0, Some(&positions))
+            .unwrap();
+        assert_eq!(gsl_s, prompt.len());
+        assert_eq!(gsl_r, prompt.len());
+        assert!(
+            standalone.request_contexts.get(&901).unwrap().standalone,
+            "standalone context must be flagged standalone"
+        );
+        assert!(!reference.request_contexts.get(&901).unwrap().standalone);
+
+        let assert_close = |a: &[f32], b: &[f32], label: &str| -> i64 {
+            assert_eq!(a.len(), b.len());
+            let ta = Tensor::from_slice(a);
+            let tb = Tensor::from_slice(b);
+            let max_diff = (&ta - &tb).abs().max().double_value(&[]);
+            let mean_diff = (&ta - &tb).abs().mean(Kind::Float).double_value(&[]);
+            let arg_a = ta.argmax(-1, false).int64_value(&[]);
+            let arg_b = tb.argmax(-1, false).int64_value(&[]);
+            println!(
+                "standalone {label}: argmax={arg_a}/{arg_b}, max_diff={max_diff:.6e}, mean_diff={mean_diff:.6e}"
+            );
+            assert_eq!(arg_a, arg_b, "standalone {label}: argmax mismatch");
+            assert!(max_diff < 1e-3, "standalone {label}: max diff {max_diff}");
+            assert!(mean_diff < 1e-4, "standalone {label}: mean diff {mean_diff}");
+            arg_a
+        };
+
+        let mut token_s = assert_close(&logits_s, &logits_r, "prefill");
+        for step in 0..(max_tokens - 1) {
+            let decode_s = standalone.standalone_decode_request(901, token_s).unwrap();
+            let decode_r = reference.decode_request(901, token_s).unwrap();
+            token_s = assert_close(
+                &decode_s,
+                &decode_r,
+                &format!("decode step {step}"),
+            );
+        }
+
+        let expected_positions: Vec<i64> =
+            (0..(prompt.len() + max_tokens - 1) as i64).collect();
+        for layer_idx in 0..config.num_layers {
+            let ctx = standalone.request_contexts.get(&901).unwrap();
+            let Some(KvCacheImpl::ReservedPositioned(shard)) = &ctx.kv_caches[layer_idx] else {
+                panic!("layer {layer_idx} did not use reserved KV");
+            };
+            assert_eq!(shard.positions(), expected_positions.as_slice());
+            assert_eq!(shard.committed_len(), expected_positions.len());
+        }
+        assert_eq!(sends.load(Ordering::SeqCst), 0, "standalone must not send KV blocks");
+        assert_eq!(packets.load(Ordering::SeqCst), 0, "standalone must not send ring packets");
+
+        // Fail-closed guards.
+        let err = standalone.standalone_decode_request(123, 1).unwrap_err();
+        assert!(err.contains("not found"), "unexpected: {err}");
+        reference.prefill_request(902, &prompt[..2], 0, None).unwrap();
+        let err = reference.standalone_decode_request(902, 1).unwrap_err();
+        assert!(err.contains("not a standalone"), "unexpected: {err}");
+        let err = standalone
+            .standalone_prefill_request(901, &prompt, 0, None, None)
+            .unwrap_err();
+        assert!(err.contains("already exists"), "unexpected: {err}");
     }
 }

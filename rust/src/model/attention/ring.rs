@@ -64,6 +64,10 @@ pub struct HcpRingAttentionBackend {
     /// 不再把 prefill KV 分区绕环重发；false 保持 legacy KV-resend 行为。
     /// 由 HCP_RING_DECODE_RING 控制（默认 "1"，"0" 回退 legacy）。
     decode_ring: bool,
+    /// 【004 standalone CP=1 模式】true 时本层把有效域数视为 1：忽略
+    /// kv_transport 只做本地 KV compute，并禁用 decode Q-ring 分片。
+    /// 由 TchWorkerBackend 在每个命令执行期按请求设置，默认 false。
+    standalone: bool,
 }
 
 /// 【解析 HCP_RING_DECODE_RING】默认启用 decode Q-ring；仅 "0" 回退 legacy KV-resend。
@@ -104,6 +108,7 @@ impl Default for HcpRingAttentionBackend {
             strategy: RingSchedulingStrategy::default(),
             kv_base_global_start: 0,
             decode_ring: true,
+            standalone: false,
         }
     }
 }
@@ -168,6 +173,7 @@ impl HcpRingAttentionBackend {
             strategy: RingSchedulingStrategy::default(),
             kv_base_global_start: 0,
             decode_ring: decode_ring_enabled_from_env(),
+            standalone: false,
         })
     }
 
@@ -922,7 +928,10 @@ impl HcpRingAttentionBackend {
         let mut perf_micro_block_count: usize = 0;
 
         // ====== 确定 chunk 大小 ======
-        let q_chunk_size = (seq_len as usize).div_ceil(self.num_domains).clamp(1, 2048);
+        let effective_num_domains = if self.standalone { 1 } else { self.num_domains };
+        let q_chunk_size = (seq_len as usize)
+            .div_ceil(effective_num_domains)
+            .clamp(1, 2048);
         let kv_chunk_size = if seq_len == 1 { 2048 } else { q_chunk_size };
 
         // micro KV block 大小：默认使用 kv_chunk_size，可通过 HCP_MICRO_KV_BLOCK_SIZE 覆盖
@@ -978,7 +987,7 @@ impl HcpRingAttentionBackend {
         }
 
         // ====== 准备本地 KV micro blocks ======
-        let has_transport = self.kv_transport.is_some();
+        let has_transport = self.kv_transport.is_some() && !self.standalone;
         let local_micro_blocks: Vec<KvBlock> = if has_transport {
             let is_single_token_decode = seq_len == 1 && attention_mask.is_none();
             let (k_to_send, v_to_send, _send_seq_end) = if is_single_token_decode {
@@ -1838,6 +1847,10 @@ impl AttentionBackend for HcpRingAttentionBackend {
     fn set_strategy(&mut self, strategy: RingSchedulingStrategy) {
         self.strategy = strategy;
     }
+
+    fn set_standalone(&mut self, standalone: bool) {
+        self.standalone = standalone;
+    }
     fn forward(
         &mut self,
         hidden_states: &Tensor, // 【输入】上一层的输出，shape: [batch, seq_len, hidden_size]
@@ -1922,6 +1935,7 @@ impl AttentionBackend for HcpRingAttentionBackend {
             && attention_mask.is_none()
             && self.decode_ring
             && self.num_domains > 1
+            && !self.standalone
             && self.is_prefill_done
             && self
                 .kv_transport
@@ -4307,5 +4321,164 @@ mod tests {
             qring_per_token_layer
         );
         println!("[comparison] both decode routes match full-KV reference; legacy replicates growth KV on every node (KV moves, comm O(T×d)), Q-ring keeps KV sharded (KV stationary, comm O(d))");
+    }
+
+    // 004 FR-401: standalone CP=1 attention on a num_domains=2 layer matches a
+    // single-domain (num_domains=1) reference for prefill + multi-step decode
+    // and never touches the ring transport.
+    #[test]
+    #[cfg(feature = "tch-backend")]
+    fn standalone_cp1_attention_matches_single_domain_and_sends_zero_bytes() {
+        use crate::model::cache::{ContiguousKvCache, KvCache};
+        use crate::model::transport::{KvBlock, KvTransport, RingPacket};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountingTransport {
+            sends: Arc<AtomicUsize>,
+            packets: Arc<AtomicUsize>,
+        }
+
+        impl KvTransport for CountingTransport {
+            fn submit_send(&mut self, _block: &KvBlock) -> Result<(), String> {
+                self.sends.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn poll_recv(&mut self) -> Result<Option<KvBlock>, String> {
+                Ok(None)
+            }
+
+            fn flush_send(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn recv_kv_block(&mut self) -> Result<Option<KvBlock>, String> {
+                Ok(None)
+            }
+
+            fn supports_ring_packets(&self) -> bool {
+                true
+            }
+
+            fn submit_send_packet(&mut self, _packet: &RingPacket) -> Result<(), String> {
+                self.packets.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn poll_recv_packet(&mut self) -> Result<Option<RingPacket>, String> {
+                Ok(None)
+            }
+
+            fn recv_packet(&mut self) -> Result<Option<RingPacket>, String> {
+                Ok(None)
+            }
+        }
+
+        let device = tch::Device::Cpu;
+        let hidden_size = 8i64;
+        let num_heads = 2i64;
+        let num_kv_heads = 1i64;
+        let head_dim = hidden_size / num_heads;
+        let scale = 1.0 / (head_dim as f64).sqrt();
+
+        tch::manual_seed(4041);
+        let wq = Tensor::randn([num_heads * head_dim, hidden_size], (Kind::Float, device));
+        let wk = Tensor::randn([num_kv_heads * head_dim, hidden_size], (Kind::Float, device));
+        let wv = Tensor::randn([num_kv_heads * head_dim, hidden_size], (Kind::Float, device));
+        let wo = Tensor::randn([hidden_size, num_heads * head_dim], (Kind::Float, device));
+        let rope = crate::model::layers::RotaryEmbedding::new(head_dim as usize, 128, 10000.0, device);
+
+        let sends = Arc::new(AtomicUsize::new(0));
+        let packets = Arc::new(AtomicUsize::new(0));
+        let mut standalone = HcpRingAttentionBackend {
+            q_proj: wq.shallow_clone(),
+            k_proj: wk.shallow_clone(),
+            v_proj: wv.shallow_clone(),
+            o_proj: wo.shallow_clone(),
+            rope: rope.clone(),
+            num_heads: num_heads as usize,
+            num_kv_heads: num_kv_heads as usize,
+            head_dim: head_dim as usize,
+            scale,
+            num_domains: 2,
+            layer_idx: 0,
+            kv_transport: Some(Box::new(CountingTransport {
+                sends: sends.clone(),
+                packets: packets.clone(),
+            })),
+            local_domain_id: 0,
+            ..Default::default()
+        };
+        standalone.set_distributed(0, 0, None);
+        standalone.set_standalone(true);
+
+        let mut reference = HcpRingAttentionBackend {
+            q_proj: wq,
+            k_proj: wk,
+            v_proj: wv,
+            o_proj: wo,
+            rope,
+            num_heads: num_heads as usize,
+            num_kv_heads: num_kv_heads as usize,
+            head_dim: head_dim as usize,
+            scale,
+            num_domains: 1,
+            layer_idx: 0,
+            ..Default::default()
+        };
+        reference.set_standalone(false);
+
+        let prompt_len = 6i64;
+        let dummy_mask = Tensor::zeros([1, 1, 1, 1], (Kind::Float, device));
+        let prefill_hidden = Tensor::randn([1, prompt_len, hidden_size], (Kind::Float, device));
+        let prefill_pos = Tensor::arange(prompt_len, (Kind::Int64, device)).unsqueeze(0);
+
+        let mut standalone_cache = ContiguousKvCache::new();
+        let mut reference_cache = ContiguousKvCache::new();
+
+        let out_s = standalone
+            .forward(
+                &prefill_hidden,
+                &prefill_pos,
+                Some(&mut standalone_cache),
+                Some(&dummy_mask),
+            )
+            .unwrap();
+        let out_r = reference
+            .forward(
+                &prefill_hidden,
+                &prefill_pos,
+                Some(&mut reference_cache),
+                Some(&dummy_mask),
+            )
+            .unwrap();
+        let prefill_diff = (&out_s - &out_r).abs().max().double_value(&[]);
+        assert!(
+            prefill_diff < 1e-4,
+            "standalone prefill differs from single-domain reference: {prefill_diff}"
+        );
+
+        for step in 0..2i64 {
+            let pos = Tensor::from_slice(&[prompt_len + step])
+                .to_kind(Kind::Int64)
+                .unsqueeze(0);
+            let hidden = Tensor::randn([1, 1, hidden_size], (Kind::Float, device));
+            let out_s = standalone
+                .forward(&hidden, &pos, Some(&mut standalone_cache), None)
+                .unwrap();
+            let out_r = reference
+                .forward(&hidden, &pos, Some(&mut reference_cache), None)
+                .unwrap();
+            let diff = (&out_s - &out_r).abs().max().double_value(&[]);
+            assert!(
+                diff < 1e-4,
+                "standalone decode step {step} differs from reference: {diff}"
+            );
+        }
+        assert_eq!(standalone_cache.seq_len(), (prompt_len + 2) as usize);
+        assert_eq!(reference_cache.seq_len(), (prompt_len + 2) as usize);
+        assert_eq!(sends.load(Ordering::SeqCst), 0, "standalone must not send KV blocks");
+        assert_eq!(packets.load(Ordering::SeqCst), 0, "standalone must not send ring packets");
     }
 }

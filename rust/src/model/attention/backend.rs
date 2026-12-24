@@ -49,6 +49,14 @@ pub trait AttentionBackend: Send {
         // Local backend 不需要调度策略，noop
     }
 
+    /// 004: per-request standalone CP=1 mode (effective domains = 1, no KV
+    /// ring exchange). Only `HcpRingAttentionBackend` implements this; other
+    /// backends are already local and treat it as a no-op.
+    #[allow(dead_code)]
+    fn set_standalone(&mut self, _standalone: bool) {
+        // Local backend 本身即单域，noop
+    }
+
     /// Return `&mut dyn Any` for downcasting to concrete backend types (debug only).
     #[cfg(feature = "tch-backend")]
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;

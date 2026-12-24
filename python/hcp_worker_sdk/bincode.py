@@ -96,6 +96,8 @@ CMD_RELEASE_REQUEST = 6
 CMD_NIXL_EXCHANGE = 7            # unsupported (hard error)
 CMD_NIXL_PEERS = 8               # unsupported (hard error)
 CMD_SHUTDOWN = 9
+CMD_STANDALONE_PREFILL = 10      # 004: unsupported by this worker (hard error)
+CMD_STANDALONE_DECODE = 11       # 004: unsupported by this worker (hard error)
 
 # WorkerResponse tags (must match Rust enum order)
 RESP_PREFILL_DONE = 0
@@ -207,6 +209,10 @@ def decode_command(data: bytes) -> dict:
         )
     elif tag in (CMD_NIXL_EXCHANGE, CMD_NIXL_PEERS):
         raise NotImplementedError(f"NIXL commands (tag {tag}) are not supported by the Python worker")
+    elif tag in (CMD_STANDALONE_PREFILL, CMD_STANDALONE_DECODE):
+        raise NotImplementedError(
+            f"standalone CP=1 commands (tag {tag}) are not supported by the Python worker"
+        )
     elif tag == CMD_SHUTDOWN:
         return {"kind": "Shutdown"}
     else:
