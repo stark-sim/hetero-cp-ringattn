@@ -51,11 +51,12 @@ class WorkerHandshake:
 @dataclass
 class WorkerCommand:
     """Coordinator → Worker 控制指令。"""
-    kind: str  # "Prefill" | "Decode" | "SyncGlobalSeqLen" | "Shutdown"
+    kind: str  # "Prefill" | "Decode" | "SyncGlobalSeqLen" | "ReleaseRequest" | "Shutdown"
     chunk: Optional[List[int]] = None       # Prefill 用
     seq_offset: Optional[int] = None        # Prefill 用
     token: Optional[int] = None             # Decode 用
     global_seq_len: Optional[int] = None    # SyncGlobalSeqLen 用
+    request_id: Optional[int] = None        # ReleaseRequest 用
 
     def to_dict(self) -> dict:
         d = {"kind": self.kind}
@@ -67,6 +68,8 @@ class WorkerCommand:
             d["token"] = self.token
         if self.global_seq_len is not None:
             d["global_seq_len"] = self.global_seq_len
+        if self.request_id is not None:
+            d["request_id"] = self.request_id
         return d
 
     @classmethod
@@ -77,6 +80,7 @@ class WorkerCommand:
             seq_offset=d.get("seq_offset"),
             token=d.get("token"),
             global_seq_len=d.get("global_seq_len"),
+            request_id=d.get("request_id"),
         )
 
     @classmethod
@@ -90,6 +94,10 @@ class WorkerCommand:
     @classmethod
     def sync_global_seq_len(cls, length: int) -> "WorkerCommand":
         return cls(kind="SyncGlobalSeqLen", global_seq_len=length)
+
+    @classmethod
+    def release_request(cls, request_id: int) -> "WorkerCommand":
+        return cls(kind="ReleaseRequest", request_id=request_id)
 
     @classmethod
     def shutdown(cls) -> "WorkerCommand":

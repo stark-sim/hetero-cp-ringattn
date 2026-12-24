@@ -6,6 +6,7 @@ and QUIC streams for peer KV ring exchange.
 """
 
 import asyncio
+import traceback
 import torch
 from typing import List, Optional, Tuple
 
@@ -75,37 +76,72 @@ class QuicWorkerServer:
         print(f"[worker {self.domain_id}] handshake sent, capacity={self.backend.capacity_mb} MB")
 
         # 3. Command loop
-        while True:
-            if shutdown_event is not None and shutdown_event.is_set():
-                print(f"[worker {self.domain_id}] shutdown event received, exiting command loop")
-                break
+        try:
+            while True:
+                if shutdown_event is not None and shutdown_event.is_set():
+                    print(f"[worker {self.domain_id}] shutdown event received, exiting command loop")
+                    break
 
+                try:
+                    cmd = await self.control_client.recv_command()
+                except ConnectionError:
+                    print(f"[worker {self.domain_id}] coordinator closed connection, exiting")
+                    break
+                kind = cmd["kind"]
+                print(f"[worker {self.domain_id}] received: {kind}")
+
+                if kind == "Shutdown":
+                    print(f"[worker {self.domain_id}] shutting down")
+                    break
+
+                resp = await self._dispatch_command(cmd)
+                if resp is not None:
+                    await self.control_client.send_response(**resp)
+        finally:
             try:
-                cmd = await self.control_client.recv_command()
-            except ConnectionError:
-                print(f"[worker {self.domain_id}] coordinator closed connection, exiting")
-                break
-            kind = cmd["kind"]
-            print(f"[worker {self.domain_id}] received: {kind}")
+                await self.control_client.close()
+            except Exception as e:
+                print(f"[worker {self.domain_id}] control client close warning: {e}")
+            await self.cleanup()
 
+    async def _dispatch_command(self, cmd: dict) -> Optional[dict]:
+        """Execute one control command; return a response dict or None.
+
+        Handler failures become an ``Error`` response (once per command) so
+        the coordinator fails fast instead of blocking on a missing reply.
+        Commands without a response (SyncGlobalSeqLen / ReleaseRequest)
+        return None.
+        """
+        kind = cmd["kind"]
+        try:
             if kind == "Prefill":
-                resp = await self._handle_prefill(cmd)
-                await self.control_client.send_response(**resp)
+                return await self._handle_prefill(cmd)
 
             elif kind == "SyncGlobalSeqLen":
                 self.global_seq_len = cmd["global_seq_len"]
                 print(f"[worker {self.domain_id}] synced global_seq_len = {self.global_seq_len}")
+                return None
+
+            elif kind == "ReleaseRequest":
+                request_id = cmd["request_id"]
+                release = getattr(self.backend, "release_request", None)
+                if callable(release):
+                    release(request_id)
+                print(f"[worker {self.domain_id}] released request {request_id}")
+                return None
 
             elif kind == "Decode":
-                resp = await self._handle_decode(cmd)
-                await self.control_client.send_response(**resp)
+                return await self._handle_decode(cmd)
 
-            elif kind == "Shutdown":
-                print(f"[worker {self.domain_id}] shutting down")
-                break
-
-        await self.control_client.close()
-        await self.cleanup()
+            else:
+                raise ValueError(f"unknown command: {kind}")
+        except Exception as e:
+            traceback.print_exc()
+            return {
+                "kind": "Error",
+                "request_id": cmd.get("request_id", 0),
+                "msg": f"{type(e).__name__}: {e}",
+            }
 
     async def cleanup(self) -> None:
         """Cleanup QUIC connections and peer resources."""
@@ -235,6 +271,10 @@ class QuicWorkerServer:
         my_len = len(chunk)
 
         if self.ring_mode == "rust":
+            if self.rust_peer is None:
+                raise RuntimeError(
+                    f"worker {self.domain_id}: ring_mode=rust but rust_peer is not initialized"
+                )
             rep = self.backend.num_heads // max(1, getattr(self.backend, "_num_kv_heads", self.backend.num_heads))
 
             async def exchange_layer(layer_idx: int, k: torch.Tensor, v: torch.Tensor):
@@ -256,6 +296,12 @@ class QuicWorkerServer:
 
             return await self.backend.prefill_ring_exact(
                 chunk, my_start, exchange_layer, self.domain_id, self.num_domains)
+
+        if self.kv_transport_out is None or self.kv_transport_in is None:
+            raise RuntimeError(
+                f"worker {self.domain_id}: num_domains={self.num_domains} but ring "
+                f"KV transports are not initialized"
+            )
 
         async def exchange_layer(layer_idx: int, k: torch.Tensor, v: torch.Tensor):
             block = KvBlock(layer_idx, my_start, my_start + my_len, k, v)
@@ -321,11 +367,17 @@ class QuicWorkerServer:
         peer, forward the received block next round. After num_domains-1
         rounds every worker has seen every domain's chunk exactly once.
         """
-        if self.num_domains <= 1 or self.kv_transport_out is None:
+        if self.num_domains <= 1:
             return
 
         if not prefill:
             return  # Skip decode phase KV exchange
+
+        if self.kv_transport_out is None or self.kv_transport_in is None:
+            raise RuntimeError(
+                f"worker {self.domain_id}: num_domains={self.num_domains} but ring "
+                f"KV transports are not initialized"
+            )
 
         for layer_idx in range(self.backend.num_layers):
             seq_start = self.seq_offset
@@ -339,6 +391,9 @@ class QuicWorkerServer:
                 await asyncio.gather(send_task, recv_task)
                 peer_block = recv_task.result()
                 if peer_block is None:
-                    break
+                    raise ConnectionError(
+                        f"worker {self.domain_id}: missing peer KV block at layer "
+                        f"{layer_idx} round {_round}"
+                    )
                 self.backend.apply_peer_kv(layer_idx, peer_block)
                 local_block = peer_block  # Forward to next peer

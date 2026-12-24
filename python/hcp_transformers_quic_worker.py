@@ -315,6 +315,27 @@ class TransformersBackend(HcpWorkerBackend):
             v_new = torch.cat([v_local, peer_block.v.to(v_local.device)], dim=2)
         self._set_kv_layer(layer_idx, k_new, v_new)
 
+    def release_request(self, request_id: int) -> None:
+        """丢弃单序列缓存的 KV/history（幂等）。
+
+        transformers backend 同时只持有一条序列（状态不按 request_id
+        分桶）；coordinator 在请求完成或失败后发 ReleaseRequest，因此清空
+        当前缓存总是安全的。未知 request_id 且状态已空时是 no-op。
+        """
+        self._history = []
+        self._past_key_values = None
+        self._layer_kv_start = [0] * self._num_layers
+        for attr in (
+            "_ring_my_start",
+            "_ring_my_end",
+            "_ring_my_len",
+            "_ring_prefill_total",
+            "_ring_domain_id",
+            "_ring_num_domains",
+        ):
+            if hasattr(self, attr):
+                delattr(self, attr)
+
     def _trim_last_token_from_cache(self):
         """从 KV cache 中移除最后一个 token 的 KV，用于 recalculate_logits。"""
         if self._past_key_values is None:

@@ -13,11 +13,11 @@
 
 ## G0-B Python worker（FR-102/103）
 
-- [ ] **G0-B1** `_recv_kv_block` 流错误改为抛错；核对所有调用点。
+- [x] **G0-B1** `_recv_kv_block` 流错误改为抛错；核对所有调用点。
   - DoD：单测（fake stream 抛错）通过；`py_compile` 通过。
-- [ ] **G0-B2** `cp_server.py` / `quic_server.py` / `server.py` 的 `None`/空块/`blocks[0]` 路径 fail-closed。
+- [x] **G0-B2** `cp_server.py` / `quic_server.py` / `server.py` 的 `None`/空块/`blocks[0]` 路径 fail-closed。
   - DoD：无静默 `break` 接受缺块；异常转为 `Error` 响应（尽力）；走查记录。
-- [ ] **G0-B3** `quic_server.py` 处理 `ReleaseRequest`（未知 id no-op，清理 per-request 状态）。
+- [x] **G0-B3** `quic_server.py` 处理 `ReleaseRequest`（未知 id no-op，清理 per-request 状态）。
   - DoD：单测覆盖分派与状态清理。
 
 ## G0-C vLLM 连接器（FR-104/105，插件仓 `hcp-vllm-plugin/`）

@@ -77,41 +77,78 @@ class CpVllmWorkerServer(QuicWorkerServer):
     # KV ring helpers
     # ------------------------------------------------------------------
     async def _send_own_kv(self) -> None:
-        """Send this worker's own chunk KV (all layers) to the peer."""
-        if self.num_domains <= 1 or self.kv_transport is None:
+        """Send this worker's own chunk KV (all layers) to the next peer."""
+        if self.num_domains <= 1:
             return
+        if self.kv_transport_out is None:
+            raise RuntimeError(
+                f"worker {self.domain_id}: num_domains={self.num_domains} but "
+                f"kv_transport_out is not initialized"
+            )
         start = self.seq_offset
         end = self.backend._global_seq_len
         for layer_idx in range(self.backend.num_layers):
             block = self.backend.get_kv_block(layer_idx, start, end)
-            await self.kv_transport._send_kv_block(block)
+            await self.kv_transport_out._send_kv_block(block)
         print(f"[worker {self.domain_id}] sent KV for [{start},{end}) "
               f"({self.backend.num_layers} layers)")
 
     async def _recv_all_context_kv(self) -> list:
         """Receive the prior domain's KV (all layers) to use as context."""
+        if self.num_domains <= 1:
+            return []
+        if self.kv_transport_in is None:
+            raise RuntimeError(
+                f"worker {self.domain_id}: num_domains={self.num_domains} but "
+                f"kv_transport_in is not initialized"
+            )
         blocks = []
-        if self.kv_transport is None:
-            return blocks
-        for _ in range(self.backend.num_layers):
-            block = await self.kv_transport._recv_kv_block()
+        for layer_idx in range(self.backend.num_layers):
+            block = await self.kv_transport_in._recv_kv_block()
             if block is None:
-                break
+                raise ConnectionError(
+                    f"worker {self.domain_id}: KV stream closed before context "
+                    f"layer {layer_idx}/{self.backend.num_layers}"
+                )
+            if block.layer_idx != layer_idx:
+                raise ConnectionError(
+                    f"worker {self.domain_id}: context KV layer out of order: "
+                    f"expected {layer_idx}, got {block.layer_idx}"
+                )
             blocks.append(block)
-        print(f"[worker {self.domain_id}] received context KV "
-              f"({len(blocks)} layers, "
-              f"[{blocks[0].global_seq_start},{blocks[0].global_seq_end}) "
-              f"if any)")
+        expected = self.backend.num_layers
+        if len(blocks) != expected:
+            raise ConnectionError(
+                f"worker {self.domain_id}: expected {expected} context KV "
+                f"blocks, got {len(blocks)}"
+            )
+        if blocks:
+            print(f"[worker {self.domain_id}] received context KV "
+                  f"({len(blocks)} layers, "
+                  f"[{blocks[0].global_seq_start},{blocks[0].global_seq_end}))")
         return blocks
 
     async def _recv_and_apply_peer_kv(self) -> None:
         """Receive the peer's KV (all layers) and merge it into our cache."""
-        if self.kv_transport is None:
+        if self.num_domains <= 1:
             return
-        for _ in range(self.backend.num_layers):
-            block = await self.kv_transport._recv_kv_block()
+        if self.kv_transport_in is None:
+            raise RuntimeError(
+                f"worker {self.domain_id}: num_domains={self.num_domains} but "
+                f"kv_transport_in is not initialized"
+            )
+        for layer_idx in range(self.backend.num_layers):
+            block = await self.kv_transport_in._recv_kv_block()
             if block is None:
-                break
+                raise ConnectionError(
+                    f"worker {self.domain_id}: KV stream closed before peer "
+                    f"layer {layer_idx}/{self.backend.num_layers}"
+                )
+            if block.layer_idx != layer_idx:
+                raise ConnectionError(
+                    f"worker {self.domain_id}: peer KV layer out of order: "
+                    f"expected {layer_idx}, got {block.layer_idx}"
+                )
             # Peer chunk was prefilled with global positions, so no rotation.
             self.backend.apply_peer_kv(block.layer_idx, block, rotate_delta=0)
         # The peer's chunk extends the global sequence; adopt the larger end.

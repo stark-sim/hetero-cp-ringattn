@@ -470,6 +470,18 @@ class TPTransformersBackend(HcpWorkerBackend):
     def head_dim(self) -> int:
         return self.engine.head_dim
 
+    def release_request(self, request_id: int) -> None:
+        """丢弃缓存的 KV 状态（rank 0 收到 ReleaseRequest 时调用）。
+
+        follower 不收控制面命令；它们在下一次 prefill 的 broadcast 驱动中
+        重建 `_cache_k/_cache_v/_cache_len`，而 decode 只发生在 prefill 之后，
+        因此只清 rank 0 的本地引用是安全的；未知 request_id 幂等。
+        """
+        self._cache_k = []
+        self._cache_v = []
+        self._cache_len = 0
+        self._last_logits = None
+
     def close(self) -> None:
         self.engine.close()
 

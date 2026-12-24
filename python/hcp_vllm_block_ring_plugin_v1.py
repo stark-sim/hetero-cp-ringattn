@@ -236,6 +236,21 @@ class VllmBlockRingPluginV1(HcpWorkerBackend):
         """
         self._global_seq_len = length
 
+    def release_request(self, request_id: int) -> None:
+        """Drop single-sequence bookkeeping (idempotent).
+
+        Blocks are allocated straight from the scheduler's block_pool and the
+        scheduler never tracks this bypass request, so they are not freed
+        here; the next prefill allocates fresh blocks and resets these fields.
+        """
+        self._history = []
+        self._combined_block_table = None
+        self._local_block_table = []
+        self._remote_block_table = []
+        self._query_block = None
+        self._global_seq_len = 0
+        self._local_seq_offset = 0
+
     def prefill(self, chunk: List[int], seq_offset: int) -> Tuple[torch.Tensor, int]:
         """Prefill the local chunk into freshly allocated blocks."""
         self._history = list(chunk)

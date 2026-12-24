@@ -212,6 +212,22 @@ class VllmBlockRingPlugin(HcpWorkerBackend):
         """Set the global sequence length when full token ids are unknown."""
         self._global_seq_len = length
 
+    def release_request(self, request_id: int) -> None:
+        """Drop single-sequence bookkeeping (idempotent).
+
+        Physical blocks are allocated directly from the block allocator (the
+        scheduler never tracks this PoC request), so they are not returned
+        here; the next prefill allocates fresh blocks and overwrites these
+        fields, so stale state can never be reused by a new request.
+        """
+        self._history = []
+        self._combined_block_table = None
+        self._local_block_table = []
+        self._remote_block_table = []
+        self._query_block = None
+        self._global_seq_len = 0
+        self._local_seq_offset = 0
+
     def _zero_block(self, physical_block_id: int) -> None:
         """Zero a physical block across all KV-cache layers."""
         for layer_idx in range(self.num_layers):

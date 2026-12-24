@@ -118,6 +118,10 @@ class VllmBackend(HcpWorkerBackend):
     def apply_peer_kv(self, layer_idx: int, peer_block: KvBlock) -> None:
         pass
 
+    def release_request(self, request_id: int) -> None:
+        """清空单序列 token 历史；vLLM 引擎内部无跨请求 KV 状态（幂等）。"""
+        self._history = []
+
     @property
     def capacity_mb(self) -> int:
         if self.device == "npu":

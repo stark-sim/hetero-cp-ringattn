@@ -87,6 +87,15 @@ class HcpWorkerBackend(ABC):
         """
         pass
 
+    def release_request(self, request_id: int) -> None:
+        """释放 request_id 对应的 per-request 状态（默认 no-op）。
+
+        coordinator 在请求正常完成或错误路径上都会发送 ReleaseRequest。
+        对未知 request_id 必须是幂等 no-op；持有 per-request KV/状态的
+        backend 必须重写它，避免显存随请求数增长或旧状态被复用。
+        """
+        pass
+
     @property
     @abstractmethod
     def capacity_mb(self) -> int:

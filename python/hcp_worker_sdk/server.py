@@ -8,6 +8,7 @@ import socket
 import struct
 import json
 import threading
+import traceback
 from typing import Optional
 from .types import WorkerCommand, WorkerResponse, WorkerHandshake
 from .backend import HcpWorkerBackend
@@ -75,22 +76,43 @@ class HcpWorkerServer:
             cmd = self._recv_command()
             print(f"[worker {self.domain_id}] received command: {cmd.kind}")
 
-            if cmd.kind == "Prefill":
-                resp = self._handle_prefill(cmd)
-            elif cmd.kind == "Decode":
-                resp = self._handle_decode(cmd)
-            elif cmd.kind == "SyncGlobalSeqLen":
-                self.global_seq_len = cmd.global_seq_len or 0
-                print(f"[worker {self.domain_id}] synced global_seq_len = {self.global_seq_len}")
-                continue  # no response needed for sync
-            elif cmd.kind == "Shutdown":
+            if cmd.kind == "Shutdown":
                 print(f"[worker {self.domain_id}] shutting down")
                 break
-            else:
-                resp = WorkerResponse.from_error(f"unknown command: {cmd.kind}")
 
+            resp = self._dispatch_command(cmd)
             if resp is not None:
                 self._send_response(resp)
+
+    def _dispatch_command(self, cmd: WorkerCommand) -> Optional[WorkerResponse]:
+        """处理一条控制指令；返回响应或 None（无需响应）。
+
+        处理异常转为 Error 响应，避免 coordinator 等一个不会来的回复。
+        """
+        if cmd.kind == "Prefill":
+            try:
+                return self._handle_prefill(cmd)
+            except Exception as e:
+                traceback.print_exc()
+                return WorkerResponse.from_error(f"prefill failed: {type(e).__name__}: {e}")
+        elif cmd.kind == "Decode":
+            try:
+                return self._handle_decode(cmd)
+            except Exception as e:
+                traceback.print_exc()
+                return WorkerResponse.from_error(f"decode failed: {type(e).__name__}: {e}")
+        elif cmd.kind == "SyncGlobalSeqLen":
+            self.global_seq_len = cmd.global_seq_len or 0
+            print(f"[worker {self.domain_id}] synced global_seq_len = {self.global_seq_len}")
+            return None
+        elif cmd.kind == "ReleaseRequest":
+            release = getattr(self.backend, "release_request", None)
+            if callable(release) and cmd.request_id is not None:
+                release(cmd.request_id)
+            print(f"[worker {self.domain_id}] released request {cmd.request_id}")
+            return None
+        else:
+            return WorkerResponse.from_error(f"unknown command: {cmd.kind}")
 
     def _handle_prefill(self, cmd: WorkerCommand) -> WorkerResponse:
         """处理 Prefill 命令。"""
@@ -141,6 +163,12 @@ class HcpWorkerServer:
         if not prefill:
             return  # decode 阶段跳过（所有 worker 已有相同完整 KV）
 
+        if self.transport is None:
+            raise RuntimeError(
+                f"worker {self.domain_id}: num_domains={self.num_domains} but "
+                f"transport is not initialized"
+            )
+
         for layer_idx in range(self.backend.num_layers):
             seq_start = self.seq_offset
             seq_end = self.global_seq_len
@@ -150,7 +178,10 @@ class HcpWorkerServer:
             for _round in range(self.num_domains - 1):
                 peer_block = self.transport.exchange_kv_block(local_block)
                 if peer_block is None:
-                    break
+                    raise ConnectionError(
+                        f"worker {self.domain_id}: missing peer KV block at layer "
+                        f"{layer_idx} round {_round} (transport returned None)"
+                    )
                 self.backend.apply_peer_kv(layer_idx, peer_block)
                 local_block = peer_block  # 转发给下一个 peer
 

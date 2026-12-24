@@ -17,7 +17,6 @@ import ipaddress
 import json
 import ssl
 import struct
-from typing import Optional
 
 import torch
 from aioquic.asyncio.client import connect
@@ -149,7 +148,10 @@ class QuicKvTransport(KvTransport):
         self.writer.write(frame)
         await self.writer.drain()
 
-    async def _recv_kv_block(self) -> Optional[KvBlock]:
+    async def _recv_kv_block(self) -> KvBlock:
+        # Fail-closed (FR-103): a truncated/closed stream is an error, never a
+        # normal end-of-exchange. Returning None here used to let callers
+        # `break` out of the ring loop and continue with missing KV.
         # Rust quinn workaround: skip 1-byte dummy on first recv
         if not self._recv_dummy_done:
             try:
@@ -157,22 +159,30 @@ class QuicKvTransport(KvTransport):
                 if dummy != b"\x00":
                     pass
                 self._recv_dummy_done = True
-            except (asyncio.IncompleteReadError, ConnectionResetError):
-                return None
+            except (asyncio.IncompleteReadError, ConnectionResetError) as e:
+                raise ConnectionError(
+                    f"KV stream closed during dummy handshake: {e}"
+                ) from e
 
         try:
             len_bytes = await self.reader.readexactly(4)
-        except (asyncio.IncompleteReadError, ConnectionResetError):
-            return None
+        except (asyncio.IncompleteReadError, ConnectionResetError) as e:
+            raise ConnectionError(f"KV stream closed before block header: {e}") from e
 
         meta_len = struct.unpack(">I", len_bytes)[0]
-        meta_bytes = await self.reader.readexactly(meta_len)
+        try:
+            meta_bytes = await self.reader.readexactly(meta_len)
+        except (asyncio.IncompleteReadError, ConnectionResetError) as e:
+            raise ConnectionError(f"KV stream closed in block metadata: {e}") from e
         meta = json.loads(meta_bytes.decode())
 
         k_bytes_len = meta["k_bytes"]
         v_bytes_len = meta["v_bytes"]
-        k_bytes = await self.reader.readexactly(k_bytes_len)
-        v_bytes = await self.reader.readexactly(v_bytes_len)
+        try:
+            k_bytes = await self.reader.readexactly(k_bytes_len)
+            v_bytes = await self.reader.readexactly(v_bytes_len)
+        except (asyncio.IncompleteReadError, ConnectionResetError) as e:
+            raise ConnectionError(f"KV stream closed in block payload: {e}") from e
 
         k = self._bytes_to_tensor(k_bytes, meta["k_shape"], self.device)
         v = self._bytes_to_tensor(v_bytes, meta["v_shape"], self.device)
@@ -192,7 +202,7 @@ class QuicKvTransport(KvTransport):
             v=v,
         )
 
-    async def _exchange_kv_block(self, block: KvBlock) -> Optional[KvBlock]:
+    async def _exchange_kv_block(self, block: KvBlock) -> KvBlock:
         """并发 send+recv，避免双方同时 send 导致的死锁。"""
         send_task = asyncio.create_task(self._send_kv_block(block))
         recv_task = asyncio.create_task(self._recv_kv_block())
@@ -205,7 +215,7 @@ class QuicKvTransport(KvTransport):
         send_task.result()  # raise if send failed
         return recv_task.result()
 
-    def exchange_kv_block(self, block: KvBlock) -> Optional[KvBlock]:
+    def exchange_kv_block(self, block: KvBlock) -> KvBlock:
         """同步接口：并发 send+recv。
 
         若当前无运行中的事件循环则新建一个运行；
