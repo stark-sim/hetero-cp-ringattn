@@ -44,16 +44,16 @@
 
 | FR | 任务 | 修复 commit | 验证命令与结果 |
 |----|------|-------------|----------------|
-| FR-101 | G0-A | hetero-cp-ringattn `335660a` | `cargo test`（环境变量见 plan §2）→ 164 passed / 0 failed / 5 ignored（基线 162 passed / 0 failed / 5 ignored） |
-| FR-102/103 | G0-B | hetero-cp-ringattn `d5a227b` | `python3 -m py_compile` 12 个 Python 文件 OK；`python3 python/test_sdk_fail_closed.py` → 46 tests OK |
-| FR-104/105 | G0-C | hcp-vllm-plugin `fb81d92`；hetero-cp-ringattn `ef52520` | 插件 `python3 -m unittest discover -s tests -p 'test_*.py' -v` → 26 tests OK（G0-D 后 31）；主仓 `python3 python/test_model_identity.py` → 6 tests OK |
-| FR-106 | G0-D1 | hcp-vllm-plugin `066a3ff`；hetero-cp-ringattn `b414252` | 插件 `python3 -m py_compile hcp_vllm_plugin/*.py tests/test_g0_connector.py validate_ring_*.py` OK；`python3 -m unittest discover -s tests -p 'test_*.py' -v` → 31 tests OK（+5 `RingP2pFailFastTest`） |
-| FR-107 | G0-D2 | hetero-cp-ringattn `b414252`（文档口径） | 静态核实：`rust/src/distributed/mod.rs` 无 `placement`；`capacity.rs:67` 无 `allocate_largest_remainder`（`placement.rs:781` 引用）；`git status placement.rs` = `??`；默认 `cargo test` 不含 placement |
+| FR-101 | G0-A | hetero-cp-ringattn `5e18415` | `cargo test`（环境变量见 plan §2）→ 164 passed / 0 failed / 5 ignored（基线 162 passed / 0 failed / 5 ignored） |
+| FR-102/103 | G0-B | hetero-cp-ringattn `a4e57e6` | `python3 -m py_compile` 12 个 Python 文件 OK；`python3 python/test_sdk_fail_closed.py` → 46 tests OK |
+| FR-104/105 | G0-C | hcp-vllm-plugin `fb81d92`；hetero-cp-ringattn `df1f196` | 插件 `python3 -m unittest discover -s tests -p 'test_*.py' -v` → 26 tests OK（G0-D 后 31）；主仓 `python3 python/test_model_identity.py` → 6 tests OK |
+| FR-106 | G0-D1 | hcp-vllm-plugin `066a3ff`；hetero-cp-ringattn `d14e1da` | 插件 `python3 -m py_compile hcp_vllm_plugin/*.py tests/test_g0_connector.py validate_ring_*.py` OK；`python3 -m unittest discover -s tests -p 'test_*.py' -v` → 31 tests OK（+5 `RingP2pFailFastTest`） |
+| FR-107 | G0-D2 | hetero-cp-ringattn `d14e1da`（文档口径） | 静态核实：`rust/src/distributed/mod.rs` 无 `placement`；`capacity.rs:67` 无 `allocate_largest_remainder`（`placement.rs:781` 引用）；`git status placement.rs` = `??`；默认 `cargo test` 不含 placement |
 
 11-07 审查 P1 逐条关闭：
 
 1. File/Ring connector preempt/resume 元数据 → FR-104，插件 `fb81d92`（`start_load_kv` 防御检查 `066a3ff`）。
-2. HcpFileConnector 模型身份校验 → FR-105，插件 `fb81d92` + 主仓 `ef52520`。
-3. QUIC recv 错误被 ring 循环接受 → FR-103（含 FR-102 ReleaseRequest），主仓 `d5a227b`。
-4. Coordinator 错误路径不发 ReleaseRequest → FR-101，主仓 `335660a`。
-5. 双节点 ring 默认路径无 P2P transport 进入 decode / placement.rs 挂载失败 → FR-106（插件 `066a3ff`）+ FR-107（主仓 `b414252`）。
+2. HcpFileConnector 模型身份校验 → FR-105，插件 `fb81d92` + 主仓 `df1f196`。
+3. QUIC recv 错误被 ring 循环接受 → FR-103（含 FR-102 ReleaseRequest），主仓 `a4e57e6`。
+4. Coordinator 错误路径不发 ReleaseRequest → FR-101，主仓 `5e18415`。
+5. 双节点 ring 默认路径无 P2P transport 进入 decode / placement.rs 挂载失败 → FR-106（插件 `066a3ff`）+ FR-107（主仓 `d14e1da`）。
