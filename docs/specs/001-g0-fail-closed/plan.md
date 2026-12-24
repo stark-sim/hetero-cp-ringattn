@@ -51,11 +51,28 @@
 
 ### 1.4 双节点 P2P fail-fast（FR-106）
 
-- 定位：按 11-07 审查描述检查「双节点 ring 默认路径」入口（Rust coordinator / Python worker 启动参数与文档）。确认后加最小启动校验或修正默认值/文档；若确认并非代码缺陷则记录为文档修正并在 evidence 说明。
+定位（插件仓 `hcp-vllm-plugin/`，非 Rust 路径）：
+
+- `hcp_vllm_plugin/ring_connector.py::_start_ring_transport`（L510 起）：`HCP_RING_DECODE_RING` 默认 `"1"`，WORKER 角色构造即调用；原实现 `ring_decode_order` 与 `ring_order` 均空时仅 `logger.warning(...)` 后 `return`，`_ring_transport = None`。
+- `hcp_vllm_plugin/ring_backend.py::register_decode_ring`（L175）接受 `transport=None`；`ring_backend.forward` L688-690 才在首个 decode step、且已释放 staging / 算完 local partial 后抛 `RuntimeError("HCP decode-ring requires the P2P ring transport; ...")`（`_decode_ring_enabled` L159 默认开启）。
+- 历史原因：commit `6eacec3` 将 `HCP_RING_DECODE_RING` 默认改为 1，`fb4a2b0` 删除 star HTTP decode 后只更新了 `validate_ring_decode_p2p.py` / `validate_ring_decode_split.py`；`README.md` 的「两进程 loopback」快速开始（producer/consumer 无 `ring_decode_order`/`ring_order`）与 4 个旧验证脚本（`validate_ring_connector.py`、`validate_ring_concurrent.py`、`validate_ring_relay.py`、`validate_ring_closure.py`，断言 bulk staging 计数）未同步 → 文档/默认路径会在无 P2P transport 时进入 decode。
+
+修正（插件仓）：
+
+- `ring_connector.py`：
+  - `_start_ring_transport`：`ring_decode_order` 与 `ring_order` 均空时，`self._consumer_side`（consumer/relay/ring）在构造期 `raise ValueError`（消息指明配置 `ring_decode_order`/`ring_order` 或 `HCP_RING_DECODE_RING=0`）；producer-only 仅 warning 后返回（不消费 prefix，无需 transport）。`ring_transport`/`ring_decode` 的 import 移到 guard 之后。
+  - `start_load_kv`：`streaming = _decode_ring_on()` 提前到 `need` 检查后；若 `streaming and self._ring_transport is None`（环境变量在 init 之后翻转等防御场景）在任何副作用（`_live`/`_chunk_refs`/`register_decode_ring`/线程启动）之前 `raise RuntimeError`。
+  - 模块 docstring 补齐 `ring_decode_order`/`ring_decode_port`/`ring_decode_index` 配置项与 decode-ring 实测口径。
+- `README.md`：两进程 loopback 章节加 fail-fast 提示（默认 1 需配 order，否则 init `ValueError`；下列 loopback 只走 HTTP staging 需 `HCP_RING_DECODE_RING=0`）；env 表新增 `HCP_RING_DECODE_RING`（默认 1；0 = legacy HTTP-staging 对照路径，非 memory-split）；验证脚本列表标注 legacy 与 `validate_ring_decode_p2p.py`。
+- 4 个 legacy 验证脚本：`os.environ.setdefault("HCP_RING_DECODE_RING", "0")`，明确 pin 到 HTTP-staging 路径（无 P2P transport）。
+- `tests/test_g0_connector.py` 新增 `RingP2pFailFastTest`（5 例）：consumer/relay/ring 缺 order 构造期 `ValueError`；`HCP_RING_DECODE_RING=0` 时 consumer 可构造且无 transport；producer-only 不报错；配置 `ring_decode_order`+`ring_decode_index` 时以 stub `ring_transport`/`ring_decode` 验证 `init_ring_transport(addrs, idx)` 被调用并绑定 `_ring_transport`/`_ring_node`；`start_load_kv` 在 env 翻转后、副作用前抛 `RuntimeError`。
+
+验证：`python3 -m py_compile hcp_vllm_plugin/*.py tests/test_g0_connector.py validate_ring_*.py` 通过；`python3 -m unittest discover -s tests -p 'test_*.py' -v` → `Ran 31 tests ... OK`（原 26 + 新 5）。
 
 ### 1.5 placement.rs 口径（FR-107）
 
-- `rust/src/distributed/mod.rs` 不声明 `placement`；不修改该未跟踪文件；在 `docs/specs/001-g0-fail-closed/plan.md` 与图记忆写明「out-of-tree draft, 不参与 G0 构建；启用前需补 `capacity::allocate_largest_remainder` + 测试」。
+- 核实（主仓 `hetero-cp-ringattn/`）：`rust/src/distributed/mod.rs` 仅声明 `protocol/coordinator/scheduler/transport`（L15-18）与 `#[cfg(feature = "tch-backend")] pub mod worker;`（L21），无 `placement`；`rust/src/lib.rs:18` 为 `mod capacity;`；`rust/src/capacity.rs:67` 只有 `pub fn allocate_by_capacity`，无 `allocate_largest_remainder`；`rust/src/distributed/placement.rs:781` 调 `crate::capacity::allocate_largest_remainder(total, weights)`；`git status --short rust/src/distributed/placement.rs` → `??`（未跟踪）。结论：挂载即编译失败，与 11-07 审查一致。
+- 处置口径：G0 不挂载、不编译、不删除（保留原始工作）；`placement.rs` 为 out-of-tree draft；任何启用尝试必须先补 `capacity::allocate_largest_remainder`（或改用现有 `allocate_by_capacity`）并带测试；默认 `cargo test` 不含 `placement`。
 
 ## 2. 验证命令
 

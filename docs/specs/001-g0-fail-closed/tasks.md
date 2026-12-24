@@ -31,9 +31,9 @@
 
 ## G0-D 其他（FR-106/107）
 
-- [ ] **G0-D1** 双节点 ring 默认无 P2P transport 的入口定位 + fail-fast 或文档修正。
+- [x] **G0-D1** 双节点 ring 默认无 P2P transport 的入口定位 + fail-fast 或文档修正。
   - DoD：给出定位文件/行与修正或「非代码缺陷」证据说明。
-- [ ] **G0-D2** `placement.rs` 口径记录（不挂载、out-of-tree draft、启用条件）。
+- [x] **G0-D2** `placement.rs` 口径记录（不挂载、out-of-tree draft、启用条件）。
   - DoD：spec/plan/图记忆一致；默认构建不含 placement。
 
 ## 收尾
