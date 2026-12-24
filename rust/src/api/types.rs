@@ -109,6 +109,14 @@ pub struct MetricsResponse {
     pub failed_requests: u64,
     pub queued_requests: u64,
     pub active_requests: u64,
+    /// Requests rejected before entering the pending pool (003 FR-303).
+    pub rejected_requests: u64,
+    /// Request groups that reached `Active` after a successful prefill.
+    pub groups_formed: u64,
+    /// Request groups released after request completion.
+    pub groups_released: u64,
+    /// Requests recorded as terminal `Rejected` groups.
+    pub groups_rejected: u64,
 }
 
 /// Snapshot of one registered worker served by `GET /workers` (003 FR-301).

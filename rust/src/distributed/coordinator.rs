@@ -13,14 +13,19 @@ use crate::api::types::{InferenceJob, InferenceResult, StreamChunk};
 use crate::api::{build_router, ApiState};
 use crate::capacity::{admit_reserved_kv_bytes, capacity_mb_to_bytes};
 use crate::distributed::admission::{
-    evaluate_demand, kv_budgets_bytes, ActiveKvReservation, KvGeometry, ReservationGuard,
+    evaluate_demand, kv_budgets_bytes, ActiveKvReservation, AdmissionError, KvGeometry,
+    ReservationGuard,
+};
+use crate::distributed::groups::GroupRegistry;
+use crate::distributed::policy::{
+    PendingView, PolicyDecision, SchedulingPolicy, SchedulingView,
 };
 use crate::distributed::protocol::{
     recv_response_quic, send_command_quic, validate_stationary_continuation, WorkerCommand,
     WorkerResponse,
 };
 use crate::distributed::registry::WorkerRegistry;
-use crate::distributed::scheduler::{ActiveRequest, BatchScheduler};
+use crate::distributed::scheduler::{ActiveRequest, BatchScheduler, PendingJob, RequestProfile};
 use crate::model::attention::strategy::{
     build_assignment, build_domain_positions, RingSchedulingStrategy,
 };
@@ -707,6 +712,9 @@ fn process_single_request_inner(
 /// Hop counts are derived from the known N/L formulas — prefill runs
 /// `layers * (domains - 1)` hops, each decode step the same — so they stay
 /// consistent with the ring invariants without per-hop instrumentation.
+/// 003 FR-303 adds the request-group lifecycle projection (`cp_degree`,
+/// `group_state`, `group_formed_elapsed_ms`, `group_released_elapsed_ms`,
+/// `reject_reason`).
 #[derive(Clone, Debug, serde::Serialize)]
 struct RequestTrace {
     request_id: u64,
@@ -723,6 +731,11 @@ struct RequestTrace {
     error: Option<String>,
     prefill_hops: usize,
     decode_hops: usize,
+    cp_degree: usize,
+    group_state: String,
+    group_formed_elapsed_ms: u64,
+    group_released_elapsed_ms: u64,
+    reject_reason: Option<String>,
 }
 
 /// JSONL sink for per-request traces (6c.0). Disabled when no path is given;
@@ -766,6 +779,7 @@ impl TraceSink {
 
     fn enqueue(&mut self, request_id: u64) {
         let now = self.elapsed_ms();
+        let cp_degree = self.domains.max(1);
         self.in_flight
             .entry(request_id)
             .or_insert_with(|| RequestTrace {
@@ -783,8 +797,51 @@ impl TraceSink {
                 error: None,
                 prefill_hops: 0,
                 decode_hops: 0,
+                cp_degree,
+                group_state: "pending".to_string(),
+                group_formed_elapsed_ms: 0,
+                group_released_elapsed_ms: 0,
+                reject_reason: None,
             })
             .enqueued_elapsed_ms = now;
+    }
+
+    /// Record that the request's group became `Active` (prefill succeeded or
+    /// a session append continued the group). `formed_elapsed_ms` is the
+    /// coordinator-relative formation time.
+    fn group_active(&mut self, request_id: u64, formed_elapsed_ms: u64) {
+        if let Some(trace) = self.in_flight.get_mut(&request_id) {
+            trace.group_state = "active".to_string();
+            trace.group_formed_elapsed_ms = formed_elapsed_ms;
+            trace.group_released_elapsed_ms = 0;
+            trace.reject_reason = None;
+        }
+    }
+
+    /// Record that the request's group was released on the completion path.
+    fn group_released(&mut self, request_id: u64) {
+        let now = self.elapsed_ms();
+        if let Some(trace) = self.in_flight.get_mut(&request_id) {
+            trace.group_state = "released".to_string();
+            trace.group_released_elapsed_ms = now;
+        }
+    }
+
+    /// Record that the request's group failed (prefill/append/decode error).
+    fn group_failed(&mut self, request_id: u64) {
+        let now = self.elapsed_ms();
+        if let Some(trace) = self.in_flight.get_mut(&request_id) {
+            trace.group_state = "failed".to_string();
+            trace.group_released_elapsed_ms = now;
+        }
+    }
+
+    /// Record that the request was rejected before forming an active group.
+    fn group_rejected(&mut self, request_id: u64, reason: String) {
+        if let Some(trace) = self.in_flight.get_mut(&request_id) {
+            trace.group_state = "rejected".to_string();
+            trace.reject_reason = Some(reason);
+        }
     }
 
     fn prefill_accepted(
@@ -859,6 +916,74 @@ impl TraceSink {
 // ActiveKvReservation and ReservationGuard live in distributed::admission
 // (003 FR-302) and are imported above; the ledger stays next to the model.
 
+/// Three-tier per-domain chunk planning shared by the scheduler's admission
+/// probe and the prefill path (003 FR-303).
+///
+/// Tier 1: explicit `--chunk-sizes` override (validated against the domain
+/// count and prompt length); tier 2: capacity-aware split; tier 3: even split.
+/// Every domain must receive at least one token. On error returns
+/// `(short, detailed)`: `short` matches the prefill `Err(...)` text and
+/// `detailed` matches the `[error: ...]` result text sent on `job.tx`.
+fn plan_chunk_sizes(
+    prompt_tokens: usize,
+    chunk_sizes_override: &Option<Vec<usize>>,
+    capacity_aware: bool,
+    worker_capacities: &[u64],
+    num_domains: usize,
+) -> Result<Vec<usize>, (String, String)> {
+    let chunk_sizes: Vec<usize> = if let Some(sizes) = chunk_sizes_override {
+        if sizes.len() != num_domains {
+            return Err((
+                "--chunk-sizes length must match num_domains".to_string(),
+                format!(
+                    "--chunk-sizes length ({}) must match num_domains ({})",
+                    sizes.len(),
+                    num_domains
+                ),
+            ));
+        }
+        let sum: usize = sizes.iter().sum();
+        if sum != prompt_tokens {
+            return Err((
+                "--chunk-sizes sum must equal prompt length".to_string(),
+                format!(
+                    "--chunk-sizes sum ({}) must equal prompt length ({})",
+                    sum, prompt_tokens
+                ),
+            ));
+        }
+        sizes.clone()
+    } else if capacity_aware && prompt_tokens >= num_domains {
+        crate::capacity::allocate_by_capacity(prompt_tokens, worker_capacities)
+    } else {
+        let chunk_size = prompt_tokens.div_ceil(num_domains).max(1);
+        let mut chunks = Vec::with_capacity(num_domains);
+        let mut offset = 0usize;
+        for i in 0..num_domains {
+            let end = if i == num_domains - 1 {
+                prompt_tokens
+            } else {
+                (offset + chunk_size).min(prompt_tokens)
+            };
+            chunks.push(end - offset);
+            offset = end;
+        }
+        chunks
+    };
+    for (i, size) in chunk_sizes.iter().enumerate() {
+        if *size == 0 {
+            return Err((
+                format!("prompt too short for {num_domains} domains"),
+                format!(
+                    "prompt too short: domain {} received 0 tokens (total {} tokens, {} domains). Each domain needs at least 1 token.",
+                    i, prompt_tokens, num_domains
+                ),
+            ));
+        }
+    }
+    Ok(chunk_sizes)
+}
+
 /// Prefill a single request and return an `ActiveRequest` ready for decode batch.
 ///
 /// On prefill failure, sends an error result via `job.tx` and returns `Err`.
@@ -932,69 +1057,27 @@ fn prefill_single_request_inner(
         .map_err(|e| format!("encode failed: {e}"))?;
     let prompt_ids: Vec<i64> = encoding.get_ids().iter().map(|&id| id as i64).collect();
     let prompt_tokens = prompt_ids.len();
-    let seq_len = prompt_ids.len() as i64;
 
-    // Chunk allocation (same three-tier logic as process_single_request)
-    let chunk_sizes: Vec<usize> = if let Some(ref sizes) = chunk_sizes_override {
-        if sizes.len() != num_domains {
+    // Chunk allocation shares the scheduler's admission-probe plan so the
+    // prefill reservation and the pending-queue probe cannot drift (003 FR-303).
+    let chunk_sizes = match plan_chunk_sizes(
+        prompt_tokens,
+        chunk_sizes_override,
+        capacity_aware,
+        worker_capacities,
+        num_domains,
+    ) {
+        Ok(sizes) => sizes,
+        Err((short, detailed)) => {
             let _ = job.tx.send(InferenceResult {
-                text: format!(
-                    "[error: --chunk-sizes length ({}) must match num_domains ({})]",
-                    sizes.len(),
-                    num_domains
-                ),
+                text: format!("[error: {detailed}]"),
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 finish_reason: Some("error".to_string()),
             });
-            return Err("--chunk-sizes length must match num_domains".to_string());
+            return Err(short);
         }
-        let sum: usize = sizes.iter().sum();
-        if sum != seq_len as usize {
-            let _ = job.tx.send(InferenceResult {
-                text: format!(
-                    "[error: --chunk-sizes sum ({}) must equal prompt length ({})]",
-                    sum, seq_len
-                ),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                finish_reason: Some("error".to_string()),
-            });
-            return Err("--chunk-sizes sum must equal prompt length".to_string());
-        }
-        sizes.clone()
-    } else if capacity_aware {
-        crate::capacity::allocate_by_capacity(seq_len as usize, worker_capacities)
-    } else {
-        let chunk_size = (seq_len as usize).div_ceil(num_domains).max(1);
-        let mut chunks = Vec::with_capacity(num_domains);
-        let mut offset = 0usize;
-        for i in 0..num_domains {
-            let end = if i == num_domains - 1 {
-                seq_len as usize
-            } else {
-                (offset + chunk_size).min(seq_len as usize)
-            };
-            chunks.push(end - offset);
-            offset = end;
-        }
-        chunks
     };
-
-    for (i, size) in chunk_sizes.iter().enumerate() {
-        if *size == 0 {
-            let _ = job.tx.send(InferenceResult {
-                text: format!(
-                    "[error: prompt too short: domain {} received 0 tokens (total {} tokens, {} domains). Each domain needs at least 1 token.]",
-                    i, prompt_ids.len(), num_domains
-                ),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                finish_reason: Some("error".to_string()),
-            });
-            return Err(format!("prompt too short for {} domains", num_domains));
-        }
-    }
 
     // Apply ring scheduling strategy (vanilla/striped/zigzag).
     let domain_inputs = apply_ring_strategy(&prompt_ids, &chunk_sizes, strategy);
@@ -1270,6 +1353,354 @@ fn send_job_error(job: InferenceJob, message: &str) {
         completion_tokens: 0,
         finish_reason: Some("error".to_string()),
     });
+}
+
+// ===== 003 FR-303 request pool: admission probe, scheduling plan, rejection =====
+
+/// Scheduler-side admission probe result for one pending request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingAdmission {
+    /// Fits the current active ledger: eligible to be selected this round.
+    Admissible,
+    /// Fits an empty ledger but not the current one: stays pending.
+    WaitForCapacity,
+    /// Cannot fit even with an empty active ledger (or is malformed):
+    /// rejected immediately before occupying the pending queue.
+    Reject { reason: String },
+}
+
+/// Probe one pending request against the capacity model without mutating state.
+///
+/// Mirrors the exact arithmetic `prefill_single_request_inner` runs:
+/// `plan_chunk_sizes` -> `service_layer_capacities_sd` (with keep_kv
+/// continuation headroom) -> `evaluate_demand` against the current ledger's
+/// active bytes. When the current ledger cannot fit the request, a retry
+/// against a zero-active ledger distinguishes "wait for capacity" from
+/// "never fits" (`Reject` with a `capacity:` reason).
+#[allow(clippy::too_many_arguments)]
+fn probe_pending_admission(
+    job: &InferenceJob,
+    prompt_tokens: usize,
+    ledger_used: &[u64],
+    config: &ModelConfig,
+    worker_capacities: &[u64],
+    raw_capacity_mb: &[u64],
+    workspace_reserve_mb: u64,
+    chunk_sizes_override: &Option<Vec<usize>>,
+    capacity_aware: bool,
+    continuation_budget: usize,
+    num_domains: usize,
+) -> PendingAdmission {
+    let chunk_sizes = match plan_chunk_sizes(
+        prompt_tokens,
+        chunk_sizes_override,
+        capacity_aware,
+        worker_capacities,
+        num_domains,
+    ) {
+        Ok(sizes) => sizes,
+        Err((short, detailed)) => {
+            let reason = if short.starts_with("prompt too short") {
+                format!("prompt_too_short: {detailed}")
+            } else {
+                format!("admission_invalid: {detailed}")
+            };
+            return PendingAdmission::Reject { reason };
+        }
+    };
+    let continuation_headroom = if job.keep_kv {
+        session_continuation_headroom(worker_capacities, continuation_budget)
+    } else {
+        Vec::new()
+    };
+    let reservation = match service_layer_capacities_sd(
+        worker_capacities,
+        job.request_id,
+        &chunk_sizes,
+        job.max_tokens,
+        config.num_layers,
+        &continuation_headroom,
+    ) {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            return PendingAdmission::Reject {
+                reason: format!("admission_invalid: {error}"),
+            }
+        }
+    };
+    let geom = KvGeometry {
+        num_kv_heads: config.num_kv_heads(),
+        head_dim: config.head_dim(),
+        element_size_bytes: config.kv_element_size_bytes(),
+    };
+    match evaluate_demand(
+        raw_capacity_mb,
+        ledger_used,
+        &chunk_sizes,
+        &reservation,
+        geom,
+        workspace_reserve_mb,
+    ) {
+        Ok(_) => PendingAdmission::Admissible,
+        Err(AdmissionError::CapacityExceeded { .. }) => {
+            // Distinguish "wait for active requests to finish" from "this
+            // deployment can never fit the request" (empty-ledger retry).
+            let empty = vec![0u64; raw_capacity_mb.len()];
+            match evaluate_demand(
+                raw_capacity_mb,
+                &empty,
+                &chunk_sizes,
+                &reservation,
+                geom,
+                workspace_reserve_mb,
+            ) {
+                Ok(_) => PendingAdmission::WaitForCapacity,
+                Err(AdmissionError::CapacityExceeded {
+                    domain,
+                    required_kv_bytes,
+                    workspace_bytes,
+                    capacity_bytes,
+                    ..
+                }) => PendingAdmission::Reject {
+                    reason: format!(
+                        "capacity: domain {domain} required_kv_bytes={required_kv_bytes} workspace_bytes={workspace_bytes} capacity_bytes={capacity_bytes}"
+                    ),
+                },
+                Err(other) => PendingAdmission::Reject {
+                    reason: format!("admission_invalid: {other}"),
+                },
+            }
+        }
+        Err(other) => PendingAdmission::Reject {
+            reason: format!("admission_invalid: {other}"),
+        },
+    }
+}
+
+/// Per-entry scheduling probe fed into [`plan_pending_decisions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingProbe {
+    /// Continuation append: can only run on an otherwise idle service.
+    Append,
+    /// Normal request that fits the current ledger.
+    Admissible,
+    /// Normal request that fits an empty ledger but not the current one.
+    WaitForCapacity,
+    /// Normal request that can never be admitted (or is malformed).
+    Reject(String),
+}
+
+/// Pure scheduling decision over a pending-queue snapshot.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct PendingPlan {
+    /// Indices (into the snapshot) to reject immediately, with reasons.
+    rejects: Vec<(usize, String)>,
+    /// Index (into the snapshot) selected for execution this round.
+    selected: Option<usize>,
+}
+
+/// Decide this round's rejects and selected entry from pending profiles and
+/// per-entry probes (003 FR-303).
+///
+/// Rules (plan §1.4):
+/// 1. A continuation append on an otherwise idle service
+///    (`service_idle && pending.len() == 1`) is selected directly and never
+///    enters the policy view; any other append is rejected with the existing
+///    idle-service message.
+/// 2. `PendingProbe::Reject` entries are rejected immediately and dropped
+///    from the policy view (an unadmittable head never blocks a
+///    `capacity-greedy` selection).
+/// 3. The remaining entries form the [`SchedulingView`] with freshly computed
+///    `waited_ms`/`admissible_now`; the policy's `Admit { index }` is honored
+///    only when it points at an admissible entry (fail-closed).
+/// 4. Missing probes are treated as not admissible (never silently admitted).
+fn plan_pending_decisions(
+    pending: &[PendingView],
+    probes: &[PendingProbe],
+    service_idle: bool,
+    policy: &dyn SchedulingPolicy,
+    now_ms: u64,
+) -> PendingPlan {
+    let mut plan = PendingPlan::default();
+    let mut view_entries: Vec<PendingView> = Vec::with_capacity(pending.len());
+    let mut view_indices: Vec<usize> = Vec::with_capacity(pending.len());
+    for (index, entry) in pending.iter().enumerate() {
+        let admissible = match probes.get(index) {
+            Some(PendingProbe::Append) => {
+                if service_idle && pending.len() == 1 {
+                    plan.selected = Some(index);
+                } else {
+                    plan.rejects.push((
+                        index,
+                        "append requires idle service (no other active or pending requests)"
+                            .to_string(),
+                    ));
+                }
+                continue;
+            }
+            Some(PendingProbe::Reject(reason)) => {
+                plan.rejects.push((index, reason.clone()));
+                continue;
+            }
+            Some(PendingProbe::Admissible) => true,
+            Some(PendingProbe::WaitForCapacity) | None => false,
+        };
+        let mut view = entry.clone();
+        view.waited_ms = now_ms.saturating_sub(entry.enqueue_ms);
+        view.admissible_now = admissible;
+        view_entries.push(view);
+        view_indices.push(index);
+    }
+    if plan.selected.is_none() && !view_entries.is_empty() {
+        let view = SchedulingView::new(now_ms, view_entries);
+        if let PolicyDecision::Admit { index } = policy.select(&view) {
+            let admissible = view
+                .pending
+                .get(index)
+                .map(|entry| entry.admissible_now)
+                .unwrap_or(false);
+            if admissible {
+                if let Some(&original_index) = view_indices.get(index) {
+                    plan.selected = Some(original_index);
+                }
+            }
+        }
+    }
+    plan
+}
+
+/// Apply a [`PendingPlan`] to the scheduler's pending queue: remove the
+/// selected entry (if any) and all rejected entries. Returns the selected
+/// entry and the rejected `(entry, reason)` pairs in original queue order.
+fn apply_pending_plan(
+    scheduler: &mut BatchScheduler,
+    plan: &PendingPlan,
+) -> (Option<PendingJob>, Vec<(PendingJob, String)>) {
+    let selected = plan
+        .selected
+        .and_then(|index| scheduler.remove_pending(index));
+    let mut rejects = plan.rejects.clone();
+    rejects.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut rejected: Vec<(PendingJob, String)> = Vec::with_capacity(rejects.len());
+    for (index, reason) in rejects {
+        let adjusted = if plan.selected.map(|s| index > s).unwrap_or(false) {
+            index.saturating_sub(1)
+        } else {
+            index
+        };
+        if let Some(entry) = scheduler.remove_pending(adjusted) {
+            rejected.push((entry, reason));
+        }
+    }
+    rejected.reverse();
+    (selected, rejected)
+}
+
+/// Reject a request before any active group forms (003 FR-303): record the
+/// terminal `Rejected` group, stamp the trace (`group_state=rejected` +
+/// `reject_reason`), send the error result, bump `rejected_requests` and
+/// `groups_rejected`, and log.
+#[allow(clippy::too_many_arguments)]
+fn reject_request(
+    job: InferenceJob,
+    reason: String,
+    groups: &mut GroupRegistry,
+    trace_sink: &mut TraceSink,
+    rejected_counter: &AtomicU64,
+    groups_rejected_counter: &AtomicU64,
+    now_ms: u64,
+) {
+    let request_id = job.request_id;
+    if let Err(error) = groups.reject(request_id, reason.clone(), now_ms) {
+        eprintln!("[coordinator] request {request_id} group reject record failed: {error}");
+    }
+    trace_sink.group_rejected(request_id, reason.clone());
+    trace_sink.fail(request_id, reason.clone());
+    send_job_error(job, &reason);
+    rejected_counter.fetch_add(1, Ordering::SeqCst);
+    groups_rejected_counter.fetch_add(1, Ordering::SeqCst);
+    eprintln!("[coordinator] request {request_id} rejected: {reason}");
+}
+
+/// Enqueue one HTTP job into the pending pool with its tokenized profile and
+/// reject statically-unadmittable requests immediately (003 FR-303).
+///
+/// Runs in the dequeue loop (Phase 1/4) after `queued_counter.fetch_sub`:
+/// tokenize failure -> reject `tokenize: ...`; a request that cannot fit even
+/// an empty active ledger (or has a malformed prompt/chunk plan) -> reject
+/// with the probe reason; everything else enters the pending queue with its
+/// [`RequestProfile`] stamped by the scheduler. Appends keep their phase-1
+/// profile placeholder (prompt_tokens 0); their capacity is enforced by
+/// `append_continuation_request`.
+#[allow(clippy::too_many_arguments)]
+fn enqueue_job_with_probe(
+    job: InferenceJob,
+    scheduler: &mut BatchScheduler,
+    groups: &mut GroupRegistry,
+    trace_sink: &mut TraceSink,
+    tokenizer: &tokenizers::Tokenizer,
+    config: &ModelConfig,
+    worker_capacities: &[u64],
+    raw_capacity_mb: &[u64],
+    workspace_reserve_mb: u64,
+    chunk_sizes_override: &Option<Vec<usize>>,
+    capacity_aware: bool,
+    continuation_budget: usize,
+    num_domains: usize,
+    rejected_counter: &AtomicU64,
+    groups_rejected_counter: &AtomicU64,
+    now_ms: u64,
+) {
+    let request_id = job.request_id;
+    trace_sink.enqueue(request_id);
+    if job.append {
+        let profile = RequestProfile::for_job(&job, 0);
+        scheduler.enqueue_with_profile(job, profile, now_ms);
+        return;
+    }
+    let prompt_tokens = match tokenizer.encode(job.prompt.as_str(), true) {
+        Ok(encoding) => encoding.get_ids().len(),
+        Err(e) => {
+            let reason = format!("tokenize: encode failed: {e}");
+            reject_request(
+                job,
+                reason,
+                groups,
+                trace_sink,
+                rejected_counter,
+                groups_rejected_counter,
+                now_ms,
+            );
+            return;
+        }
+    };
+    let empty_ledger = vec![0u64; raw_capacity_mb.len()];
+    if let PendingAdmission::Reject { reason } = probe_pending_admission(
+        &job,
+        prompt_tokens,
+        &empty_ledger,
+        config,
+        worker_capacities,
+        raw_capacity_mb,
+        workspace_reserve_mb,
+        chunk_sizes_override,
+        capacity_aware,
+        continuation_budget,
+        num_domains,
+    ) {
+        reject_request(
+            job,
+            reason,
+            groups,
+            trace_sink,
+            rejected_counter,
+            groups_rejected_counter,
+            now_ms,
+        );
+        return;
+    }
+    let profile = RequestProfile::for_job(&job, prompt_tokens);
+    scheduler.enqueue_with_profile(job, profile, now_ms);
 }
 
 /// Run one stationary continuation append for a live session and return an
@@ -2561,6 +2992,11 @@ pub fn run() {
 
     let queued_counter = Arc::new(AtomicU64::new(0));
     let active_counter = Arc::new(AtomicU64::new(0));
+    // 003 FR-303: request-pool / group-lifecycle counters shared with /metrics.
+    let rejected_counter = Arc::new(AtomicU64::new(0));
+    let groups_formed_counter = Arc::new(AtomicU64::new(0));
+    let groups_released_counter = Arc::new(AtomicU64::new(0));
+    let groups_rejected_counter = Arc::new(AtomicU64::new(0));
 
     let api_state = ApiState {
         job_tx,
@@ -2572,6 +3008,10 @@ pub fn run() {
         model_name: "qwen2-0.5b".to_string(), // TODO: derive from config
         queued_counter: queued_counter.clone(),
         active_counter: active_counter.clone(),
+        rejected_counter: rejected_counter.clone(),
+        groups_formed_counter: groups_formed_counter.clone(),
+        groups_released_counter: groups_released_counter.clone(),
+        groups_rejected_counter: groups_rejected_counter.clone(),
         workers: Arc::new(registry.workers().to_vec()),
         activation_reserve_mb: args.activation_reserve_mb,
     };
@@ -2617,6 +3057,12 @@ pub fn run() {
         args.num_domains,
     );
 
+    // 003 FR-303: request-group lifecycle registry. v1 groups always span the
+    // registered domains (`cp_degree = num_domains`, or 1 for single-domain).
+    let group_domains: Vec<u64> = registry.domains();
+    let cp_degree = args.num_domains.max(1);
+    let mut groups = GroupRegistry::new(trace_sink.elapsed_ms());
+
     // Continuation session registry (route-B service path): session_id ->
     // state of a completed keep_kv request whose KV stays resident on the
     // workers. `session_bindings` maps a live worker-side request_id to its
@@ -2638,8 +3084,25 @@ pub fn run() {
             match job_rx.try_recv() {
                 Ok(job) => {
                     queued_counter.fetch_sub(1, Ordering::SeqCst);
-                    trace_sink.enqueue(job.request_id);
-                    scheduler.enqueue(job);
+                    let now_ms = trace_sink.elapsed_ms();
+                    enqueue_job_with_probe(
+                        job,
+                        &mut scheduler,
+                        &mut groups,
+                        &mut trace_sink,
+                        &tokenizer,
+                        &config,
+                        &worker_capacities,
+                        &raw_capacity_mb,
+                        args.activation_reserve_mb,
+                        &args.chunk_sizes,
+                        args.capacity_aware,
+                        args.session_continuation_tokens,
+                        args.num_domains,
+                        &rejected_counter,
+                        &groups_rejected_counter,
+                        now_ms,
+                    );
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
@@ -2653,24 +3116,75 @@ pub fn run() {
         {
             let mut guard = worker_streams.lock().unwrap_or_else(|e| e.into_inner());
 
-            // 2a: Prefill a pending request if batch has room
+            // 2a: Prefill one pending request if batch has room.
+            // 003 FR-303: probe every pending entry against the capacity model
+            // and let the configured scheduling policy pick at most one
+            // admissible entry; statically-unadmittable entries are rejected
+            // immediately instead of blocking the queue.
             if scheduler.can_admit() && !scheduler.pending_is_empty() {
-                if let Some(job) = scheduler.try_dequeue_pending() {
+                let now_ms = trace_sink.elapsed_ms();
+                let ledger_used: Vec<u64> = kv_ledger.used_bytes().to_vec();
+                let pending_view: Vec<PendingView> = scheduler
+                    .pending_entries()
+                    .iter()
+                    .map(|entry| entry.profile.to_view(now_ms, false))
+                    .collect();
+                let probes: Vec<PendingProbe> = scheduler
+                    .pending_entries()
+                    .iter()
+                    .map(|entry| {
+                        if entry.job.append {
+                            PendingProbe::Append
+                        } else {
+                            match probe_pending_admission(
+                                &entry.job,
+                                entry.profile.prompt_tokens,
+                                &ledger_used,
+                                &config,
+                                &worker_capacities,
+                                &raw_capacity_mb,
+                                args.activation_reserve_mb,
+                                &args.chunk_sizes,
+                                args.capacity_aware,
+                                args.session_continuation_tokens,
+                                args.num_domains,
+                            ) {
+                                PendingAdmission::Admissible => PendingProbe::Admissible,
+                                PendingAdmission::WaitForCapacity => PendingProbe::WaitForCapacity,
+                                PendingAdmission::Reject { reason } => PendingProbe::Reject(reason),
+                            }
+                        }
+                    })
+                    .collect();
+                let plan = plan_pending_decisions(
+                    &pending_view,
+                    &probes,
+                    scheduler.active_is_empty(),
+                    scheduling_policy.as_ref(),
+                    now_ms,
+                );
+                let (selected, rejected_entries) = apply_pending_plan(&mut scheduler, &plan);
+                for (entry, reason) in rejected_entries {
+                    reject_request(
+                        entry.job,
+                        reason,
+                        &mut groups,
+                        &mut trace_sink,
+                        &rejected_counter,
+                        &groups_rejected_counter,
+                        now_ms,
+                    );
+                }
+                if let Some(entry) = selected {
+                    let job = entry.job;
                     let job_request_id = job.request_id;
                     if job.append {
                         // Session continuation append (route-B service path).
-                        // Fail closed unless the service is otherwise idle:
-                        // interleaving an append with other requests is not
-                        // orchestrated yet.
+                        // plan_pending_decisions only selects an append when
+                        // the service is otherwise idle (no active request and
+                        // no other pending entry).
                         let session_id = job.session_id.clone().unwrap_or_default();
-                        if !scheduler.active_is_empty() || !scheduler.pending_is_empty() {
-                            let message =
-                                "append requires idle service (no other active or pending requests)"
-                                    .to_string();
-                            eprintln!("[coordinator] append rejected: {message}");
-                            send_job_error(job, &message);
-                            trace_sink.fail(job_request_id, message);
-                        } else if let Some(session) = sessions.get(&session_id).copied() {
+                        if let Some(session) = sessions.get(&session_id).copied() {
                             let keep_kv = job.keep_kv;
                             match append_continuation_request(
                                 job,
@@ -2697,6 +3211,11 @@ pub fn run() {
                                     // never complete).
                                     trace_sink.in_flight.remove(&job_request_id);
                                     trace_sink.enqueue(active_req.request_id);
+                                    let formed_ms = groups
+                                        .record(active_req.request_id)
+                                        .and_then(|record| record.formed_ms)
+                                        .unwrap_or(now_ms);
+                                    trace_sink.group_active(active_req.request_id, formed_ms);
                                     trace_sink.prefill_accepted(
                                         active_req.request_id,
                                         kv_ledger
@@ -2721,16 +3240,32 @@ pub fn run() {
                                     }
                                     kv_ledger.release(session.request_id);
                                     session_remove_by_request(&mut sessions, session.request_id);
+                                    if let Err(error) = groups.fail(
+                                        session.request_id,
+                                        format!("append failed: {e}"),
+                                        now_ms,
+                                    ) {
+                                        eprintln!(
+                                            "[coordinator] session group fail record failed: {error}"
+                                        );
+                                    }
+                                    trace_sink.group_failed(job_request_id);
                                     trace_sink.fail(job_request_id, e);
                                     // Error result already sent via job.tx in
                                     // append_continuation_request.
                                 }
                             }
                         } else {
-                            let message = format!("unknown or expired session_id '{session_id}'");
-                            eprintln!("[coordinator] append rejected: {message}");
-                            send_job_error(job, &message);
-                            trace_sink.fail(job_request_id, message);
+                            let reason = format!("unknown or expired session_id '{session_id}'");
+                            reject_request(
+                                job,
+                                reason,
+                                &mut groups,
+                                &mut trace_sink,
+                                &rejected_counter,
+                                &groups_rejected_counter,
+                                now_ms,
+                            );
                         }
                     } else {
                         let keep_kv = job.keep_kv;
@@ -2741,13 +3276,35 @@ pub fn run() {
                                 .map(|id| sessions.contains_key(id))
                                 .unwrap_or(false);
                         if duplicate_session {
-                            let message = format!(
+                            let reason = format!(
                                 "session_id '{}' already has resident KV",
                                 session_id.as_deref().unwrap_or_default()
                             );
-                            eprintln!("[coordinator] keep_kv rejected: {message}");
-                            send_job_error(job, &message);
-                            trace_sink.fail(job_request_id, message);
+                            reject_request(
+                                job,
+                                reason,
+                                &mut groups,
+                                &mut trace_sink,
+                                &rejected_counter,
+                                &groups_rejected_counter,
+                                now_ms,
+                            );
+                        } else if let Err(error) = groups
+                            .create(job_request_id, cp_degree, group_domains.clone(), now_ms)
+                            .and_then(|_| groups.begin_forming(job_request_id, now_ms))
+                        {
+                            // Fail closed: a group-record anomaly must never
+                            // let prefill run untracked.
+                            let reason = format!("group_formation_failed: {error}");
+                            reject_request(
+                                job,
+                                reason,
+                                &mut groups,
+                                &mut trace_sink,
+                                &rejected_counter,
+                                &groups_rejected_counter,
+                                now_ms,
+                            );
                         } else {
                             match prefill_single_request(
                                 job,
@@ -2767,6 +3324,17 @@ pub fn run() {
                             ) {
                                 Ok(active_req) => {
                                     active_counter.fetch_add(1, Ordering::SeqCst);
+                                    match groups.activate(job_request_id, now_ms) {
+                                        Ok(()) => {
+                                            groups_formed_counter.fetch_add(1, Ordering::SeqCst);
+                                            trace_sink.group_active(job_request_id, now_ms);
+                                        }
+                                        Err(error) => {
+                                            eprintln!(
+                                                "[coordinator] request {job_request_id} group activate failed: {error}"
+                                            );
+                                        }
+                                    }
                                     trace_sink.prefill_accepted(
                                         active_req.request_id,
                                         kv_ledger
@@ -2785,6 +3353,16 @@ pub fn run() {
                                 }
                                 Err(e) => {
                                     eprintln!("[coordinator] prefill failed: {e}");
+                                    if let Err(error) = groups.fail(
+                                        job_request_id,
+                                        e.clone(),
+                                        now_ms,
+                                    ) {
+                                        eprintln!(
+                                            "[coordinator] request {job_request_id} group fail record failed: {error}"
+                                        );
+                                    }
+                                    trace_sink.group_failed(job_request_id);
                                     trace_sink.fail(job_request_id, e);
                                     // Error result already sent via job.tx in prefill_single_request
                                 }
@@ -2888,6 +3466,22 @@ pub fn run() {
                                         .to_vec();
                                     // Free this request's KV byte reservation.
                                     kv_ledger.release(request_id);
+                                    // 003 FR-303: release the request group on
+                                    // the same completion path as the ledger
+                                    // and worker release (exactly-once).
+                                    let now_ms = trace_sink.elapsed_ms();
+                                    match groups.release(request_id, now_ms) {
+                                        Ok(true) => {
+                                            groups_released_counter.fetch_add(1, Ordering::SeqCst);
+                                            trace_sink.group_released(request_id);
+                                        }
+                                        Ok(false) => {}
+                                        Err(error) => {
+                                            eprintln!(
+                                                "[coordinator] request {request_id} group release failed: {error}"
+                                            );
+                                        }
+                                    }
                                     trace_sink.complete(
                                         request_id,
                                         req.finish_reason.clone(),
@@ -2936,7 +3530,17 @@ pub fn run() {
                                 // request was carrying.
                                 session_bindings.remove(&request_id);
                                 session_remove_by_request(&mut sessions, request_id);
-                                trace_sink.fail(request_id, format!("decode batch failed: {e}"));
+                                // 003 FR-303: fail the request group with the
+                                // same reason as the trace/decode result.
+                                let reason = format!("decode batch failed: {e}");
+                                let now_ms = trace_sink.elapsed_ms();
+                                if let Err(error) = groups.fail(request_id, reason.clone(), now_ms) {
+                                    eprintln!(
+                                        "[coordinator] request {request_id} group fail record failed: {error}"
+                                    );
+                                }
+                                trace_sink.group_failed(request_id);
+                                trace_sink.fail(request_id, reason);
                                 let _ = req.result_tx.send(InferenceResult {
                                     text: format!("[error: decode batch failed: {e}]"),
                                     prompt_tokens: req.prompt_tokens,
@@ -2961,8 +3565,25 @@ pub fn run() {
             match rt.block_on(job_rx.recv()) {
                 Some(job) => {
                     queued_counter.fetch_sub(1, Ordering::SeqCst);
-                    trace_sink.enqueue(job.request_id);
-                    scheduler.enqueue(job);
+                    let now_ms = trace_sink.elapsed_ms();
+                    enqueue_job_with_probe(
+                        job,
+                        &mut scheduler,
+                        &mut groups,
+                        &mut trace_sink,
+                        &tokenizer,
+                        &config,
+                        &worker_capacities,
+                        &raw_capacity_mb,
+                        args.activation_reserve_mb,
+                        &args.chunk_sizes,
+                        args.capacity_aware,
+                        args.session_continuation_tokens,
+                        args.num_domains,
+                        &rejected_counter,
+                        &groups_rejected_counter,
+                        now_ms,
+                    );
                 }
                 None => {
                     println!("[coordinator] job channel closed, exiting");
@@ -3131,10 +3752,17 @@ mod tests {
         // no-ops that must not panic or change any inference-visible state.
         let mut sink = TraceSink::new(None, 24, 2);
         sink.enqueue(1);
+        sink.group_active(1, 5);
         sink.prefill_accepted(1, vec![100, 200], 4, 5);
         sink.decode_step(&[1]);
+        sink.group_released(1);
         sink.complete(1, Some("length".to_string()), vec![100, 200]);
-        sink.fail(2, "boom".to_string());
+        sink.enqueue(2);
+        sink.group_rejected(2, "capacity: no".to_string());
+        sink.fail(2, "capacity: no".to_string());
+        sink.enqueue(3);
+        sink.group_failed(3);
+        sink.fail(3, "boom".to_string());
         assert!(sink.writer.is_none());
         assert!(sink.in_flight.is_empty());
     }
@@ -3147,9 +3775,11 @@ mod tests {
         let path = dir.join(format!("hcp_trace_test_{}.jsonl", std::process::id()));
         let mut sink = TraceSink::new(Some(path.to_string_lossy().to_string()), 24, 3);
         sink.enqueue(7);
+        sink.group_active(7, 12);
         sink.prefill_accepted(7, vec![36864, 49152, 36864], 4, 5);
         sink.decode_step(&[7]);
         sink.decode_step(&[7]);
+        sink.group_released(7);
         sink.complete(7, Some("length".to_string()), vec![36864, 49152, 36864]);
 
         let line = std::fs::read_to_string(&path).unwrap();
@@ -3172,6 +3802,11 @@ mod tests {
         );
         assert!(record["enqueued_elapsed_ms"].as_u64().is_some());
         assert!(record["completed_elapsed_ms"].as_u64().is_some());
+        assert_eq!(record["cp_degree"], 3);
+        assert_eq!(record["group_state"], "released");
+        assert_eq!(record["group_formed_elapsed_ms"], 12);
+        assert!(record["group_released_elapsed_ms"].as_u64().is_some());
+        assert!(record["reject_reason"].is_null());
         // cleanup
         let _ = std::fs::remove_file(&path);
     }
@@ -3377,5 +4012,425 @@ mod tests {
         assert_eq!(union, vec![0, 1, 2, 3]);
         // starter = owner of the last continuation position.
         assert_eq!(schedule.assignee_for(3, 0, 1).unwrap(), 1);
+    }
+
+    // ===== 003 FR-303 request pool / group lifecycle tests =====
+
+    use crate::distributed::groups::GroupState;
+    use crate::distributed::policy::{CapacityGreedyPolicy, FcfsPolicy, SloAwarePolicy};
+
+    fn job_for_test(request_id: u64) -> InferenceJob {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        InferenceJob {
+            request_id,
+            prompt: format!("prompt-{request_id}"),
+            max_tokens: 2,
+            temperature: 0.0,
+            top_p: 1.0,
+            session_id: None,
+            keep_kv: false,
+            append: false,
+            slo_ttft_ms: None,
+            slo_tpot_ms: None,
+            tx,
+            stream_tx: None,
+        }
+    }
+
+    fn pending_view_for_test(
+        request_id: u64,
+        prompt_tokens: usize,
+        max_tokens: usize,
+        enqueue_seq: u64,
+        enqueue_ms: u64,
+    ) -> PendingView {
+        PendingView {
+            request_id,
+            prompt_tokens,
+            max_tokens,
+            slo_ttft_ms: None,
+            slo_tpot_ms: None,
+            enqueue_seq,
+            enqueue_ms,
+            waited_ms: 0,
+            admissible_now: false,
+        }
+    }
+
+    fn test_model_config() -> ModelConfig {
+        ModelConfig {
+            architectures: Some(vec!["Qwen2ForCausalLM".to_string()]),
+            hidden_size: 32,
+            num_layers: 1,
+            num_heads: 4,
+            num_kv_heads: Some(1),
+            intermediate_size: 64,
+            vocab_size: 100,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-6,
+            tie_word_embeddings: false,
+            torch_dtype: Some("float32".to_string()),
+            hidden_act: "silu".to_string(),
+            max_position_embeddings: Some(128),
+            attention_dropout: 0.0,
+            bos_token_id: None,
+            eos_token_id: None,
+            use_cache: true,
+            sliding_window: None,
+            use_sliding_window: None,
+            partial_rotary_factor: 1.0,
+        }
+    }
+
+    #[test]
+    fn plan_chunk_sizes_three_tiers_and_validation() {
+        // Even split across 2 domains for a 5-token prompt: [3, 2].
+        let chunks = plan_chunk_sizes(5, &None, false, &[100, 100], 2).unwrap();
+        assert_eq!(chunks, vec![3, 2]);
+        // Explicit override is used verbatim when length and sum match.
+        let chunks = plan_chunk_sizes(4, &Some(vec![1, 3]), false, &[100, 100], 2).unwrap();
+        assert_eq!(chunks, vec![1, 3]);
+        // Length mismatch / sum mismatch keep their short error labels.
+        let err = plan_chunk_sizes(4, &Some(vec![4]), false, &[100, 100], 2).unwrap_err();
+        assert_eq!(err.0, "--chunk-sizes length must match num_domains");
+        assert!(err.1.starts_with("--chunk-sizes length (1) must match num_domains (2)"));
+        let err = plan_chunk_sizes(4, &Some(vec![1, 1]), false, &[100, 100], 2).unwrap_err();
+        assert_eq!(err.0, "--chunk-sizes sum must equal prompt length");
+        // Prompt shorter than domain count is a prompt_too_short error (not a
+        // panic in the capacity-aware branch either).
+        let err = plan_chunk_sizes(1, &None, false, &[100, 100], 2).unwrap_err();
+        assert_eq!(err.0, "prompt too short for 2 domains");
+        assert!(err
+            .1
+            .starts_with("prompt too short: domain 1 received 0 tokens"));
+        let err = plan_chunk_sizes(1, &None, true, &[100, 100], 2).unwrap_err();
+        assert_eq!(err.0, "prompt too short for 2 domains");
+    }
+
+    #[test]
+    fn plan_pending_decisions_rejects_unadmittable_entries_immediately() {
+        let pending = vec![
+            pending_view_for_test(1, 10, 5, 0, 100),
+            pending_view_for_test(2, 4, 2, 1, 110),
+        ];
+        let probes = vec![
+            PendingProbe::Reject("capacity: domain 1 too big".to_string()),
+            PendingProbe::Admissible,
+        ];
+        let plan = plan_pending_decisions(&pending, &probes, true, &FcfsPolicy, 200);
+        assert_eq!(
+            plan.rejects,
+            vec![(0, "capacity: domain 1 too big".to_string())]
+        );
+        assert_eq!(plan.selected, Some(1));
+    }
+
+    #[test]
+    fn plan_pending_decisions_capacity_greedy_skips_waiting_head() {
+        let pending = vec![
+            pending_view_for_test(1, 100, 50, 0, 100),
+            pending_view_for_test(2, 4, 2, 1, 110),
+        ];
+        let probes = vec![PendingProbe::WaitForCapacity, PendingProbe::Admissible];
+        // Baseline FCFS blocks behind the unadmittable head.
+        let fcfs = plan_pending_decisions(&pending, &probes, false, &FcfsPolicy, 200);
+        assert!(fcfs.rejects.is_empty());
+        assert_eq!(fcfs.selected, None);
+        // Capacity-greedy picks the admissible short request behind it.
+        let greedy = plan_pending_decisions(&pending, &probes, false, &CapacityGreedyPolicy, 200);
+        assert!(greedy.rejects.is_empty());
+        assert_eq!(greedy.selected, Some(1));
+    }
+
+    #[test]
+    fn plan_pending_decisions_capacity_greedy_picks_largest_demand() {
+        let pending = vec![
+            pending_view_for_test(1, 4, 2, 0, 100),
+            pending_view_for_test(2, 30, 10, 1, 110),
+            pending_view_for_test(3, 8, 2, 2, 120),
+        ];
+        let probes = vec![
+            PendingProbe::Admissible,
+            PendingProbe::Admissible,
+            PendingProbe::Admissible,
+        ];
+        let plan = plan_pending_decisions(&pending, &probes, true, &CapacityGreedyPolicy, 200);
+        assert_eq!(plan.selected, Some(1));
+    }
+
+    #[test]
+    fn plan_pending_decisions_slo_aware_orders_by_deadline() {
+        let mut early = pending_view_for_test(1, 4, 2, 0, 1_000);
+        early.slo_ttft_ms = Some(500); // deadline 1500
+        let mut late = pending_view_for_test(2, 4, 2, 1, 1_000);
+        late.slo_ttft_ms = Some(100); // deadline 1100 -> picked first
+        let probes = vec![PendingProbe::Admissible, PendingProbe::Admissible];
+        let plan = plan_pending_decisions(&[early.clone(), late], &probes, true, &SloAwarePolicy, 2_000);
+        assert_eq!(plan.selected, Some(1));
+        // A no-SLO request stays behind an SLO-bearing one even when older.
+        let plain = pending_view_for_test(3, 4, 2, 0, 0);
+        let plan = plan_pending_decisions(&[plain, early], &probes, true, &SloAwarePolicy, 2_000);
+        assert_eq!(plan.selected, Some(1));
+    }
+
+    #[test]
+    fn plan_pending_decisions_append_selected_only_when_service_idle() {
+        let pending = vec![pending_view_for_test(9, 0, 2, 0, 100)];
+        let probes = vec![PendingProbe::Append];
+        let idle = plan_pending_decisions(&pending, &probes, true, &FcfsPolicy, 200);
+        assert!(idle.rejects.is_empty());
+        assert_eq!(idle.selected, Some(0));
+
+        let busy = plan_pending_decisions(&pending, &probes, false, &FcfsPolicy, 200);
+        assert_eq!(busy.selected, None);
+        assert_eq!(
+            busy.rejects,
+            vec![(
+                0,
+                "append requires idle service (no other active or pending requests)".to_string()
+            )]
+        );
+
+        // Idle service with another pending entry: append is still rejected
+        // and the regular entry remains selectable.
+        let pending_two = vec![
+            pending_view_for_test(8, 4, 2, 0, 100),
+            pending_view_for_test(9, 0, 2, 1, 110),
+        ];
+        let probes_two = vec![PendingProbe::Admissible, PendingProbe::Append];
+        let plan = plan_pending_decisions(&pending_two, &probes_two, true, &FcfsPolicy, 200);
+        assert_eq!(plan.rejects.len(), 1);
+        assert_eq!(plan.rejects[0].0, 1);
+        assert_eq!(plan.selected, Some(0));
+    }
+
+    #[test]
+    fn plan_pending_decisions_missing_probe_and_empty_queue_are_safe() {
+        let empty: Vec<PendingView> = Vec::new();
+        let plan = plan_pending_decisions(&empty, &[], true, &FcfsPolicy, 0);
+        assert_eq!(plan, PendingPlan::default());
+
+        let pending = vec![pending_view_for_test(1, 4, 2, 0, 10)];
+        let plan = plan_pending_decisions(&pending, &[], true, &FcfsPolicy, 20);
+        assert!(plan.rejects.is_empty());
+        assert_eq!(plan.selected, None);
+    }
+
+    #[test]
+    fn apply_pending_plan_removes_selected_and_rejected_with_index_adjustment() {
+        let mut scheduler = BatchScheduler::new(4);
+        for id in 1..=4 {
+            let job = job_for_test(id);
+            let profile = RequestProfile::for_job(&job, 10);
+            scheduler.enqueue_with_profile(job, profile, 100);
+        }
+        let plan = PendingPlan {
+            rejects: vec![
+                (0, "r0".to_string()),
+                (2, "r2".to_string()),
+                (3, "r3".to_string()),
+            ],
+            selected: Some(1),
+        };
+        let (selected, rejected) = apply_pending_plan(&mut scheduler, &plan);
+        assert_eq!(selected.unwrap().job.request_id, 2);
+        let rejected_ids: Vec<(u64, String)> = rejected
+            .into_iter()
+            .map(|(entry, reason)| (entry.job.request_id, reason))
+            .collect();
+        assert_eq!(
+            rejected_ids,
+            vec![
+                (1, "r0".to_string()),
+                (3, "r2".to_string()),
+                (4, "r3".to_string()),
+            ]
+        );
+        assert!(scheduler.pending_is_empty());
+    }
+
+    #[test]
+    fn probe_pending_admission_classifies_admissible_wait_and_reject() {
+        let config = test_model_config();
+        let job = job_for_test(1);
+        let raw = vec![1u64, 1];
+        let worker_caps = vec![1u64, 1];
+        let no_override = None;
+        // Fits with an empty ledger.
+        assert_eq!(
+            probe_pending_admission(
+                &job, 4, &[0, 0], &config, &worker_caps, &raw, 0, &no_override, false, 0, 2,
+            ),
+            PendingAdmission::Admissible
+        );
+        // Fits an empty ledger but not a saturated one -> wait.
+        let capacity_bytes = 1024 * 1024;
+        assert_eq!(
+            probe_pending_admission(
+                &job,
+                4,
+                &[capacity_bytes, capacity_bytes],
+                &config,
+                &worker_caps,
+                &raw,
+                0,
+                &no_override,
+                false,
+                0,
+                2,
+            ),
+            PendingAdmission::WaitForCapacity
+        );
+        // Never fits even with an empty ledger -> capacity reject.
+        match probe_pending_admission(
+            &job,
+            4,
+            &[0, 0],
+            &config,
+            &worker_caps,
+            &[0, 0],
+            0,
+            &no_override,
+            false,
+            0,
+            2,
+        ) {
+            PendingAdmission::Reject { reason } => {
+                assert!(reason.starts_with("capacity: domain "));
+                assert!(reason.contains("required_kv_bytes="));
+                assert!(reason.contains("capacity_bytes="));
+            }
+            other => panic!("expected capacity reject, got {other:?}"),
+        }
+        // Prompt too short for the domain count -> prompt_too_short reject.
+        match probe_pending_admission(
+            &job, 1, &[0, 0], &config, &worker_caps, &raw, 0, &no_override, false, 0, 2,
+        ) {
+            PendingAdmission::Reject { reason } => {
+                assert!(reason.starts_with("prompt_too_short: prompt too short: domain 1"))
+            }
+            other => panic!("expected prompt_too_short reject, got {other:?}"),
+        }
+        // Malformed chunk override -> admission_invalid reject.
+        let bad_override = Some(vec![1usize]);
+        match probe_pending_admission(
+            &job, 4, &[0, 0], &config, &worker_caps, &raw, 0, &bad_override, false, 0, 2,
+        ) {
+            PendingAdmission::Reject { reason } => {
+                assert!(reason.starts_with("admission_invalid: --chunk-sizes length"))
+            }
+            other => panic!("expected admission_invalid reject, got {other:?}"),
+        }
+        // Unknown capacity sentinel fails closed.
+        match probe_pending_admission(
+            &job,
+            4,
+            &[0, 0],
+            &config,
+            &worker_caps,
+            &[u64::MAX, u64::MAX],
+            0,
+            &no_override,
+            false,
+            0,
+            2,
+        ) {
+            PendingAdmission::Reject { reason } => {
+                assert!(reason.starts_with("admission_invalid: KV admission domain 0"))
+            }
+            other => panic!("expected admission_invalid reject, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reject_request_records_group_trace_and_counters() {
+        let mut groups = GroupRegistry::new(0);
+        let mut trace_sink = TraceSink::new(None, 24, 2);
+        trace_sink.enqueue(5);
+        let rejected = AtomicU64::new(0);
+        let groups_rejected = AtomicU64::new(0);
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut job = job_for_test(5);
+        job.tx = tx;
+        reject_request(
+            job,
+            "capacity: domain 0 required_kv_bytes=1".to_string(),
+            &mut groups,
+            &mut trace_sink,
+            &rejected,
+            &groups_rejected,
+            42,
+        );
+        assert_eq!(rejected.load(Ordering::SeqCst), 1);
+        assert_eq!(groups_rejected.load(Ordering::SeqCst), 1);
+        let record = groups.record(5).unwrap();
+        assert_eq!(record.state, GroupState::Rejected);
+        assert_eq!(record.created_ms, 42);
+        assert_eq!(
+            record.reject_reason.as_deref(),
+            Some("capacity: domain 0 required_kv_bytes=1")
+        );
+        assert_eq!(groups.counts().rejected, 1);
+        assert_eq!(groups.counts().created, 0);
+        let result = rx.try_recv().unwrap();
+        assert_eq!(
+            result.text,
+            "[error: capacity: domain 0 required_kv_bytes=1]"
+        );
+        assert_eq!(result.finish_reason.as_deref(), Some("error"));
+        assert!(trace_sink.in_flight.is_empty());
+    }
+
+    #[test]
+    fn trace_sink_records_group_lifecycle_fields() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("hcp_trace_group_test_{}.jsonl", std::process::id()));
+        let mut sink = TraceSink::new(Some(path.to_string_lossy().to_string()), 24, 2);
+
+        // 11: active -> released -> completed normally.
+        sink.enqueue(11);
+        sink.group_active(11, 42);
+        sink.decode_step(&[11]);
+        sink.group_released(11);
+        sink.complete(11, Some("stop".to_string()), vec![1, 2]);
+        // 12: rejected before any group formed.
+        sink.enqueue(12);
+        sink.group_rejected(12, "capacity: too big".to_string());
+        sink.fail(12, "capacity: too big".to_string());
+        // 13: group failed during active decode.
+        sink.enqueue(13);
+        sink.group_active(13, 7);
+        sink.group_failed(13);
+        sink.fail(13, "decode batch failed".to_string());
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        let records: Vec<serde_json::Value> = content
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 3);
+
+        let released = &records[0];
+        assert_eq!(released["request_id"], 11);
+        assert_eq!(released["cp_degree"], 2);
+        assert_eq!(released["group_state"], "released");
+        assert_eq!(released["group_formed_elapsed_ms"], 42);
+        assert!(released["group_released_elapsed_ms"].as_u64().is_some());
+        assert!(released["reject_reason"].is_null());
+
+        let rejected = &records[1];
+        assert_eq!(rejected["request_id"], 12);
+        assert_eq!(rejected["group_state"], "rejected");
+        assert_eq!(rejected["reject_reason"], "capacity: too big");
+        assert_eq!(rejected["group_formed_elapsed_ms"], 0);
+        assert_eq!(rejected["group_released_elapsed_ms"], 0);
+
+        let failed = &records[2];
+        assert_eq!(failed["request_id"], 13);
+        assert_eq!(failed["group_state"], "failed");
+        assert_eq!(failed["group_formed_elapsed_ms"], 7);
+        assert!(failed["group_released_elapsed_ms"].as_u64().is_some());
+        assert!(failed["reject_reason"].is_null());
+        let _ = std::fs::remove_file(&path);
     }
 }

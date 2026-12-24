@@ -35,6 +35,11 @@ pub struct ApiState {
     pub model_name: String,
     pub queued_counter: Arc<AtomicU64>,
     pub active_counter: Arc<AtomicU64>,
+    /// 003 FR-303 request-pool / group-lifecycle counters.
+    pub rejected_counter: Arc<AtomicU64>,
+    pub groups_formed_counter: Arc<AtomicU64>,
+    pub groups_released_counter: Arc<AtomicU64>,
+    pub groups_rejected_counter: Arc<AtomicU64>,
     /// Registered worker capabilities (domain-ordered) served by `GET /workers`.
     pub workers: Arc<Vec<WorkerCapabilities>>,
     /// Per-domain activation workspace reserve in MiB used to derive
@@ -207,6 +212,10 @@ async fn metrics_handler(State(state): State<ApiState>) -> Json<MetricsResponse>
         failed_requests: state.failed_counter.load(Ordering::SeqCst),
         queued_requests: state.queued_counter.load(Ordering::SeqCst),
         active_requests: state.active_counter.load(Ordering::SeqCst),
+        rejected_requests: state.rejected_counter.load(Ordering::SeqCst),
+        groups_formed: state.groups_formed_counter.load(Ordering::SeqCst),
+        groups_released: state.groups_released_counter.load(Ordering::SeqCst),
+        groups_rejected: state.groups_rejected_counter.load(Ordering::SeqCst),
     })
 }
 
@@ -243,6 +252,10 @@ mod tests {
                 model_name: "qwen-test".to_string(),
                 queued_counter: Arc::new(AtomicU64::new(0)),
                 active_counter: Arc::new(AtomicU64::new(0)),
+                rejected_counter: Arc::new(AtomicU64::new(0)),
+                groups_formed_counter: Arc::new(AtomicU64::new(0)),
+                groups_released_counter: Arc::new(AtomicU64::new(0)),
+                groups_rejected_counter: Arc::new(AtomicU64::new(0)),
                 workers: Arc::new(Vec::new()),
                 activation_reserve_mb: 1536,
             },
@@ -497,6 +510,46 @@ mod tests {
         assert!(json.get("slo_tpot_ms").is_none());
         coordinator.await.unwrap();
         assert_eq!(state.failed_counter.load(Ordering::SeqCst), 0);
+    }
+
+    fn metrics_request() -> Request<Body> {
+        Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_reports_request_pool_and_group_counters() {
+        let (state, _jobs) = test_state();
+        state.request_counter.store(11, Ordering::SeqCst);
+        state.completed_counter.store(7, Ordering::SeqCst);
+        state.failed_counter.store(1, Ordering::SeqCst);
+        state.queued_counter.store(2, Ordering::SeqCst);
+        state.active_counter.store(3, Ordering::SeqCst);
+        state.rejected_counter.store(4, Ordering::SeqCst);
+        state.groups_formed_counter.store(6, Ordering::SeqCst);
+        state.groups_released_counter.store(5, Ordering::SeqCst);
+        state.groups_rejected_counter.store(4, Ordering::SeqCst);
+        let response = build_router(state).oneshot(metrics_request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "total_requests": 11,
+                "completed_requests": 7,
+                "failed_requests": 1,
+                "queued_requests": 2,
+                "active_requests": 3,
+                "rejected_requests": 4,
+                "groups_formed": 6,
+                "groups_released": 5,
+                "groups_rejected": 4,
+            })
+        );
     }
 
     fn workers_request() -> Request<Body> {
