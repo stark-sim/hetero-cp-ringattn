@@ -1,0 +1,82 @@
+# 005 e2-dispatch-comparison / S5-4 — 两域三臂混合负载实跑（ring / cp1 / adaptive）复跑命令
+# 运行时间: 2026-12-25 15:54:59–15:57:49 (CST, 本地；脚本 exit 0)
+# 代码基线: a456d6b (005 S5-3 graph evidence；主仓实现在 d3f3a99；无 Rust 改动，
+#   git diff 3f2b5cd..a456d6b -- rust/ 为空；release 二进制沿用 004 S4-5 构建)
+# 原始产物写入 reports/005-e2-dispatch-comparison/raw/ (已由 .gitignore 的 reports/**/raw/ 忽略)。
+
+## 0. 前置：两域环境
+#   Mac (coordinator + worker0, MPS): 100.121.35.138, 模型 /Users/stark_sim/models/qwen2-0.5b
+#   laptop (worker1, CUDA RTX 4060 Laptop 8GB): 100.96.154.1 (user stark), 模型 ~/models/Qwen2-0.5B
+#   非破坏快照 /tmp/hcp-m0.3-src（rust/target 软链共享既有 target）；
+#   本次动态握手容量 (GET /workers)：
+#     ring:     domain0 8192 MiB (MPS), domain1 6505 MiB (CUDA) -> reserve 1536 后 tickets [6656, 4969] MiB
+#     cp1:      domain0 8192 MiB,        domain1 6485 MiB        -> tickets [6656, 4949] MiB
+#     adaptive: domain0 8192 MiB,        domain1 6325 MiB        -> tickets [6656, 4789] MiB
+
+## 1. 跑前检查
+ls -la rust/target/release/hcp-ringattn-rust rust/target/release/gen_prompt /Users/stark_sim/models/qwen2-0.5b/tokenizer.json
+ssh -o ConnectTimeout=15 stark@100.96.154.1 \
+  'bash -lc "ls -la /tmp/hcp-m0.3-src/rust/target/release/hcp-ringattn-rust ~/models/Qwen2-0.5B/tokenizer.json; nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv,noheader; pgrep -af hcp-ringattn-rust || true"'
+# 结果：binary/tokenizer 存在；GPU 空闲 (20 MiB used)；无残留进程；本机 29710-29712/18190 空闲
+
+## 2. 两域三臂实跑（一条命令；脚本内依次 ring -> cp1 -> adaptive -> compare）
+cd /Users/stark_sim/workspace/hetero_projects/hetero-cp-ringattn
+PHASE=all bash scripts/run_e2_dispatch_compare.sh
+# 可拆分：PHASE=ring | cp1 | adaptive | compare（PHASE=compare 纯本地，不触网/ssh）
+# 关键默认 env (见脚本头部)：
+#   COORD_PORT=29710, W0_PORT=29711, W1_PORT=29712, HTTP_PORT=18190, RESERVE=1536
+#   TRACE_SEED=7, NUM_REQUESTS=4, LONG_RATIO=0.34,
+#   SHORT_PROMPT_MIN=32 SHORT_PROMPT_MAX=48, LONG_PROMPT_MIN=96 LONG_PROMPT_MAX=128,
+#   SHORT_OUTPUT_MIN=2 SHORT_OUTPUT_MAX=2, LONG_OUTPUT_MIN=2 LONG_OUTPUT_MAX=2,
+#   ARRIVAL_RATE_PER_S=1.0, START_MS=0,
+#   LONG_SLO_TTFT_MS=5000, LONG_SLO_TPOT_MS=1000,
+#   DRIVE_TIMEOUT_S=900, DRIVE_MAX_WALL_S=1800
+# 脚本内部每臂执行步骤（raw/ 下）：
+#   a) gen-trace: python3 -m experiments.bench.cli gen-trace --out raw/e2_trace.jsonl
+#        --seed 7 --num-requests 4 --long-ratio 0.34 --short-prompt-min 32 --short-prompt-max 48
+#        --long-prompt-min 96 --long-prompt-max 128 --short-output-min 2 --short-output-max 2
+#        --long-output-min 2 --long-output-max 2 --arrival-rate 1.0 --start-ms 0
+#        --long-slo-ttft-ms 5000 --long-slo-tpot-ms 1000
+#   b) 预生成 prompt (<arm> = ring|cp1|adaptive；对 trace 中 distinct prompt_tokens 38/39/102/105)：
+#        rust/target/release/gen_prompt /Users/stark_sim/models/qwen2-0.5b/tokenizer.json <n> raw/prompts/prompt_<n>.txt
+#   c) coordinator:
+#        rust/target/release/hcp-ringattn-rust --distributed-role coordinator
+#          --model-dir /Users/stark_sim/models/qwen2-0.5b --num-domains 2
+#          --listen-addr 0.0.0.0:29710 --http-addr 0.0.0.0:18190
+#          --activation-reserve-mb 1536 --trace-jsonl raw/<arm>_trace.jsonl
+#          --dispatch-mode <arm> --scheduling-policy fcfs
+#      worker1 (laptop, ssh): hcp-ringattn-rust --distributed-role worker --domain-id 1
+#          --model-dir ~/models/Qwen2-0.5B --listen-addr 0.0.0.0:29712
+#          --next-peer-addr 100.121.35.138:29711 --coordinator-addr 100.121.35.138:29710 --num-domains 2
+#          (HCP_TCH_DEVICE=cuda:0, LD_LIBRARY_PATH=/home/stark/libtorch/lib)
+#      worker0 (Mac): HCP_TCH_DEVICE=mps hcp-ringattn-rust --distributed-role worker --domain-id 0
+#          --model-dir /Users/stark_sim/models/qwen2-0.5b --listen-addr 0.0.0.0:29711
+#          --next-peer-addr 100.96.154.1:29712 --coordinator-addr 127.0.0.1:29710 --num-domains 2
+#   d) drive: python3 -m experiments.bench.cli drive --trace raw/e2_trace.jsonl
+#        --base-url http://127.0.0.1:18190 --prompt-dir raw/prompts --out-dir raw/<arm>_drive
+#        --timeout-s 900 --max-wall-s 1800
+#   e) 抓 GET /metrics -> raw/<arm>_metrics_after.json, GET /workers -> raw/<arm>_workers_after.json；停服务
+#   f) runtime-events: python3 -m experiments.bench.cli runtime-events --trace raw/e2_trace.jsonl
+#        --coord-trace raw/<arm>_trace.jsonl --map raw/<arm>_drive/request_map.jsonl
+#        --out raw/<arm>_events.jsonl
+#   g) aggregate: python3 -m experiments.bench.cli aggregate --trace raw/e2_trace.jsonl
+#        --events raw/<arm>_events.jsonl --out-json raw/<arm>_bench_report.json
+#        --out-md raw/<arm>_bench_report.md --model qwen2-0.5b
+#        --hardware mac-mps:0+laptop-cuda:0 --data-source runtime:coordinator-trace
+#        --meta arm=<arm> --meta param.dispatch_mode=<arm> --meta param.seed=7
+# 三臂完成后 compare:
+#   h) python3 -m experiments.bench.cli compare-arms --out-json raw/e2_compare.json
+#        --out-md raw/e2_compare.md ring=raw/ring_bench_report.json
+#        cp1=raw/cp1_bench_report.json adaptive=raw/adaptive_bench_report.json
+# 本次实跑结果摘要（详见 summary.md）：exit 0
+#   ring:     drive planned 4 dispatched 4 driver_errors 0; runtime-events 16 (matched 4/skipped 0)
+#   cp1:      drive planned 4 dispatched 4 driver_errors 0; runtime-events 16 (matched 4/skipped 0)
+#   adaptive: drive planned 4 dispatched 4 driver_errors 0; runtime-events 16 (matched 4/skipped 0)
+
+## 3. Python 验证 (S5-4 提交前)
+cd /Users/stark_sim/workspace/hetero_projects/hetero-cp-ringattn
+python3 -m py_compile experiments/bench/*.py experiments/bench/tests/*.py
+python3 -m unittest discover -s experiments/bench/tests -p 'test_*.py' -v
+bash -n scripts/run_e2_dispatch_compare.sh
+# 结果：py_compile OK；unittest discover 67 tests OK；bash -n OK
+# 无 Rust 改动（git diff 3f2b5cd..HEAD -- rust/ 为空），004 S4-5 的 cargo test --lib 261 passed 基线不变

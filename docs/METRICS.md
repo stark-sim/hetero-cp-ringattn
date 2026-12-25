@@ -255,11 +255,34 @@ prefill_start/prefill_end/first_token/decode_start/decode_end/finished/error`）
 
 - 其输出**不是运行时测量**；`cli.py demo` 生成的报告强制标注 `data_source=synthetic-fixture`、`model=none`、`hardware=none`。
 - 单元测试用其验证管道；论文与实验报告禁止引用合成夹具数值作为结果。
-- 真实运行时埋点随 `003-scheduler-v1` 接入，由各 producer 在 `meta.data_source` 标明来源。
+- 真实运行时埋点由 005 的 runtime producer 接入（`experiments/bench/runtime.py`，见 §8.1）；各 producer 在 `meta.data_source` 标明来源。
 
 ## 8. v0 非目标与后续
 
 - 不做分窗时序/时间序列聚合（v0 为整窗单一聚合；E2/E5 曲线与 E7 sweep 后续扩展）。
-- 不做端到端 vLLM / worker 自动埋点（003）。
+- 不做端到端 vLLM / worker 自动埋点（003 控制面已完成；005 只接 coordinator trace，worker 侧无独立 bench 事件）。
 - 不做 RL 专属指标（staleness、reward；006）。
 - 不做显著性检验与置信区间（分析脚本按论文需要另做，原始数据仍在 JSONL/JSON）。
+
+### 8.1 runtime producer（005-e2-dispatch-comparison 接入，FR-501/502/503）
+
+`experiments/bench/runtime.py`（CLI `runtime-events`）把 coordinator `--trace-jsonl` 的 `RequestTrace` 转成 `bench-event-v1`；`--map` 使用 driver 的 `request_map.jsonl`（trace id ↔ coordinator id），缺省按 `r{coord_id-1:05d}`，显式 map 未命中即跳过（不回退缺省公式）。`experiments/bench/driver.py`（CLI `drive`）按 trace `arrival_ms` 并发投递 HTTP `/v1/completions`，落 `responses.jsonl` / `request_map.jsonl` / `drive_summary.json`；`experiments/bench/compare.py`（CLI `compare-arms`）读取多份 bench report 输出 `bench-compare-v0` 对照 JSON/Markdown（缺失字段渲染 `n/a`，不补算）。
+
+转换规则（单时钟 = coordinator 相对 ms；整体平移 `offset = min(trace arrival_ms) − min(matched enqueued_elapsed_ms)` 使最早 arrival 等于 trace 首条 `arrival_ms`；全部 `ts_ms ≥ 0` 且经 `validate_event`）：
+
+| coordinator trace 字段 / 状态 | bench 事件 |
+|---|---|
+| `enqueued_elapsed_ms` | `arrival`（附 trace 的 `kind` / `prompt_tokens`） |
+| `group_state == "rejected"` 或 `reject_reason` 非空 | `rejected` @ `completed_elapsed_ms`（≤0 回退 enqueued），`reason = reject_reason or "rejected"`；**不**再发 `error` |
+| 非 rejected 且 `error` 非空 | `error` @ `completed_elapsed_ms` |
+| 非 rejected 且 `group_formed_elapsed_ms` > 0 或 `prefill_accepted_elapsed_ms` > 0 | `admitted` @ formed（0 则回退 prefill_accepted） |
+| 非 rejected 且 `prefill_accepted_elapsed_ms` > 0 | `first_token` @ `prefill_accepted_elapsed_ms`（**不**用 `first_token_elapsed_ms`：后者在首个 decode step 后打点、对应第 2 个 token，会多算 1 个 decode step） |
+| 非 rejected 且无 `error` 且 `finish_reason` 非空 | `finished` @ `completed_elapsed_ms`，`output_tokens = decode_steps + 1`（与 HTTP `usage.completion_tokens` 一致） |
+
+不伪造规则（宁缺勿造）：
+
+- 不输出 `prefill_start/prefill_end/decode_start/decode_end`（trace 无独立阶段坐标）；
+- 不写 `bytes_in/bytes_out`（trace 的 reserved/released bytes 是设备 KV 预留/释放，不是线上传输字节），不写 `peak_mem_mb` / `inject_count`；聚合报告中 `resources.*` 渲染 `n/a`；
+- `arrival` 事件取 coordinator `enqueued_elapsed_ms`（入队时刻）：coordinator 协作循环在入队前的等待**不计入 TTFT**，但体现在 driver `responses.jsonl` 的 `wall_ms` 与 `window_ms`（窗口含 trace `arrival_ms`）；client wall 仅作旁证；
+- 映射不到 trace 的 coordinator 记录跳过；被拒请求只记 `rejected` 不计 `error`；`notes.unmatched_events` / `ttft_excluded` / `tpot_excluded` 如实统计；
+- 005 首份实测（2 域三臂 ring/cp1/adaptive）：`reports/005-e2-dispatch-comparison/summary.md`。
