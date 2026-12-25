@@ -10,7 +10,7 @@
   - DoD：`bash -n` OK；`PHASE=audit` exit 0（ssh 不可达/缺包写 `blocked:<reason>` 不崩）；white/laptop/local-mlx/pearl 依赖与模型核对；base 可学习性 pass rate 非 0 非全 1（否则降难度/换题并记录）；A/B/C 落点与降级结论写入 audit。
 - [x] **S7-2 调度原语与事件 schema（FR-702）**：`rl/{events,scheduler}.py` + `rl/cli.py` 接入 + `rl/tests/test_events.py`、`rl/tests/test_scheduler.py`。
   - DoD：`py_compile` OK；`unittest discover -s rl/tests` 全绿；`rl-event-v0` 校验器拒绝非法事件；lease 生命周期 / staleness 过滤与丢弃 / 版本发布 / 配额状态机单测覆盖；确定性；零外部依赖。
-- [ ] **S7-3 E6 三组对照（FR-703）**：`rl/{learner,rollout,e6}.py`（+ `rl/rollout_mlx.py`/`rl/adapter_convert.py` 若 MPS restored）+ `PHASE=e6` 实跑 A/B/C → `raw/rl_e6_{a,b,c}.json` + `raw/rl_{a,b,c}_events.jsonl` + `rl/tests/test_e6.py`。
+- [x] **S7-3 E6 三组对照（FR-703）**：`rl/{learner,rollout,e6}.py`（+ `rl/rollout_mlx.py`/`rl/adapter_convert.py` 若 MPS restored）+ `PHASE=e6` 实跑 A/B/C → `raw/rl_e6_{a,b,c}.json` + `raw/rl_{a,b,c}_events.jsonl` + `rl/tests/test_e6.py`。
   - DoD：三臂 run json + 事件流齐备；A staleness=0；B/C 有 staleness 分布（discard 或如实说明未触发）；samples_per_s / learner 利用率 / reward 曲线可核对；blocked/降级如实写入 meta 与 audit。
 - [ ] **S7-4 报告与文档（FR-704）**：`rl/report.py` + `PHASE=analyze` → `reports/007-rl-scheduling/{summary.md（6 节）,cmd.txt}`；`docs/METRICS.md` §13；000 M3.1/M3.2 注记；`rl/tests/test_report.py`。
   - DoD：`SKIP_AUDIT=1 SKIP_E6=1 PHASE=analyze` exit 0；报告 6 节数值与 raw 可核对、相对路径、缺 raw 写 skipped、诚实边界；METRICS §13 写入；unittest（rl + bench ≥166 + sim 168）不回归；零 Rust 改动。

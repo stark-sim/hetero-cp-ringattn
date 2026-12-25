@@ -1,8 +1,9 @@
-"""CLI: python3 -m rl.cli {audit,selftest}.
+"""CLI: python3 -m rl.cli {audit,selftest,e6}.
 
 audit    --repo-root DIR --out FILE  (FR-701, S7-1)
 selftest [--json]                    (FR-702, S7-2)
-e6/report phases are added by S7-3/S7-4.
+e6       --repo-root DIR --raw-dir DIR [--arms a,b,c] [--skip-existing]
+                                     (FR-703, S7-3; report phase added by S7-4)
 """
 
 from __future__ import annotations
@@ -22,6 +23,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_audit.add_argument("--out", default="")
     p_self = sub.add_parser("selftest", help="FR-702 scheduling primitives + rl-event-v0 selftest")
     p_self.add_argument("--json", action="store_true", help="print the full summary as json")
+    p_e6 = sub.add_parser("e6", help="FR-703 three-arm A/B/C run (needs raw/rl_backend_audit.json)")
+    p_e6.add_argument("--repo-root", default=os.getcwd())
+    p_e6.add_argument("--raw-dir", default="")
+    p_e6.add_argument("--arms", default="a,b,c", help="comma-separated arms from a,b,c")
+    p_e6.add_argument("--skip-existing", action="store_true", help="reuse raw/rl_e6_<arm>.json + events when present")
     args = ap.parse_args(argv)
     if args.cmd == "selftest":
         from rl.events import EVENT_KINDS
@@ -46,6 +52,42 @@ def main(argv: Optional[List[str]] = None) -> int:
             counts = doc.get("counts", {})
             print("counts: " + " ".join("%s=%d" % (k, int(counts.get(k, 0))) for k in EVENT_KINDS))
         return 0 if doc.get("ok") else 1
+    if args.cmd == "e6":
+        from rl.e6 import E6Error, run_e6
+
+        repo_root = os.path.abspath(args.repo_root)
+        raw_dir = args.raw_dir or os.path.join(repo_root, "reports", "007-rl-scheduling", "raw")
+        arms = [a for a in str(args.arms).split(",") if a.strip()]
+        try:
+            results = run_e6(
+                repo_root,
+                raw_dir,
+                arms=arms,
+                skip_existing=bool(args.skip_existing),
+            )
+        except E6Error as exc:
+            print("e6 failed: %s" % (exc,), file=sys.stderr)
+            return 1
+        for arm in arms:
+            s = results.get(arm.strip().lower()) or {}
+            print(
+                "arm %s: status=%s steps=%s accepted=%s discarded=%s staleness_max=%s staleness_mean=%s samples_per_s=%s learner_util=%s eval_first=%s eval_last=%s"
+                % (
+                    arm.strip().lower(),
+                    s.get("status"),
+                    s.get("steps"),
+                    s.get("accepted"),
+                    s.get("discarded"),
+                    s.get("staleness_max"),
+                    s.get("staleness_mean"),
+                    s.get("samples_per_s"),
+                    s.get("learner_util"),
+                    s.get("eval_first"),
+                    s.get("eval_last"),
+                )
+            )
+        print("wrote " + raw_dir)
+        return 0
     if args.cmd != "audit":
         ap.print_help(sys.stderr)
         return 2

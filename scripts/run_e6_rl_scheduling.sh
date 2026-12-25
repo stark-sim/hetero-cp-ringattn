@@ -46,15 +46,30 @@ run_audit() {
         --out "${RAW_DIR}/rl_backend_audit.json" )
 }
 
+run_e6() {
+    echo "=== E6 three-arm run: raw/rl_e6_{a,b,c}.json + raw/rl_{a,b,c}_events.jsonl (FR-703) ==="
+    ( cd "${REPO_ROOT}" && "${PYTHON_BIN}" -m rl.cli e6 \
+        --repo-root "${REPO_ROOT}" \
+        --raw-dir "${RAW_DIR}" \
+        --arms "${E6_ARMS:-a,b,c}" \
+        $([ "${SKIP_E6:-0}" = 1 ] && echo --skip-existing || true) )
+}
+
 snapshot_env
 
 case "${PHASE}" in
     audit)
         run_audit
         ;;
+    e6)
+        run_e6
+        ;;
     all)
         if [ "${SKIP_AUDIT:-0}" != 1 ]; then
             run_audit
+        fi
+        if [ "${SKIP_E6:-0}" != 1 ]; then
+            run_e6
         fi
         ;;
     *)

@@ -10,7 +10,7 @@ from __future__ import annotations
 import base64
 import shlex
 import subprocess
-from typing import Dict, Sequence
+from typing import Dict, Optional, Sequence
 
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6"]
 
@@ -72,3 +72,48 @@ def run_remote_python_with_input(
         "rm -f \"$sf\" \"$inf\"; exit $rc"
     )
     return run_ssh(host, remote, timeout=timeout)
+
+
+def run_python_stdin(
+    host: str,
+    py_exe: str,
+    script_text: str,
+    input_text: str,
+    extra_files: Optional[Dict[str, str]] = None,
+    timeout: int = 300,
+) -> Dict[str, object]:
+    """Upload a script (+ extra .py modules) via base64 and feed input on stdin.
+
+    Remote runs `PYTHONPATH=$d <py_exe> $d/__main__.py --input /dev/stdin`, so
+    large inputs (adapter base64, sample batches) travel over the ssh stdin
+    channel instead of argv.  Never raises; failure is returned as a dict.
+    """
+    b64_script = base64.b64encode(script_text.encode("utf-8")).decode("ascii")
+    parts = ["d=$(mktemp -d /tmp/_rl_run_XXXXXX)"]
+    parts.append("printf %s '" + b64_script + "' | base64 -d > \"$d/__main__.py\"")
+    for name, text in (extra_files or {}).items():
+        if "/" in name or name.startswith("."):
+            raise ValueError("bad extra file name: %r" % (name,))
+        b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        parts.append("printf %s '" + b64 + "' | base64 -d > \"$d/" + name + "\"")
+    parts.append("PYTHONPATH=\"$d\" " + py_exe + " \"$d/__main__.py\" --input /dev/stdin")
+    parts.append("rc=$?; rm -rf \"$d\"; exit $rc")
+    remote = "; ".join(parts)
+    cmd = ["ssh"] + SSH_OPTS + [host, "bash -lc " + shlex.quote(remote)]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=input_text.encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "rc": -1, "stdout": "", "stderr": "", "error": "ssh_timeout"}
+    except Exception as exc:
+        return {"ok": False, "rc": -1, "stdout": "", "stderr": "", "error": "ssh_error:%s" % (type(exc).__name__,)}
+    out = proc.stdout.decode("utf-8", "replace")
+    err = proc.stderr.decode("utf-8", "replace")
+    if proc.returncode != 0:
+        return {"ok": False, "rc": proc.returncode, "stdout": out, "stderr": err, "error": "ssh_rc_%d" % proc.returncode}
+    return {"ok": True, "rc": 0, "stdout": out, "stderr": err, "error": ""}
