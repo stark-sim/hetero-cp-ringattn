@@ -42,3 +42,4 @@ docs/specs/<NNN>-<feature>/
 | 005 | e2-dispatch-comparison | closed | 000, 002, 003, 004 |
 | 006 | e4-overhead-bandwidth | closed | 000, 002, 005 |
 | 008 | e3-capacity-scan | closed | 000, 002, 003, 004, 005, 006 |
+| 009 | e5-homogeneous-baseline | active | 000, 002, 003, 004, 005 |
