@@ -7,7 +7,7 @@
 
 - 000 M2.3 / E3 要求「1 域 vs 2 域 CP；30k 及更长扫描；成功率、峰值显存 vs 模型」。003 的 KV 字节准入模型（`docs/CAPACITY_MODEL.md` / `rust/src/distributed/admission.rs`）已有实现与单测，但没有任何离线工具按 E3 口径扫描容量边界：1 域（CP=1 独占单域）vs 2 域（CP=2 ring 分片）各自能容纳多长 prompt、聚合 KV 字节/账本并发上限是多少、在 30k–1M tokens 各档位的准入判定如何。
 - coordinator 只在运行时把准入明细写入日志（`p_kv=[...] d_kv=[...] workspace=[...] active=[...] total_kv=[...] bytes_per_token_per_layer=512 status=accepted` 与 rejected 行）；没有解析/复算工具，无法证明「Python 容量模型 == Rust 准入」。
-- Qwen2-0.5B（24 层 / 2 KV heads / head_dim 64 / bf16 → `bptpl=512`，层总量 `12288 B/token`）在 M0.3 两域容量（Mac 8192 MiB + laptop 动态 ~6.1–6.6 GiB，reserve 1536 MiB）下，准入 KV 账本上限约 56 万（单域）/ 约 100 万（两域 ring）tokens——远超模型上下文墙（`max_position_embeddings=131072`），也远超物理可达规模（Tailscale 0.1–0.2 MB/s 下 ring 30k 需 100+ 小时；Mac MPS 16 GB 上 30k prefill 的 attention 工作区不可行）。E3 必须把三类墙分开写：**准入模型级容量墙**、**模型上下文墙（131072）**、**物理可达墙（可达长度的成功率/耗时/内存探针）**，不伪造 30k 物理实测。
+- Qwen2-0.5B（24 层 / 2 KV heads / head_dim 64 / bf16 → `bptpl=512`，层总量 `12288 B/token`）在 M0.3 两域容量（Mac 8192 MiB + laptop 动态 ~6.1–6.6 GiB，reserve 1536 MiB）下，准入 KV 账本上限约 56 万（单域）/ 约 100 万（两域 ring）tokens——远超模型上下文墙（`max_position_embeddings=131072`），也远超物理可达规模（Tailscale 0.1–0.2 MB/s 下 ring 30k 需 100+ 小时；Mac MPS 16 GB 上 30k prefill 的 attention 工作区不可行——S8-3x 2026-12-25 实证修正：CP=1 单域 MPS 上 32,768 单请求 prefill 实测成功 ~359s，>32k / 批量并发 / CP=2 ring 仍未测且为模型口径）。E3 必须把三类墙分开写：**准入模型级容量墙**、**模型上下文墙（131072）**、**物理可达墙（可达长度的成功率/耗时/内存探针）**，不伪造 30k 物理实测。
 - 历史 phase3 归档（`docs/PHASE3_KV_WALL_SCAN.md`，Qwen2.5-3B 远端 GPU、不同栈与后端）显示「KV 账本够但 prefill 激活工作区未入账 → worker OOM 先于账本墙」。本规格在 0.5B/本机条件下记录同类「可达墙」证据（服务是否存活、错误/SIGKILL/超时），并明确与历史证据的架构差异边界，不把历史数字当 E3 实测。
 
 ## 2. 用户与场景
@@ -56,11 +56,11 @@
 ## 4. 非目标（明确不做）
 
 - 不改 Rust 生产代码 / 协议 / worker（零 Rust 改动；容量模型只用 Python 复算并与日志核对，发现不一致记录 bug 另开规格）。
-- 不做 30k 及更长的物理 prefill/decode 实跑（Tailscale 带宽与 MPS 显存/计算不可达；30k 及以上为模型口径；历史 phase3 归档仅作边界引用，不当 E3 实测）。
+- 不做 ≥ 65,536 tokens 及批量/并发/CP=2 ring 的 30k+ 物理实跑（Tailscale ring 带宽 0.1–0.2 MB/s 不可达）；S8-3x（2026-12-25）扩展 CP=1 单域单请求探针实测到 32,768 成功（prefill ~359s，报告 §4），故 30k+ 口径限定为「超过探针最高档、批量并发与 ring」为模型级；历史 phase3 归档仅作边界引用，不当 E3 实测。
 - 不跑 Qwen2.5-7B / 3B 物理模型（几何参数可配，但物理探针只做 Qwen2-0.5B）。
 - 不做 E5 同构基线、E7 仿真器、RL 调度（另开规格）。
 - 不做统计显著性 / 多次重复；不做物理限速注入；不做抢占 / 驱逐 / 分页策略。
-- 不写 30k 物理成功率，不把模型级写成实测。
+- 不写超过探针最高档的物理成功率，不把模型级写成实测（32,768 单点实测仅代表该档单次 CP=1 请求，不外推批量/ring）。
 
 ## 5. 验收总则
 

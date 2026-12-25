@@ -1,6 +1,6 @@
 # 008 e3-capacity-scan / S8-3 — E3 容量边界扫描 + 准入日志核对 + 可达规模探针 复跑命令
-# 运行时间: 2026-12-25 17:33:39 CST（UTC 2026-12-25T09:33:39Z）；脚本 PHASE=analyze
-# 代码基线: 9f3f9c9（零 Rust 改动：容量模型为 Python 同构复算，不改 Rust 生产代码）
+# 运行时间: 2026-12-25 17:56:06 CST（UTC 2026-12-25T09:56:06Z）；脚本 PHASE=analyze
+# 代码基线: fd9cd8c（零 Rust 改动：容量模型为 Python 同构复算，不改 Rust 生产代码）
 # 原始产物写入 reports/008-e3-capacity-scan/raw/ (已由 .gitignore 的 reports/**/raw/ 忽略)。
 
 ## 0. 输入与拓扑
@@ -32,7 +32,7 @@ python3 -m experiments.bench.cli capacity-scan --raw-capacity-mb 8192,6505 --res
 
 ## 3. 物理探针阶段（两域硬件 + ssh；仅 Qwen2-0.5B / CP=1 / max_tokens=1）
 PHASE=probe bash scripts/run_e3_capacity_scan.sh
-# 关键默认 env：PROBE_LENGTHS="512 1024 2048 4096" PROBE_CONCURRENCY=1 PROBE_TIMEOUT_S=300 RESERVE=1536
+# 本次 probe 关键 env（probe raw 配置；无 probe raw 时为默认）：PROBE_LENGTHS="512 1024 2048 4096 8192 16384 32768" PROBE_CONCURRENCY=1 PROBE_TIMEOUT_S=420 RESERVE=1536
 # 流程：本地/远端预检 -> gen_prompt 生成 raw/prompts/prompt_<n>.txt -> 启动两域服务
 #   （coordinator --dispatch-mode cp1 --scheduling-policy fcfs --activation-reserve-mb 1536 --trace-jsonl raw/probe_trace.jsonl）
 #   -> GET /workers -> raw/e3_probe_workers.json -> 逐档 POST /v1/completions（失败即停，不重试）
@@ -47,5 +47,5 @@ SKIP_PROBE=1 PHASE=analyze bash scripts/run_e3_capacity_scan.sh
 
 ## 5. 本次运行摘要
 #   scan: CP=1 ceiling=567,977 / ring even=848,041 / ring aware=991,998；aware/CP=1=1.7465x
-#   checks: logs_checked=5 skipped_missing=0 checked=24 mismatches=0 skipped=0 unparsed=0
-#   probe: rows=4 ok=4 failed=0 stopped_at_length=None stop_reason=
+#   checks: logs_checked=5 skipped_missing=0 checked=27 mismatches=0 skipped=0 unparsed=0
+#   probe: rows=7 ok=7 failed=0 stopped_at_length=None stop_reason=

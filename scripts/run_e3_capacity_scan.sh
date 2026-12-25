@@ -24,8 +24,11 @@
 # Honest scope notes (see docs/specs/008-e3-capacity-scan/spec.md S4):
 #   * Zero Rust changes: the Python model recomputes and cross-checks Rust
 #     admission logs; mismatches are recorded, never patched in Rust here.
-#   * >= 30k prompts are model-level only (no physical run): 30k+ is far beyond
-#     the Tailscale/MPS physical reach and the model context wall (131072).
+#   * Default probe ladder is 512..4096; an extended ladder may reach the CP=1
+#     single-request 32k anchor (S8-3x measured 32,768 in 359s on MPS). Beyond
+#     the highest probed rung (and for any batching / CP=2 ring at 30k+) the
+#     conclusions stay model-level: the model context wall is 131072 and the
+#     Tailscale ring bandwidth is 0.1-0.2 MB/s.
 #   * Probe: sequential ladder (optional PROBE_CONCURRENCY=2 pair per length),
 #     max_tokens=1, one attempt per rung; any failure/timeout/crash stops the
 #     ladder and is recorded honestly (no retry, no hiding).
@@ -1256,6 +1259,37 @@ checks = _load(os.path.join(RAW_DIR, "e3_capacity_checks.json"))
 workers = _load(os.path.join(RAW_DIR, "e3_probe_workers.json"))
 probe = _load(os.path.join(RAW_DIR, "e3_probe_results.json"))
 
+# Probe display parameters: prefer the probe raw config (so analyze env need not
+# repeat the exact probe env); fall back to the current env when no probe raw.
+_PCONF = (probe or {}).get("config") or {}
+if _PCONF.get("lengths"):
+    _P_LENGTHS = " ".join(str(x) for x in _PCONF["lengths"])
+else:
+    _P_LENGTHS = PROBE_LENGTHS
+_P_MAX_TOKENS = str(_PCONF.get("max_tokens", PROBE_MAX_TOKENS))
+_P_CONCURRENCY = str(_PCONF.get("concurrency", PROBE_CONCURRENCY))
+_tmo = _PCONF.get("timeout_s", PROBE_TIMEOUT_S)
+try:
+    _tmof = float(_tmo)
+    _P_TIMEOUT_S = str(int(_tmof)) if _tmof == int(_tmof) else str(_tmof)
+except (TypeError, ValueError):
+    _P_TIMEOUT_S = str(_tmo)
+
+
+def _probe_hi():
+    if not probe:
+        return None
+    ok = [r for r in (probe.get("rows") or [])
+          if r.get("status") == "ok" and r.get("concurrency") == 1]
+    if not ok:
+        return None
+    return max(int(r["length"]) for r in ok)
+
+
+PROBE_HI = _probe_hi()
+_HI = _fi(PROBE_HI) if PROBE_HI is not None else None
+_HI_GE_30K = bool(PROBE_HI is not None and PROBE_HI >= 30000)
+
 meta = scan["meta"]
 geo = meta.get("geometry", {})
 ceilings = scan["ceilings"]
@@ -1320,7 +1354,11 @@ for row in scan["scan"]:
         even=_verdict_cell(row["ring_even"]),
         aware=_verdict_cell(row["ring_capacity_aware"])))
 w("")
-w("（`模型级`：30,000 及以上无物理实测，仅为离线准入模型结论；`超模型上下文墙`：context > {cl}，`beyond_model_context=true`，仅为准入账本判定，不代表模型可处理。）".format(cl=context_limit))
+if _HI_GE_30K:
+    _model_note = "30,000 及以上除 §4 探针最高档 {hi}（单次 CP=1 实测）外无物理实测，仅为离线准入模型结论".format(hi=_HI)
+else:
+    _model_note = "30,000 及以上无物理实测，仅为离线准入模型结论"
+w("（`模型级`：{mn}；`超模型上下文墙`：context > {cl}，`beyond_model_context=true`，仅为准入账本判定，不代表模型可处理。）".format(mn=_model_note, cl=context_limit))
 w("")
 w("### 2.2 CP=1（单域，最佳域 domain {d}）逐域字节明细".format(d=ceilings.get("cp1_best_domain", 0)))
 w("")
@@ -1377,11 +1415,14 @@ w("- 聚合预算 `aggregate_budget_bytes = {b}`，相对 CP=1 预算比 = `{r:.
     b=_fi(ceilings["aggregate_budget_bytes"]),
     r=float(ceilings["aggregate_budget_ratio_over_cp1_budget"]),
     dc=_list_i(ceilings.get("decode_counts", [])), mt=meta.get("max_tokens")))
-w("- **模型上下文墙**：`context_limit = {cl}`；准入 ceilings（{c1} / {re} / {ra}）远高于上下文墙 → 对 Qwen2-0.5B，绑定约束是模型上下文长度而非准入账本；30,000 及以上无物理实测。".format(
+_ctx_tail = ("；30,000 及以上除 §4 探针最高档 {hi} 外无物理实测。".format(hi=_HI)
+             if _HI_GE_30K else "；30,000 及以上无物理实测。")
+w("- **模型上下文墙**：`context_limit = {cl}`；准入 ceilings（{c1} / {re} / {ra}）远高于上下文墙 → 对 Qwen2-0.5B，绑定约束是模型上下文长度而非准入账本{tail}".format(
     cl=context_limit,
     c1=_fi(ceilings["cp1_max_prompt_tokens"]),
     re=_fi(ceilings["ring_even_max_prompt_tokens"]),
-    ra=_fi(ceilings["ring_capacity_aware_max_prompt_tokens"])))
+    ra=_fi(ceilings["ring_capacity_aware_max_prompt_tokens"]),
+    tail=_ctx_tail))
 w("")
 if measured:
     w("### 2.6 动态握手容量重算（measured_handshake）对照")
@@ -1467,7 +1508,7 @@ else:
         w("- **结论**：全部 {lc} 份日志 {c} 条记录逐字段复算一致（mismatches=0）→ Python 容量模型（bptpl/workspace/tickets/分片/SD decode 账本/拒绝判定）与 Rust coordinator 真实准入日志一致。".format(
             lc=t.get("logs_checked", 0), c=t.get("checked", 0)))
 w("")
-w("## 4. 物理探针表（两域 CP=1，max_tokens={mt}，单次扫描，失败即停）".format(mt=PROBE_MAX_TOKENS))
+w("## 4. 物理探针表（两域 CP=1，max_tokens={mt}，单次扫描，失败即停）".format(mt=_P_MAX_TOKENS))
 w("")
 if not probe:
     w("- 本次未运行物理探针（`raw/e3_probe_results.json` 不存在；PHASE=model 或 SKIP_PROBE=1 复用）。")
@@ -1513,8 +1554,8 @@ else:
     w("")
     conf = probe.get("config", {})
     w("- 配置：lengths=`{l}`，PROBE_CONCURRENCY={c}，max_tokens={mt}，timeout={t}s，reserve={rs} MiB，HTTP `{u}`；动态握手 raw={raw} MiB。".format(
-        l=", ".join(str(x) for x in conf.get("lengths", [])), c=conf.get("concurrency"),
-        mt=conf.get("max_tokens"), t=conf.get("timeout_s"), rs=conf.get("reserve_mb"),
+        l=", ".join(str(x) for x in conf.get("lengths", [])), c=_P_CONCURRENCY,
+        mt=_P_MAX_TOKENS, t=_P_TIMEOUT_S, rs=conf.get("reserve_mb"),
         u=probe.get("http_url"), raw=_list_i(probe.get("raw_capacities_mib", []) or [])))
     if probe.get("stopped_at_length") is not None:
         w("- **提前停止**：stopped_at_length={l}，stop_reason={r}（失败档位之后不再发送；不重试不隐藏）。".format(
@@ -1560,9 +1601,16 @@ if checks:
     else:
         w("- 账本核对：**mismatches={m}**（logs_checked={lc}, checked={c}）→ 存在模型与日志不一致，详见 §3 与 raw/e3_capacity_checks.json（只记录，不改 Rust）。".format(
             m=t.get("mismatches", 0), lc=t.get("logs_checked", 0), c=t.get("checked", 0)))
-w("- 三类墙：准入账本墙（CP=1 ~{c1} / ring ~{ra} tokens） ≫ 模型上下文墙（{cl}） ≫ 物理可达墙（§4 实测）；30,000 及以上无物理实测，§2 表中结论均为模型级。".format(
+if PROBE_HI is not None:
+    _wall_mid = "（§4 实测：最高 {hi} tokens 成功，单次 CP=1 / max_tokens=1）".format(hi=_HI)
+    _wall_tail = "超过 {hi} 的档位无物理实测，§2 表中结论均为模型级。".format(hi=_HI)
+else:
+    _wall_mid = "（§4 实测）"
+    _wall_tail = "30,000 及以上无物理实测，§2 表中结论均为模型级。"
+w("- 三类墙：准入账本墙（CP=1 ~{c1} / ring ~{ra} tokens） ≫ 模型上下文墙（{cl}） ≫ 物理可达墙{mid}；{tail}".format(
     c1=_fi(ceilings["cp1_max_prompt_tokens"]),
-    ra=_fi(ceilings["ring_capacity_aware_max_prompt_tokens"]), cl=context_limit))
+    ra=_fi(ceilings["ring_capacity_aware_max_prompt_tokens"]), cl=context_limit,
+    mid=_wall_mid, tail=_wall_tail))
 w("")
 w("### 5.2 实测（物理探针，仅两域 CP=1 / Qwen2-0.5B）")
 w("")
@@ -1594,19 +1642,28 @@ else:
             sl=probe.get("stopped_at_length")))
     else:
         w("- 全部探针档位成功（无失败/超时/崩溃）；服务在每档后均存活（`/health`）。")
-    w("- 探针仅覆盖 `PROBE_LENGTHS={l}` 的两域 CP=1 单次扫描；30,000 及以上未做物理实测，不写成功率。".format(l=PROBE_LENGTHS))
+    if PROBE_HI is not None:
+        _scan_tail = "最高成功档 {hi}；超过 {hi} 未做物理实测，不写成功率。".format(hi=_HI)
+    else:
+        _scan_tail = "30,000 及以上未做物理实测，不写成功率。"
+    w("- 探针仅覆盖 `PROBE_LENGTHS={l}` 的两域 CP=1 单次扫描；{tail}".format(l=_P_LENGTHS, tail=_scan_tail))
 w("")
 w("### 5.3 诚实边界（spec S4 逐条）")
 w("")
 w("- **零 Rust 改动**：容量模型仅 Python 复算并与 004/005/probe 真实 coordinator 日志核对；发现不一致只记录、不改 Rust 生产代码。")
-w("- **30k 及以上为模型口径**：不做 30k+ 物理 prefill/decode 实跑（Tailscale 带宽 0.1–0.2 MB/s 与 MPS 显存/计算不可达）；历史 phase3 归档（Qwen2.5-3B 远端 GPU、不同栈与后端）仅作边界引用，不当 E3 实测。")
+if PROBE_HI is not None:
+    w("- **探针覆盖边界与模型口径**：物理探针最高档 {hi}（单次 CP=1、max_tokens=1 单请求），超过该档不做物理实跑、其结论为模型口径；单档成功不代表更高档/批量并发/CP=2 ring 可行（CP=2 ring 的 Tailscale 0.1–0.2 MB/s 带宽约束仍适用；历史 phase3 归档（Qwen2.5-3B 远端 GPU、不同栈与后端）仅作边界引用，不当 E3 实测）。".format(hi=_HI))
+else:
+    w("- **30k 及以上为模型口径**：不做 30k+ 物理 prefill/decode 实跑（Tailscale 带宽 0.1–0.2 MB/s 与 MPS 显存/计算不可达）；历史 phase3 归档（Qwen2.5-3B 远端 GPU、不同栈与后端）仅作边界引用，不当 E3 实测。")
 w("- **探针范围**：仅 Qwen2-0.5B 两域 CP=1（`--dispatch-mode cp1`），不跑 Qwen2.5-7B/3B；不做 CP=2 ring 物理扫描（ring 结论为模型级）。")
 w("- **无统计显著性**：不做多次重复/显著性检验；不做物理限速注入；不做抢占/驱逐/分页策略。")
 w("- **探针协议**：单次顺序扫描（可选 `PROBE_CONCURRENCY=2` 并发对），`max_tokens={mt}`、单档超时 {t}s；任一档超时/崩溃/连接断开/非 200/`finish_reason=error`/prompt token 数不符 → 记 `failure` 并停止后续档位（不重试不隐藏）；失败档位不写成成功。".format(
-    mt=PROBE_MAX_TOKENS, t=PROBE_TIMEOUT_S))
+    mt=_P_MAX_TOKENS, t=_P_TIMEOUT_S))
 w("- **动态握手波动**：domain1 raw capacity 随 GPU 空闲显存波动（005 观察 6325–6505 MiB 量级）；`measured_handshake` 重算反映本次握手值，不替代默认口径。")
 w("- **账本并发 ≠ 实现并发**：`ledger_concurrency` 为字节账本上界（含 budget 与 raw 两口径），CP=1 每域互斥 1 请求、ring 单组占两域，不是当前实现允许的并发数。")
-w("- **模型级 vs 实测**：模型级结论不含物理可达性；物理探针结论不含 30k+；`beyond_model_context=true` 仅为准入账本结果，不代表模型可处理（> {cl} 超出 Qwen2-0.5B `max_position_embeddings`）。".format(cl=context_limit))
+_scope_txt = ("物理探针结论仅覆盖 §4 所列档位（最高 {hi}）".format(hi=_HI)
+              if PROBE_HI is not None else "物理探针结论仅覆盖 §4 所列档位")
+w("- **模型级 vs 实测**：模型级结论不含物理可达性；{st}；`beyond_model_context=true` 仅为准入账本结果，不代表模型可处理（> {cl} 超出 Qwen2-0.5B `max_position_embeddings`）。".format(st=_scope_txt, cl=context_limit))
 
 summary_path = os.path.join(REPORT_DIR, "summary.md")
 os.makedirs(REPORT_DIR, exist_ok=True)
@@ -1652,9 +1709,9 @@ cw("#   005-ring:     --coordinator-log reports/005-e2-dispatch-comparison/raw/r
 cw("#   005-adaptive: --coordinator-log reports/005-e2-dispatch-comparison/raw/adaptive_coordinator.log --raw-capacity-mb 8192,6325 --reserve-mb 1536 --max-tokens 2 --prompts 105,102,38,39")
 cw("#   probe:        raw 取 raw/e3_probe_workers.json 动态握手值，prompts 取 raw/e3_probe_results.json 已准入行（按 coord request id 序）")
 cw("")
-cw("## 3. 物理探针阶段（两域硬件 + ssh；仅 Qwen2-0.5B / CP=1 / max_tokens={mt}）".format(mt=PROBE_MAX_TOKENS))
+cw("## 3. 物理探针阶段（两域硬件 + ssh；仅 Qwen2-0.5B / CP=1 / max_tokens={mt}）".format(mt=_P_MAX_TOKENS))
 cw("PHASE=probe bash scripts/run_e3_capacity_scan.sh")
-cw("# 关键默认 env：PROBE_LENGTHS=\"{l}\" PROBE_CONCURRENCY={c} PROBE_TIMEOUT_S={t} RESERVE={rs}".format(l=PROBE_LENGTHS, c=PROBE_CONCURRENCY, t=PROBE_TIMEOUT_S, rs=RESERVE))
+cw("# 本次 probe 关键 env（probe raw 配置；无 probe raw 时为默认）：PROBE_LENGTHS=\"{l}\" PROBE_CONCURRENCY={c} PROBE_TIMEOUT_S={t} RESERVE={rs}".format(l=_P_LENGTHS, c=_P_CONCURRENCY, t=_P_TIMEOUT_S, rs=RESERVE))
 cw("# 流程：本地/远端预检 -> gen_prompt 生成 raw/prompts/prompt_<n>.txt -> 启动两域服务")
 cw("#   （coordinator --dispatch-mode cp1 --scheduling-policy fcfs --activation-reserve-mb {rs} --trace-jsonl raw/probe_trace.jsonl）".format(rs=RESERVE))
 cw("#   -> GET /workers -> raw/e3_probe_workers.json -> 逐档 POST /v1/completions（失败即停，不重试）")
