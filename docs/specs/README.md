@@ -34,7 +34,7 @@ docs/specs/<NNN>-<feature>/
 
 | 编号 | 名称 | 状态 | 依赖 |
 |---|---|---|---|
-| 000 | thesis-program | active | — |
+| 000 | thesis-program | closed | — |
 | 001 | g0-fail-closed | closed | 000 |
 | 002 | bench-harness-v0 | closed | 000, 001 |
 | 003 | scheduler-v1 | closed | 000, 001, 002 |
@@ -45,4 +45,4 @@ docs/specs/<NNN>-<feature>/
 | 008 | e3-capacity-scan | closed | 000, 002, 003, 004, 005, 006 |
 | 009 | e5-homogeneous-baseline | closed | 000, 002, 003, 004, 005 |
 | 010 | e7-simulator | closed | 000, 002, 005, 006, 008, 009 |
-| 011 | thesis-repro | active | 000, 002, 003, 004, 005, 006, 007, 008, 009, 010 |
+| 011 | thesis-repro | closed | 000, 002, 003, 004, 005, 006, 007, 008, 009, 010 |

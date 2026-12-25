@@ -1,6 +1,6 @@
 # 000 thesis-program — 异构生态调度系统（硕士毕设）
 
-状态：active（2026-12-24 立项）
+状态：closed（2026-12-24 立项；2026-12-26 M4 论文与复现包完成，011-thesis-repro closed）
 关联：根图 `task-thesis-hetero-ecosystem-scheduling-20261224`、`decision-thesis-hetero-scheduling-direction-20261224`。
 
 ## 1. 目标与背景

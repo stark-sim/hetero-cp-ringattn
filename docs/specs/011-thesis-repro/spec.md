@@ -1,6 +1,6 @@
 # 011 thesis-repro — M4 论文（大纲→章节）与复现包（一条命令 + reports SHA-256 清单）
 
-状态：active（2026-12-26 开启）
+状态：closed（2026-12-26 开启并完成；S11-Z 汇总见 tasks.md，图记忆 evidence-thesis-repro-s11-5-20261226 / evidence-thesis-repro-s11-z-20261226）
 来源：`docs/specs/000-thesis-program/tasks.md` M4.1（写作大纲→章节，对应 spec 的验收项逐条勾选）+ M4.2（复现包：一条命令跑关键实验；reports/ commit/SHA-256 清单）+ 000 spec §5「验收（论文级）」（正确性 / 调度 / 边界 / RL / 可复现）+ 000 spec FR-9（可复现实验）+ 000 plan §3 M4 行 + 既有 9 份报告（003–010、m0.3）与 `docs/METRICS.md` §1–§13 + `docs/paper/HCP_METHOD_DRAFT_ZH.md`（2026-08-02 方法草稿，只作素材，不改写）。
 
 ## 1. 问题
