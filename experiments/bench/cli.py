@@ -4,6 +4,7 @@ Subcommands::
 
     python3 -m experiments.bench.cli gen-trace --out trace.jsonl [options]
     python3 -m experiments.bench.cli aggregate --trace trace.jsonl --events events.jsonl [options]
+    python3 -m experiments.bench.cli runtime-events --trace trace.jsonl --coord-trace coord.jsonl --out events.jsonl [--map request_map.jsonl]
     python3 -m experiments.bench.cli demo --out-dir DIR [--seed N] [--num-requests N]
 
 ``demo`` writes a synthetic fixture tagged ``data_source=synthetic-fixture``;
@@ -21,6 +22,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from experiments.bench.metrics import aggregate
 from experiments.bench.report import build_artifacts, render_markdown, write_report
+from experiments.bench.runtime import (
+    coord_trace_to_events_with_stats,
+    load_coord_trace,
+    load_request_map,
+)
 from experiments.bench.schema import load_events, write_events
 from experiments.bench.synth import synthesize_events
 from experiments.bench.trace_gen import (
@@ -136,6 +142,21 @@ def _cmd_aggregate(args: argparse.Namespace, command: str) -> int:
     return 0
 
 
+def _cmd_runtime_events(args: argparse.Namespace, command: str) -> int:
+    del command
+    trace = load_trace(args.trace)
+    coord_records = load_coord_trace(args.coord_trace)
+    id_map = load_request_map(args.map) if args.map else None
+    events, matched, skipped = coord_trace_to_events_with_stats(
+        trace, coord_records, id_map=id_map
+    )
+    _ensure_parent(args.out)
+    write_events(args.out, events)
+    print(f"events {len(events)} (matched {matched} / skipped {skipped})")
+    print(f"wrote events: {args.out}")
+    return 0
+
+
 def _cmd_demo(args: argparse.Namespace, command: str) -> int:
     os.makedirs(args.out_dir, exist_ok=True)
     trace_path = os.path.join(args.out_dir, "trace.jsonl")
@@ -229,6 +250,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="extra metadata (repeatable); param.X=... goes to meta.params.X",
     )
     agg.set_defaults(func=_cmd_aggregate)
+
+    rt = sub.add_parser(
+        "runtime-events",
+        help=(
+            "convert coordinator --trace-jsonl records into bench-event-v1 "
+            "events (FR-501)"
+        ),
+    )
+    rt.add_argument("--trace", required=True, help="bench trace JSONL path")
+    rt.add_argument(
+        "--coord-trace",
+        required=True,
+        help="coordinator --trace-jsonl output path",
+    )
+    rt.add_argument(
+        "--map",
+        default=None,
+        help="optional driver request_map.jsonl (trace id <-> coord id)",
+    )
+    rt.add_argument("--out", required=True, help="output events JSONL path")
+    rt.set_defaults(func=_cmd_runtime_events)
 
     demo = sub.add_parser(
         "demo",
