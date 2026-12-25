@@ -18,6 +18,8 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from experiments.bench import wire as wire_model
+
 OVERHEAD_SCHEMA_VERSION = "e4-overhead-v0"
 
 _RX_BYTES = re.compile(
@@ -318,29 +320,182 @@ def build_overhead_report(
     coord_trace: List[Dict[str, Any]],
     worker_log_texts: Dict[str, str],
     geometry: Optional[Dict[str, int]] = None,
+    cp1_trace: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Build the ``e4-overhead-v0`` report payload (phases + worker blocks)."""
-    geom = dict(DEFAULT_GEOMETRY)
-    if geometry:
-        geom.update(geometry)
-    layers = int(geom["layers"])
+    """Build the ``e4-overhead-v0`` payload (phases, workers, wire, bandwidth)."""
+    derived = wire_model.geometry_derived(geometry)
+    layers = int(derived["layers"])
     phases = phase_breakdown(coord_trace)
     workers: Dict[str, Any] = {}
+    receipts_by_name: Dict[str, List[Dict[str, Any]]] = {}
+    summaries_by_name: Dict[str, List[Dict[str, Any]]] = {}
     for name, text in worker_log_texts.items():
         receipts = parse_ring_worker_log(text)
         blocks = group_ring_blocks(receipts)
         summaries = summarize_ring_blocks(blocks, coord_trace, layers)
+        receipts_by_name[name] = receipts
+        summaries_by_name[name] = summaries
         workers[name] = {
             "layer_event_count": len(receipts),
             "block_count": len(blocks),
             "blocks": summaries,
         }
+    sections = wire_model.build_wire_section(
+        receipts_by_name,
+        summaries_by_name,
+        coord_trace,
+        geometry=geometry,
+        cp1_trace=cp1_trace,
+    )
     return {
         "schema": OVERHEAD_SCHEMA_VERSION,
-        "meta": {"geometry": geom},
+        "meta": {"geometry": derived},
         "phase_breakdown": phases,
         "workers": workers,
+        "wire_check": sections["wire_check"],
+        "bandwidth": sections["bandwidth"],
     }
+
+
+def _cell(value: Any) -> str:
+    return "n/a" if value is None else str(value)
+
+
+def _render_wire_section(wire_check: Dict[str, Any]) -> List[str]:
+    lines: List[str] = [""]
+    lines.append("## GQA wire check (FR-602)")
+    lines.append("")
+    lines.append(
+        "- bytes_per_token_per_layer_kv={kv}; gqa_expansion={exp}; "
+        "wire_bytes_per_token_per_layer_expanded={wired}; "
+        "expanded_matches={match}".format(
+            kv=wire_check.get("bytes_per_token_per_layer_kv"),
+            exp=wire_check.get("gqa_expansion"),
+            wired=wire_check.get("wire_bytes_per_token_per_layer_expanded"),
+            match=wire_check.get("expanded_matches"),
+        )
+    )
+    lines.append("")
+    lines.append(
+        "| worker | request_id | layers | observed_bytes_total | "
+        "observed_bytes_per_layer | inferred_peer_tokens | "
+        "expanded_model_bytes_total | compact_model_bytes_total | "
+        "observed_expansion | expanded_matches |"
+    )
+    lines.append("|---|---|---|---|---|---|---|---|---|---|")
+    for name in sorted(wire_check.get("per_worker") or {}):
+        for row in wire_check["per_worker"][name]:
+            lines.append(
+                "| {name} | {rid} | {layers} | {obs} | {obs_layer} | {tok} | "
+                "{exp} | {compact} | {ratio} | {match} |".format(
+                    name=name,
+                    rid=_cell(row.get("request_id")),
+                    layers=_cell(row.get("layers")),
+                    obs=_cell(row.get("observed_bytes_total")),
+                    obs_layer=_cell(row.get("observed_bytes_per_layer")),
+                    tok=_cell(row.get("inferred_peer_tokens")),
+                    exp=_cell(row.get("expanded_model_bytes_total")),
+                    compact=_cell(row.get("compact_model_bytes_total")),
+                    ratio=_cell(row.get("observed_expansion")),
+                    match=_cell(row.get("expanded_matches")),
+                )
+            )
+    chunk_rows = wire_check.get("two_worker_chunk_sum") or []
+    if chunk_rows:
+        lines.append("")
+        lines.append("| request_id | prompt_tokens | peer_tokens_sum | matches |")
+        lines.append("|---|---|---|---|")
+        for row in chunk_rows:
+            lines.append(
+                "| {rid} | {ptok} | {tok} | {match} |".format(
+                    rid=_cell(row.get("request_id")),
+                    ptok=_cell(row.get("prompt_tokens")),
+                    tok=_cell(row.get("peer_tokens_sum")),
+                    match=_cell(row.get("matches")),
+                )
+            )
+    decode = wire_check.get("decode_model") or {}
+    if decode:
+        lines.append("")
+        lines.append(
+            "- decode step model: layers_owned_per_domain={owned}, "
+            "expanded_bytes_per_domain_per_step={exp}, "
+            "compact_bytes_per_domain_per_step={compact} ({note})".format(
+                owned=_cell(decode.get("layers_owned_per_domain")),
+                exp=_cell(decode.get("expanded_bytes_per_domain_per_step")),
+                compact=_cell(decode.get("compact_bytes_per_domain_per_step")),
+                note=decode.get("note", ""),
+            )
+        )
+    return lines
+
+
+def _render_bandwidth_section(bandwidth: Dict[str, Any]) -> List[str]:
+    lines: List[str] = [""]
+    lines.append(
+        "## Bandwidth sensitivity (model, not physical rate-limit injection)"
+    )
+    lines.append("")
+    lines.append(f"- units: {bandwidth.get('units')}")
+    cal = bandwidth.get("calibration")
+    if cal:
+        lines.append(
+            "- calibration: n={n}, kbytes_per_s={bw}, "
+            "aggregate_kbytes_per_s={agg}, median_point_kbytes_per_s={med}, "
+            "points_min_kbytes_per_s={pmin}, points_max_kbytes_per_s={pmax}, "
+            "mean_abs_rel_error={mean}, max_abs_rel_error={maxe}, "
+            "excluded_non_positive_samples={excl}".format(
+                n=_cell(cal.get("n")),
+                bw=_cell(cal.get("kbytes_per_s")),
+                agg=_cell(cal.get("aggregate_kbytes_per_s")),
+                med=_cell(cal.get("median_point_kbytes_per_s")),
+                pmin=_cell(cal.get("points_min_kbytes_per_s")),
+                pmax=_cell(cal.get("points_max_kbytes_per_s")),
+                mean=_cell(cal.get("mean_abs_rel_error")),
+                maxe=_cell(cal.get("max_abs_rel_error")),
+                excl=_cell(cal.get("excluded_non_positive_samples")),
+            )
+        )
+    else:
+        lines.append("- calibration: n/a (no worker receipts)")
+    per_request = bandwidth.get("per_request") or []
+    if per_request:
+        lines.append("")
+        lines.append(
+            "| request_id | prompt_tokens | bottleneck_worker | bytes_total | "
+            "compact_bytes_total | compute_ms_total | cp1_prefill_ms | "
+            "crossover_kbytes_per_s_expanded | crossover_kbytes_per_s_compact |"
+        )
+        lines.append("|---|---|---|---|---|---|---|---|---|")
+        for row in per_request:
+            lines.append(
+                "| {rid} | {ptok} | {bw} | {bytes_} | {compact} | {compute} | "
+                "{cp1} | {xexp} | {xcomp} |".format(
+                    rid=_cell(row.get("request_id")),
+                    ptok=_cell(row.get("prompt_tokens")),
+                    bw=_cell(row.get("bottleneck_worker")),
+                    bytes_=_cell(row.get("bytes_total")),
+                    compact=_cell(row.get("compact_bytes_total")),
+                    compute=_cell(row.get("compute_ms_total")),
+                    cp1=_cell(row.get("cp1_prefill_ms")),
+                    xexp=_cell(row.get("crossover_kbytes_per_s_expanded")),
+                    xcomp=_cell(row.get("crossover_kbytes_per_s_compact")),
+                )
+            )
+        lines.append("")
+        lines.append("| request_id | kbytes_per_s | expanded_ms | compact_ms |")
+        lines.append("|---|---|---|---|")
+        for row in per_request:
+            for sweep in row.get("sweep", []):
+                lines.append(
+                    "| {rid} | {bw} | {exp} | {compact} |".format(
+                        rid=_cell(row.get("request_id")),
+                        bw=_cell(sweep.get("kbytes_per_s")),
+                        exp=_cell(sweep.get("expanded_ms")),
+                        compact=_cell(sweep.get("compact_ms")),
+                    )
+                )
+    return lines
 
 
 def render_overhead_markdown(report: Dict[str, Any]) -> str:
@@ -413,6 +568,12 @@ def render_overhead_markdown(report: Dict[str, Any]) -> str:
                         share=fmt2(block.get("compute_share")),
                     )
                 )
+    wire_check = report.get("wire_check")
+    if wire_check:
+        lines.extend(_render_wire_section(wire_check))
+    bandwidth = report.get("bandwidth")
+    if bandwidth:
+        lines.extend(_render_bandwidth_section(bandwidth))
     lines.append("")
     return "\n".join(lines)
 

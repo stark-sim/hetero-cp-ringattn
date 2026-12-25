@@ -7,7 +7,7 @@ Subcommands::
     python3 -m experiments.bench.cli runtime-events --trace trace.jsonl --coord-trace coord.jsonl --out events.jsonl [--map request_map.jsonl]
     python3 -m experiments.bench.cli drive --trace trace.jsonl --base-url URL --prompt-dir DIR --out-dir DIR [--timeout-s S] [--max-wall-s S] [--dry-run]
     python3 -m experiments.bench.cli compare-arms --out-json cmp.json --out-md cmp.md ARM=report.json ...
-    python3 -m experiments.bench.cli overhead --coord-trace coord.jsonl [--worker-log NAME=PATH ...] [--out-json ov.json] [--out-md ov.md]
+    python3 -m experiments.bench.cli overhead --coord-trace coord.jsonl [--worker-log NAME=PATH ...] [--cp1-trace cp1.jsonl] [--out-json ov.json] [--out-md ov.md]
     python3 -m experiments.bench.cli demo --out-dir DIR [--seed N] [--num-requests N]
 
 ``demo`` writes a synthetic fixture tagged ``data_source=synthetic-fixture``;
@@ -246,8 +246,11 @@ def _cmd_overhead(args: argparse.Namespace, command: str) -> int:
         "head_dim": args.head_dim,
         "elem_bytes": args.elem_bytes,
     }
+    cp1_trace = load_coord_trace(args.cp1_trace) if args.cp1_trace else None
     try:
-        report = build_overhead_report(trace, worker_log_texts, geometry=geometry)
+        report = build_overhead_report(
+            trace, worker_log_texts, geometry=geometry, cp1_trace=cp1_trace
+        )
     except ValueError as exc:
         raise SystemExit(f"overhead: {exc}")
     report["meta"].update(_base_meta(command))
@@ -280,6 +283,38 @@ def _cmd_overhead(args: argparse.Namespace, command: str) -> int:
         print(f"wrote overhead json: {args.out_json}")
     if args.out_md:
         print(f"wrote overhead markdown: {args.out_md}")
+    wc = report["wire_check"]
+    print(
+        "wire check: expanded_matches={match} "
+        "two_worker_chunk_sum_matches={chunks} gqa_expansion={exp}".format(
+            match=wc["expanded_matches"],
+            chunks=wc["two_worker_chunk_sum_matches"],
+            exp=wc["gqa_expansion"],
+        )
+    )
+    cal = report["bandwidth"]["calibration"]
+    if cal:
+        print(
+            "bandwidth calibration: kbytes_per_s={bw} n={n} "
+            "excluded_non_positive={excl}".format(
+                bw=cal["kbytes_per_s"],
+                n=cal["n"],
+                excl=cal.get("excluded_non_positive_samples", 0),
+            )
+        )
+    for row in report["bandwidth"]["per_request"]:
+        print(
+            "bandwidth request {rid}: bottleneck={bw} bytes={bytes_} "
+            "compact={compact} crossover_expanded={xexp} "
+            "crossover_compact={xcomp}".format(
+                rid=row["request_id"],
+                bw=row["bottleneck_worker"],
+                bytes_=row["bytes_total"],
+                compact=row["compact_bytes_total"],
+                xexp=row["crossover_kbytes_per_s_expanded"],
+                xcomp=row["crossover_kbytes_per_s_compact"],
+            )
+        )
     return 0
 
 
@@ -469,6 +504,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ov.add_argument("--out-json", default=None)
     ov.add_argument("--out-md", default=None)
+    ov.add_argument(
+        "--cp1-trace",
+        default=None,
+        help="optional CP=1 coordinator trace for crossover baselines (FR-602)",
+    )
     ov.add_argument("--layers", type=int, default=24)
     ov.add_argument("--heads", type=int, default=14)
     ov.add_argument("--kv-heads", type=int, default=2)
