@@ -4,6 +4,7 @@ Subcommands::
 
     python3 -m sim.cli calibrate [--repo-root DIR] [--out PATH]
     python3 -m sim.cli run --trace TRACE [--calibration PATH] [--workers SPECS] ...
+    python3 -m sim.cli validate [--repo-root DIR] [--out PATH]
 
 ``calibrate`` reads local measured raw (005/006/008/009, git-ignored under
 ``reports/*/raw/``) and writes ``raw/sim_calibration.json`` (schema
@@ -14,8 +15,11 @@ never fail the run.
 ``bench-event-v1`` events + a bench report tagged
 ``data_source=simulator:e7-discrete-event`` (FR-1002).
 
-Later tasks add ``validate`` (FR-1003), ``sweep`` (FR-1004) and ``report``
-(FR-1005).
+``validate`` compares the simulator against the measured 005 three arms and
+009 single domain and writes ``raw/sim_validation.json`` (schema
+``e7-validation-v0``, FR-1003).
+
+Later tasks add ``sweep`` (FR-1004) and ``report`` (FR-1005).
 """
 
 from __future__ import annotations
@@ -35,6 +39,7 @@ from sim import SIM_DATA_SOURCE
 from sim.calibrate import calibrate, write_calibration
 from sim.config import SimConfig, parse_worker_specs
 from sim.engine import simulate_with_metrics
+from sim.validate import validate, write_validation
 
 DEFAULT_RUN_WORKERS = "mac-mps:8192,laptop-4060:6485"
 
@@ -226,6 +231,93 @@ def _cmd_run(args: argparse.Namespace, command: str) -> int:
     return 0
 
 
+def _fmt(value: Any, digits: int = 3) -> str:
+    if value is None:
+        return "n/a"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return ("%." + str(digits) + "f") % value
+    return str(value)
+
+
+_VALIDATE_LABELS = (
+    ("window_ms", "window_ms"),
+    ("throughput.goodput_per_s", "goodput/s"),
+    ("latency.ttft_ms.p50", "ttft_p50"),
+    ("latency.tpot_ms.p50", "tpot_p50"),
+    ("counts.finished", "finished"),
+)
+
+
+def _cmd_validate(args: argparse.Namespace, command: str) -> int:
+    del command
+    repo_root = os.path.abspath(args.repo_root or _repo_root_default())
+    out_path = args.out or os.path.join(
+        repo_root, "reports/010-e7-simulator/raw/sim_validation.json"
+    )
+    doc = validate(repo_root)
+    write_validation(doc, out_path)
+
+    arms = doc.get("arms") or {}
+    print(
+        "validate: schema=%s arms=%d skipped=%d"
+        % (
+            doc.get("schema"),
+            len(arms),
+            len(doc.get("skipped") or []),
+        )
+    )
+    for name in sorted(arms):
+        arm = arms[name]
+        errors = arm.get("errors") or {}
+        parts = []
+        for field_name, label in _VALIDATE_LABELS:
+            entry = errors.get(field_name) or {}
+            parts.append(
+                "%s %s vs %s (rel %s%%)"
+                % (
+                    label,
+                    _fmt(entry.get("sim"), 2),
+                    _fmt(entry.get("measured"), 2),
+                    _fmt(entry.get("rel_err_pct"), 1),
+                )
+            )
+        print(
+            "  arm %-12s self_consistency=%s"
+            % (name, "true" if arm.get("self_consistency") else "false")
+        )
+        print("    " + " | ".join(parts))
+        per = arm.get("per_request") or []
+        ttft_abs = [
+            abs(item["ttft_err"]["signed_err"])
+            for item in per
+            if item["ttft_err"].get("signed_err") is not None
+        ]
+        tpot_abs = [
+            abs(item["tpot_err"]["signed_err"])
+            for item in per
+            if item["tpot_err"].get("signed_err") is not None
+        ]
+        if ttft_abs:
+            print(
+                "    per-request TTFT abs_err: max=%s mean=%s n=%d; "
+                "TPOT abs_err: max=%s mean=%s n=%d"
+                % (
+                    _fmt(max(ttft_abs), 1),
+                    _fmt(sum(ttft_abs) / len(ttft_abs), 1),
+                    len(ttft_abs),
+                    _fmt(max(tpot_abs), 1) if tpot_abs else "n/a",
+                    (_fmt(sum(tpot_abs) / len(tpot_abs), 1) if tpot_abs else "n/a"),
+                    len(tpot_abs),
+                )
+            )
+    for item in doc.get("skipped") or []:
+        print("  skipped %s: %s" % (item.get("item"), item.get("reason")))
+    print("wrote %s" % out_path)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python3 -m sim.cli",
@@ -336,6 +428,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="report JSON path (default: <out-dir>/sim_run_report.json)",
     )
     run.set_defaults(func=_cmd_run)
+
+    val = sub.add_parser(
+        "validate",
+        help=(
+            "compare simulator vs measured 005 three arms + 009 single "
+            "(FR-1003) -> e7-validation-v0"
+        ),
+    )
+    val.add_argument(
+        "--repo-root",
+        default=None,
+        help="repository root (default: parent of sim/)",
+    )
+    val.add_argument(
+        "--out",
+        default=None,
+        help=(
+            "output JSON path (default: "
+            "<repo>/reports/010-e7-simulator/raw/sim_validation.json)"
+        ),
+    )
+    val.set_defaults(func=_cmd_validate)
 
     return parser
 

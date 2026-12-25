@@ -41,7 +41,7 @@
 
 ### FR-1003 2 节点验证误差（`sim validate`）
 
-- 配置：2 worker = mac-mps（8192 MiB，reserve 1536，profile `mac-mps`）+ laptop-4060（6505 MiB，reserve 1536，`laptop-4060`）；bw 145.438；policy fcfs；slots 1；trace = 005 默认 trace（`raw/e2_trace.jsonl`，sha256 `61c6a6cc…`；缺失时用 `gen-trace` 同参生成并校 sha）。
+- 配置：2 worker = mac-mps（8192 MiB，reserve 1536，profile `mac-mps`）+ laptop-4060（6485 MiB，reserve 1536，`laptop-4060`；取 005 cp1 `workers_before` 值，005 三臂实测记录为 6485 / 6505 / 6325 MiB 波动，统一取 cp1 基线）；bw 145.438（取校准 `ring.effective_bandwidth_kbytes_per_s`）；policy fcfs；slots 1；trace = 005 默认 trace（`raw/e2_trace.jsonl`，sha256 `61c6a6cc…`；缺失或 sha 不匹配 → fail-closed 记 `skipped`，不现场重新生成）。
 - 三臂：ring / cp1 / adaptive，与 005 实测 `raw/<arm>_bench_report.json` 对比字段：`window_ms`、`throughput.goodput_per_s`、`throughput.slo_met`、`latency.ttft_ms.p50/p99`、`latency.tpot_ms.p50`、`counts.*`；输出 `raw/sim_validation.json`（schema `e7-validation-v0`）：每臂 sim vs measured、abs / rel 误差、逐请求 TTFT / TPOT 对比。
 - 加 009 single：1 worker = white-4090（22406 MiB，reserve 1536），cp1，同 trace 对比 `e5_single_bench_report.json`；标注 `self_consistency=true`（参数与验证同源）。
 - 误差如实报告：不隐藏大误差、不调参硬拟合；注明模型简化（无 coordinator 协作循环串行、无冷启动、无动态容量抖动）。

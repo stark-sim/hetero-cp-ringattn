@@ -5,9 +5,12 @@
 #   PHASE=calibrate  derive sim params from local measured raw (005/006/008/009)
 #                    -> raw/sim_calibration.json (schema e7-calibration-v0)
 #                    (missing raw -> recorded under skipped, exit 0)
+#   PHASE=validate   simulator vs measured 005 three arms + 009 single
+#                    -> raw/sim_validation.json (schema e7-validation-v0)
+#                    (missing raw / trace sha mismatch -> skipped, exit 0)
 #   PHASE=all        calibrate -> validate -> sweep -> analyze (SKIP_*=1 reuse raw)
-#                    (S10-1 currently ships the calibrate phase only; validate /
-#                     sweep / analyze are added by tasks S10-3 / S10-4 / S10-5)
+#                    (S10-3 currently ships calibrate + validate; sweep / analyze
+#                     are added by tasks S10-4 / S10-5)
 #
 # Zero Rust changes; pure Python stdlib; reads only local git-ignored raw/
 # (never touches the network).  Simulator outputs are model-level only and are
@@ -45,20 +48,33 @@ run_calibrate() {
         --out "${RAW_DIR}/sim_calibration.json" )
 }
 
+run_validate() {
+    echo "=== E7 validate: sim vs measured 005 three arms + 009 single -> raw/sim_validation.json (FR-1003) ==="
+    ( cd "${REPO_ROOT}" && "${PYTHON_BIN}" -m sim.cli validate \
+        --repo-root "${REPO_ROOT}" \
+        --out "${RAW_DIR}/sim_validation.json" )
+}
+
 snapshot_env
 
 case "${PHASE}" in
     calibrate)
         run_calibrate
         ;;
+    validate)
+        run_validate
+        ;;
     all)
         if [ "${SKIP_CALIBRATE:-0}" != 1 ]; then
             run_calibrate
         fi
+        if [ "${SKIP_VALIDATE:-0}" != 1 ]; then
+            run_validate
+        fi
         ;;
     *)
-        echo "usage: PHASE=calibrate|all bash scripts/run_e7_simulator.sh" >&2
-        echo "  (validate/sweep/analyze phases are added by tasks S10-3/S10-4/S10-5)" >&2
+        echo "usage: PHASE=calibrate|validate|all bash scripts/run_e7_simulator.sh" >&2
+        echo "  (sweep/analyze phases are added by tasks S10-4/S10-5)" >&2
         exit 2
         ;;
 esac
