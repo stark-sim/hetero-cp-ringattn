@@ -8,9 +8,12 @@
 #   PHASE=validate   simulator vs measured 005 three arms + 009 single
 #                    -> raw/sim_validation.json (schema e7-validation-v0)
 #                    (missing raw / trace sha mismatch -> skipped, exit 0)
+#   PHASE=sweep      5-axis policy-space grid x 3 dispatch + policy table
+#                    -> raw/sim_sweep.json (schema e7-sweep-v0)
+#                    (missing/invalid calibration -> skipped, exit 0)
 #   PHASE=all        calibrate -> validate -> sweep -> analyze (SKIP_*=1 reuse raw)
-#                    (S10-3 currently ships calibrate + validate; sweep / analyze
-#                     are added by tasks S10-4 / S10-5)
+#                    (S10-4 currently ships calibrate + validate + sweep;
+#                     analyze is added by task S10-5)
 #
 # Zero Rust changes; pure Python stdlib; reads only local git-ignored raw/
 # (never touches the network).  Simulator outputs are model-level only and are
@@ -55,6 +58,13 @@ run_validate() {
         --out "${RAW_DIR}/sim_validation.json" )
 }
 
+run_sweep() {
+    echo "=== E7 sweep: 5-axis grid x 3 dispatch + policy table -> raw/sim_sweep.json (FR-1004) ==="
+    ( cd "${REPO_ROOT}" && "${PYTHON_BIN}" -m sim.cli sweep \
+        --repo-root "${REPO_ROOT}" \
+        --out "${RAW_DIR}/sim_sweep.json" )
+}
+
 snapshot_env
 
 case "${PHASE}" in
@@ -64,6 +74,9 @@ case "${PHASE}" in
     validate)
         run_validate
         ;;
+    sweep)
+        run_sweep
+        ;;
     all)
         if [ "${SKIP_CALIBRATE:-0}" != 1 ]; then
             run_calibrate
@@ -71,10 +84,13 @@ case "${PHASE}" in
         if [ "${SKIP_VALIDATE:-0}" != 1 ]; then
             run_validate
         fi
+        if [ "${SKIP_SWEEP:-0}" != 1 ]; then
+            run_sweep
+        fi
         ;;
     *)
-        echo "usage: PHASE=calibrate|validate|all bash scripts/run_e7_simulator.sh" >&2
-        echo "  (sweep/analyze phases are added by tasks S10-4/S10-5)" >&2
+        echo "usage: PHASE=calibrate|validate|sweep|all bash scripts/run_e7_simulator.sh" >&2
+        echo "  (analyze phase is added by task S10-5)" >&2
         exit 2
         ;;
 esac

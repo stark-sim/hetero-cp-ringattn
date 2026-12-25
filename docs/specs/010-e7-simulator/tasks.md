@@ -12,7 +12,7 @@
   - DoD：trace → `bench-event-v1` events（validate_event 通过）+ `aggregate` 报表；cp1 / ring / adaptive 三 dispatch 与 fcfs / capacity-greedy / slo-aware 三策略语义与 policy.rs 同构；容量 reject（capacity_exceeded）、slots 配额、ring chunk capacity-aware；确定性（同输入逐字节一致）；单测覆盖（策略排序、ring 时间公式、容量拒绝、slot 阻塞）。
 - [x] **S10-3 2 节点验证误差（FR-1003）**：`sim/validate.py`、`sim/cli.py validate`、`scripts/run_e7_simulator.sh`（`PHASE=validate`）→ `raw/sim_validation.json`（e7-validation-v0）+ `sim/tests/test_validate.py`。
   - DoD：`PHASE=validate` exit 0；3 臂（ring/cp1/adaptive）sim vs 005 measured 字段误差（abs/rel）+ per-request TTFT/TPOT；009 single 自洽验证；trace sha 校验（61c6a6cc）；误差如实（不调参）；缺 raw 写 skipped。
-- [ ] **S10-4 策略空间 sweep（FR-1004）**：`sim/sweep.py`、`sim/cli.py sweep`、`scripts/run_e7_simulator.sh`（`PHASE=sweep`）→ `raw/sim_sweep.json`（e7-sweep-v0）+ `sim/tests/test_sweep.py`。
+- [x] **S10-4 策略空间 sweep（FR-1004）**：`sim/sweep.py`、`sim/cli.py sweep`、`scripts/run_e7_simulator.sh`（`PHASE=sweep`）→ `raw/sim_sweep.json`（e7-sweep-v0）+ `sim/tests/test_sweep.py`。
   - DoD：`PHASE=sweep` exit 0；5 维度（workers/hetero/bandwidth/long_ratio/quota）× 3 dispatch 臂 + policy 表（3 policy × 2 dispatch）；每点 metrics 子集完整（goodput/TTFT p50/p99/TPOT p50/slo_met/completed/window_ms/rejected）；确定性；单测覆盖网格与结构。
 - [ ] **S10-5 报告与文档（FR-1005）**：`sim/report.py`、`sim/cli.py report`、`scripts/run_e7_simulator.sh`（`PHASE=analyze`）→ `reports/010-e7-simulator/{summary.md,cmd.txt}`（6 节）；`docs/METRICS.md` §12；`sim/tests/test_report.py`。
   - DoD：`SKIP_*=1 PHASE=analyze` exit 0；summary.md 6 节（校准/验证误差/sweep 表/策略对照/诚实边界/复现）数值与 raw 可核对、相对路径、缺 raw 写 skipped；METRICS §12 写入；既有 166 tests 不回归；零 Rust 改动。

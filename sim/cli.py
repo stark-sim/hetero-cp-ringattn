@@ -5,6 +5,7 @@ Subcommands::
     python3 -m sim.cli calibrate [--repo-root DIR] [--out PATH]
     python3 -m sim.cli run --trace TRACE [--calibration PATH] [--workers SPECS] ...
     python3 -m sim.cli validate [--repo-root DIR] [--out PATH]
+    python3 -m sim.cli sweep [--repo-root DIR] [--out PATH]
 
 ``calibrate`` reads local measured raw (005/006/008/009, git-ignored under
 ``reports/*/raw/``) and writes ``raw/sim_calibration.json`` (schema
@@ -19,7 +20,10 @@ never fail the run.
 009 single domain and writes ``raw/sim_validation.json`` (schema
 ``e7-validation-v0``, FR-1003).
 
-Later tasks add ``sweep`` (FR-1004) and ``report`` (FR-1005).
+``sweep`` runs the 5-axis policy-space grid + policy table and writes
+``raw/sim_sweep.json`` (schema ``e7-sweep-v0``, FR-1004).
+
+A later task adds ``report`` (FR-1005).
 """
 
 from __future__ import annotations
@@ -39,6 +43,7 @@ from sim import SIM_DATA_SOURCE
 from sim.calibrate import calibrate, write_calibration
 from sim.config import SimConfig, parse_worker_specs
 from sim.engine import simulate_with_metrics
+from sim.sweep import AXES, sweep, write_sweep
 from sim.validate import validate, write_validation
 
 DEFAULT_RUN_WORKERS = "mac-mps:8192,laptop-4060:6485"
@@ -318,6 +323,77 @@ def _cmd_validate(args: argparse.Namespace, command: str) -> int:
     return 0
 
 
+def _cmd_sweep(args: argparse.Namespace, command: str) -> int:
+    del command
+    repo_root = os.path.abspath(args.repo_root or _repo_root_default())
+    out_path = args.out or os.path.join(
+        repo_root, "reports/010-e7-simulator/raw/sim_sweep.json"
+    )
+    doc = sweep(repo_root)
+    write_sweep(doc, out_path)
+
+    points = doc.get("points") or []
+    policy_table = doc.get("policy_table") or []
+    print(
+        "sweep: schema=%s points=%d policy_table=%d skipped=%d"
+        % (
+            doc.get("schema"),
+            len(points),
+            len(policy_table),
+            len(doc.get("skipped") or []),
+        )
+    )
+    counts: Dict[str, int] = {}
+    for point in points:
+        counts[point["axis"]] = counts.get(point["axis"], 0) + 1
+    if counts:
+        print(
+            "  points per axis: "
+            + ", ".join(
+                "%s=%d" % (name, counts[name])
+                for name, _ in AXES
+                if name in counts
+            )
+        )
+    base = doc.get("base") or {}
+    if base:
+        print(
+            "  base: workers=%s profile=%s bw=%s long_ratio=%s slots=%s "
+            "policy=%s dispatch=%s trace_sha256=%s"
+            % (
+                base.get("workers"),
+                base.get("profile"),
+                base.get("bandwidth_kbytes_per_s"),
+                base.get("long_ratio"),
+                base.get("slots_per_worker"),
+                base.get("policy"),
+                base.get("dispatch"),
+                doc.get("trace_sha256"),
+            )
+        )
+    for row in policy_table:
+        metrics = row.get("metrics") or {}
+        print(
+            "  policy %-16s dispatch %-8s goodput=%s slo_met=%s ttft_p50=%s "
+            "ttft_p99=%s tpot_p50=%s completed=%s window_ms=%s"
+            % (
+                row.get("policy"),
+                row.get("dispatch"),
+                _fmt(metrics.get("goodput_per_s"), 4),
+                _fmt(metrics.get("slo_met")),
+                _fmt(metrics.get("ttft_p50_ms"), 1),
+                _fmt(metrics.get("ttft_p99_ms"), 1),
+                _fmt(metrics.get("tpot_p50_ms"), 1),
+                _fmt(metrics.get("completed")),
+                _fmt(metrics.get("window_ms"), 1),
+            )
+        )
+    for item in doc.get("skipped") or []:
+        print("  skipped %s: %s" % (item.get("item"), item.get("reason")))
+    print("wrote %s" % out_path)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python3 -m sim.cli",
@@ -450,6 +526,28 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     val.set_defaults(func=_cmd_validate)
+
+    sw = sub.add_parser(
+        "sweep",
+        help=(
+            "5-axis policy-space sweep x 3 dispatch + policy table "
+            "(FR-1004) -> e7-sweep-v0"
+        ),
+    )
+    sw.add_argument(
+        "--repo-root",
+        default=None,
+        help="repository root (default: parent of sim/)",
+    )
+    sw.add_argument(
+        "--out",
+        default=None,
+        help=(
+            "output JSON path (default: "
+            "<repo>/reports/010-e7-simulator/raw/sim_sweep.json)"
+        ),
+    )
+    sw.set_defaults(func=_cmd_sweep)
 
     return parser
 
