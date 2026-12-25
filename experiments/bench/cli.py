@@ -7,6 +7,7 @@ Subcommands::
     python3 -m experiments.bench.cli runtime-events --trace trace.jsonl --coord-trace coord.jsonl --out events.jsonl [--map request_map.jsonl]
     python3 -m experiments.bench.cli drive --trace trace.jsonl --base-url URL --prompt-dir DIR --out-dir DIR [--timeout-s S] [--max-wall-s S] [--dry-run]
     python3 -m experiments.bench.cli compare-arms --out-json cmp.json --out-md cmp.md ARM=report.json ...
+    python3 -m experiments.bench.cli overhead --coord-trace coord.jsonl [--worker-log NAME=PATH ...] [--out-json ov.json] [--out-md ov.md]
     python3 -m experiments.bench.cli demo --out-dir DIR [--seed N] [--num-requests N]
 
 ``demo`` writes a synthetic fixture tagged ``data_source=synthetic-fixture``;
@@ -30,6 +31,11 @@ from experiments.bench.compare import (
 )
 from experiments.bench.driver import run_drive
 from experiments.bench.metrics import aggregate
+from experiments.bench.overhead import (
+    build_overhead_report,
+    parse_worker_log_specs,
+    write_overhead_report,
+)
 from experiments.bench.report import build_artifacts, render_markdown, write_report
 from experiments.bench.runtime import (
     coord_trace_to_events_with_stats,
@@ -223,6 +229,60 @@ def _cmd_compare_arms(args: argparse.Namespace, command: str) -> int:
     return 0
 
 
+def _cmd_overhead(args: argparse.Namespace, command: str) -> int:
+    trace = load_coord_trace(args.coord_trace)
+    try:
+        specs = parse_worker_log_specs(args.worker_log)
+    except ValueError as exc:
+        raise SystemExit(f"overhead: {exc}")
+    worker_log_texts: Dict[str, str] = {}
+    for name, path in specs:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            worker_log_texts[name] = handle.read()
+    geometry = {
+        "layers": args.layers,
+        "heads": args.heads,
+        "kv_heads": args.kv_heads,
+        "head_dim": args.head_dim,
+        "elem_bytes": args.elem_bytes,
+    }
+    try:
+        report = build_overhead_report(trace, worker_log_texts, geometry=geometry)
+    except ValueError as exc:
+        raise SystemExit(f"overhead: {exc}")
+    report["meta"].update(_base_meta(command))
+    write_overhead_report(report, out_json=args.out_json, out_md=args.out_md)
+    for row in report["phase_breakdown"]:
+        print(
+            "request {rid}: admit={admit} prefill={prefill} decode={decode} "
+            "total={total}".format(
+                rid=row["request_id"],
+                admit=row["admit_ms"],
+                prefill=row["prefill_ms"],
+                decode=row["decode_ms"],
+                total=row["total_ms"],
+            )
+        )
+    for name in sorted(report["workers"]):
+        for block in report["workers"][name]["blocks"]:
+            print(
+                "{name} request {rid}: bytes={bytes_} recv={recv} "
+                "compute={compute} ratio={ratio}".format(
+                    name=name,
+                    rid=block["request_id"],
+                    bytes_=block["bytes_recv_total"],
+                    recv=block["recv_ms_total"],
+                    compute=block["compute_ms_total"],
+                    ratio=block["recv_compute_ratio_total"],
+                )
+            )
+    if args.out_json:
+        print(f"wrote overhead json: {args.out_json}")
+    if args.out_md:
+        print(f"wrote overhead markdown: {args.out_md}")
+    return 0
+
+
 def _cmd_demo(args: argparse.Namespace, command: str) -> int:
     os.makedirs(args.out_dir, exist_ok=True)
     trace_path = os.path.join(args.out_dir, "trace.jsonl")
@@ -389,6 +449,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="arm name and bench report JSON path (repeatable)",
     )
     cmp_parser.set_defaults(func=_cmd_compare_arms)
+
+    ov = sub.add_parser(
+        "overhead",
+        help=(
+            "E4 overhead decomposition from coordinator trace + ring worker "
+            "logs (FR-601)"
+        ),
+    )
+    ov.add_argument(
+        "--coord-trace", required=True, help="coordinator --trace-jsonl path"
+    )
+    ov.add_argument(
+        "--worker-log",
+        action="append",
+        default=[],
+        metavar="NAME=PATH",
+        help="ring worker log file (repeatable)",
+    )
+    ov.add_argument("--out-json", default=None)
+    ov.add_argument("--out-md", default=None)
+    ov.add_argument("--layers", type=int, default=24)
+    ov.add_argument("--heads", type=int, default=14)
+    ov.add_argument("--kv-heads", type=int, default=2)
+    ov.add_argument("--head-dim", type=int, default=64)
+    ov.add_argument("--elem-bytes", type=int, default=2)
+    ov.set_defaults(func=_cmd_overhead)
 
     demo = sub.add_parser(
         "demo",

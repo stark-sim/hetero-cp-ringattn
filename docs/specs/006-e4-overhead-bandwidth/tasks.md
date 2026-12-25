@@ -4,7 +4,7 @@
 
 ## 任务
 
-- [ ] **S6-1 日志解析与开销分解（FR-601）**：`experiments/bench/overhead.py`（`parse_ring_worker_log`、`phase_breakdown`、`summarize_ring_blocks`）+ `cli.py` `overhead` 子命令 + `tests/test_overhead.py`。
+- [x] **S6-1 日志解析与开销分解（FR-601）**：`experiments/bench/overhead.py`（`parse_ring_worker_log`、`phase_breakdown`、`summarize_ring_blocks`）+ `cli.py` `overhead` 子命令 + `tests/test_overhead.py`。
   - DoD：单测覆盖日志配对/block 切分/fail-closed（悬空、层号非法、block 数不匹配）/阶段差分/缺坐标 `None`/负差值报错；`py_compile` OK；`unittest discover` 全绿（67 tests 基线不回归）。
 - [ ] **S6-2 GQA wire 模型与带宽敏感（FR-602）**：`experiments/bench/wire.py`（几何字节、膨胀因子、观测核对、有效带宽标定、扫描、crossover、decode 单步模型）+ `tests/test_wire.py`；`overhead` 报告整合 wire 核对与扫描。
   - DoD：公式与非法参数单测；观测 bytes=peer_tokens×512×7 核对；标定/扫描/crossover 手工值与无解分支；`py_compile` OK；`unittest discover` 全绿。
