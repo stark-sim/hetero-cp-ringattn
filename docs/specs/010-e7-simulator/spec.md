@@ -1,6 +1,6 @@
 # 010 e7-simulator — E7 离散事件调度仿真器：实测校准 + 2 节点验证误差 + 策略空间 sweep
 
-状态：active（2026-12-25 开启）
+状态：closed（2026-12-25 开启并完成）
 来源：`docs/specs/000-thesis-program/tasks.md` M2.5（**离散事件仿真器（E7）**：用实测参数校准，扫 worker 数/异构度/带宽/混合比/配额）+ 000 plan 实验矩阵 E7 行（策略空间全景 + 2 节点真实验证误差）+ `docs/METRICS.md` §5 E7 行（复用全部字段；仿真器输出同为 `bench-event-v1`，`meta.data_source` 填 `simulator:<name>`，实测与仿真分别出报告再对比）+ 005（E2 三臂 raw）、006（E4 带宽标定 / GQA wire）、008（E3 容量几何）、009（E5 单域基线 raw）。
 
 ## 1. 问题
