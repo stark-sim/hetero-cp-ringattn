@@ -43,3 +43,4 @@ docs/specs/<NNN>-<feature>/
 | 006 | e4-overhead-bandwidth | closed | 000, 002, 005 |
 | 008 | e3-capacity-scan | closed | 000, 002, 003, 004, 005, 006 |
 | 009 | e5-homogeneous-baseline | closed | 000, 002, 003, 004, 005 |
+| 010 | e7-simulator | active | 000, 002, 005, 006, 008, 009 |
