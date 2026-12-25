@@ -1,6 +1,6 @@
 # 008 e3-capacity-scan — E3 容量边界：准入模型扫描（1 域 vs 2 域 CP）、KV 账本对照与可达规模物理探针
 
-状态：active（2026-12-25 开启）
+状态：closed（2026-12-25 完成；S8-Z 汇总见 `tasks.md`，图记忆 evidence-e3-capacity-scan-s8-3x-20261225 / evidence-e3-capacity-scan-s8-z-20261225）
 来源：`docs/specs/000-thesis-program/tasks.md` M2.3（E3 容量边界扫描）+ 000 plan 实验矩阵 E3 行（1 域 vs 2 域 CP；30k 及更长扫描；成功率、峰值显存 vs 模型）+ `docs/CAPACITY_MODEL.md`（003 FR-302 准入模型与参数来源）+ 004/005 实跑侦察（coordinator 准入日志 `p_kv/d_kv/workspace/active/total_kv/status`、`GET /workers` 动态握手容量；Qwen2-0.5B `max_position_embeddings=131072`）。
 
 ## 1. 问题
