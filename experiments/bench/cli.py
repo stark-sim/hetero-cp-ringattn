@@ -8,6 +8,7 @@ Subcommands::
     python3 -m experiments.bench.cli drive --trace trace.jsonl --base-url URL --prompt-dir DIR --out-dir DIR [--timeout-s S] [--max-wall-s S] [--dry-run]
     python3 -m experiments.bench.cli compare-arms --out-json cmp.json --out-md cmp.md ARM=report.json ...
     python3 -m experiments.bench.cli overhead --coord-trace coord.jsonl [--worker-log NAME=PATH ...] [--cp1-trace cp1.jsonl] [--out-json ov.json] [--out-md ov.md]
+    python3 -m experiments.bench.cli capacity-scan [--raw-capacity-mb A,B] [--reserve-mb N] [--contexts ...] [--max-tokens N] [--out-json cs.json] [--out-md cs.md]
     python3 -m experiments.bench.cli demo --out-dir DIR [--seed N] [--num-requests N]
 
 ``demo`` writes a synthetic fixture tagged ``data_source=synthetic-fixture``;
@@ -23,6 +24,12 @@ import sys
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from experiments.bench.capacity import (
+    DEFAULT_RAW_CAPACITIES_MIB,
+    DEFAULT_RESERVE_MB,
+    capacity_scan,
+    write_capacity_report,
+)
 from experiments.bench.compare import (
     compare_reports,
     load_report,
@@ -318,6 +325,82 @@ def _cmd_overhead(args: argparse.Namespace, command: str) -> int:
     return 0
 
 
+def _parse_int_list_csv(text: str, name: str) -> List[int]:
+    values: List[int] = []
+    for part in text.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        try:
+            value = int(item)
+        except ValueError:
+            raise SystemExit(f"{name}: expected comma-separated ints, got {text!r}")
+        if value <= 0:
+            raise SystemExit(f"{name}: values must be positive ints, got {value}")
+        values.append(value)
+    if not values:
+        raise SystemExit(f"{name}: must contain at least one positive int")
+    return values
+
+
+def _cmd_capacity_scan(args: argparse.Namespace, command: str) -> int:
+    raw_caps = _parse_int_list_csv(args.raw_capacity_mb, "--raw-capacity-mb")
+    contexts = (
+        _parse_int_list_csv(args.contexts, "--contexts")
+        if args.contexts
+        else None
+    )
+    geometry = {
+        "layers": args.layers,
+        "heads": args.heads,
+        "kv_heads": args.kv_heads,
+        "head_dim": args.head_dim,
+        "elem_bytes": args.elem_bytes,
+    }
+    kwargs: Dict[str, Any] = {
+        "raw_capacities_mib": raw_caps,
+        "reserve_mb": args.reserve_mb,
+        "geometry": geometry,
+        "max_tokens": args.max_tokens,
+        "request_id": args.request_id,
+    }
+    if contexts is not None:
+        kwargs["contexts"] = contexts
+    try:
+        report = capacity_scan(**kwargs)
+    except ValueError as exc:
+        raise SystemExit(f"capacity-scan: {exc}")
+    report["meta"].update(_base_meta(command))
+    write_capacity_report(report, out_json=args.out_json, out_md=args.out_md)
+    for row in report["scan"]:
+        print(
+            "context {ctx}: cp1={cp1} ring_even={even} ring_aware={aware} "
+            "beyond_ctx={beyond}".format(
+                ctx=row["context"],
+                cp1=row["cp1"]["verdict"],
+                even=row["ring_even"]["verdict"],
+                aware=row["ring_capacity_aware"]["verdict"],
+                beyond=row["beyond_model_context"],
+            )
+        )
+    ceilings = report["ceilings"]
+    print(
+        "ceilings: cp1={cp1} ring_even={even} ring_aware={aware} "
+        "ratio_aware={ra} ratio_even={re}".format(
+            cp1=ceilings["cp1_max_prompt_tokens"],
+            even=ceilings["ring_even_max_prompt_tokens"],
+            aware=ceilings["ring_capacity_aware_max_prompt_tokens"],
+            ra=ceilings["aggregate_ratio_ring_capacity_aware_over_cp1"],
+            re=ceilings["aggregate_ratio_ring_even_over_cp1"],
+        )
+    )
+    if args.out_json:
+        print(f"wrote capacity json: {args.out_json}")
+    if args.out_md:
+        print(f"wrote capacity markdown: {args.out_md}")
+    return 0
+
+
 def _cmd_demo(args: argparse.Namespace, command: str) -> int:
     os.makedirs(args.out_dir, exist_ok=True)
     trace_path = os.path.join(args.out_dir, "trace.jsonl")
@@ -515,6 +598,35 @@ def build_parser() -> argparse.ArgumentParser:
     ov.add_argument("--head-dim", type=int, default=64)
     ov.add_argument("--elem-bytes", type=int, default=2)
     ov.set_defaults(func=_cmd_overhead)
+
+    cs = sub.add_parser(
+        "capacity-scan",
+        help=(
+            "E3 capacity boundary scan: CP=1 vs CP=2 ring admission + ceilings "
+            "(FR-801)"
+        ),
+    )
+    cs.add_argument(
+        "--raw-capacity-mb",
+        default=",".join(str(v) for v in DEFAULT_RAW_CAPACITIES_MIB),
+        help="comma-separated raw per-domain capacities in MiB",
+    )
+    cs.add_argument("--reserve-mb", type=int, default=DEFAULT_RESERVE_MB)
+    cs.add_argument(
+        "--contexts",
+        default=None,
+        help="optional comma-separated prompt token lengths",
+    )
+    cs.add_argument("--max-tokens", type=int, default=1)
+    cs.add_argument("--request-id", type=int, default=1)
+    cs.add_argument("--out-json", default=None)
+    cs.add_argument("--out-md", default=None)
+    cs.add_argument("--layers", type=int, default=24)
+    cs.add_argument("--heads", type=int, default=14)
+    cs.add_argument("--kv-heads", type=int, default=2)
+    cs.add_argument("--head-dim", type=int, default=64)
+    cs.add_argument("--elem-bytes", type=int, default=2)
+    cs.set_defaults(func=_cmd_capacity_scan)
 
     demo = sub.add_parser(
         "demo",
