@@ -12,7 +12,7 @@
   - DoD：5 个文件落盘、非空；第 1–4 章按 outline 要点展开；数字引用与 claims 一致；文献用占位「作者（年），待补引用」；引用报告路径全部存在。
 - [x] **S11-3 论文章节初稿（下）：第 5–8 章 + 附录（FR-1103）**：`docs/thesis/chapters/{05-implementation-method,06-evaluation,07-discussion,08-conclusion,appendix-a-repro,appendix-b-glossary}.md`。
   - DoD：6 个文件落盘、非空；E1–E7 数值与报告一致（第六章表格）；含诚实边界与有效性威胁；附录 A 指向 repro 入口与清单；outline 章节清单与 chapters 文件一致。
-- [ ] **S11-4 论文一致性与数字核对（FR-1104）**：`thesis/{__init__,consistency,cli}.py` + `thesis/tests/test_consistency.py`；`python3 -m thesis.cli check` 通过。
+- [x] **S11-4 论文一致性与数字核对（FR-1104）**：`thesis/{__init__,consistency,cli}.py` + `thesis/tests/test_consistency.py`；`python3 -m thesis.cli check` 通过。
   - DoD：`py_compile` OK；`unittest discover -s thesis/tests` 全绿（正反用例覆盖 6 条规则）；`python3 -m thesis.cli check` exit 0（当前 docs/thesis 通过）；缺报告 / 错数字 / 坏 commit / 少验收项 / 缺章节 / 断链均报错 fail-closed。
 - [ ] **S11-5 复现包：清单 + 一条命令（FR-1105 / FR-1106）**：`thesis/manifest.py` + `thesis/tests/test_manifest.py` + `reports/REPRO_MANIFEST.md` + `reports/repro_manifest.json` + `scripts/reproduce_thesis.sh`。
   - DoD：`python3 -m thesis.cli manifest --write` 生成清单；`--check` exit 0；`bash -n scripts/reproduce_thesis.sh` OK；`bash scripts/reproduce_thesis.sh`（MODE=verify）exit 0（manifest check + thesis check + py_compile + 4 套 unittest 不回归 + bash -n）；`MODE=experiments` 本机 E7 复跑 ran / 其余 blocked，`repro_run.json` 落盘且不改 tracked 文件。
