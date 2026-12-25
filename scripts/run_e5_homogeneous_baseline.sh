@@ -554,6 +554,8 @@ for h in doc.get("hosts", []):
         "H_MODEL": h.get("model_dir", ""),
         "H_BINARY": h.get("binary", ""),
         "H_GIT": h.get("git_head", ""),
+        "H_MODEL_0_5B": "true" if h.get("model_0_5b") else "false",
+        "H_ERROR": h.get("error", ""),
     }
     for k, v in vals.items():
         print("%s=%s" % (k, shlex.quote(v)))
@@ -1012,6 +1014,336 @@ PY
     return 0
 }
 
+# ---------------------------------------------------------------------------
+# FR-903: homogeneous multi-GPU TP attempt (sd-1/sd-2/a100-4x) + archive edge
+# ---------------------------------------------------------------------------
+E5_HOMOG_HOSTS="${E5_HOMOG_HOSTS:-sd-1 sd-2 a100-4x}"
+E5_HOMOG_ARCHIVE_DOC="docs/A100_VALIDATION_REPORT.md"
+
+record_homog_attempt() {
+    local host="$1" status="$2" reason="$3" detail="$4"
+    "${PYTHON_BIN}" - "${RAW_DIR}" "${host}" "${status}" "${reason}" "${detail}" <<'PY'
+import datetime
+import json
+import os
+import sys
+
+raw, host, status, reason, detail = sys.argv[1:6]
+path = os.path.join(raw, "e5_homog_attempts.jsonl")
+row = {
+    "host": host,
+    "status": status,
+    "reason": reason,
+    "detail": detail,
+    "checked_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+}
+with open(path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+print("attempt[%s]: %s %s (%s)" % (host, status, reason, detail[:160]))
+PY
+}
+
+drive_homog_trace() {
+    local base_url="$1"
+    rm -rf "${RAW_DIR}/e5_homog_drive"
+    echo "=== Driving trace against ${base_url} (timeout=${DRIVE_TIMEOUT_S}s, max_wall=${DRIVE_MAX_WALL_S}s) ==="
+    local pipe_rc=0
+    ( "${PYTHON_BIN}" -m experiments.bench.cli drive \
+        --trace "${RAW_DIR}/e5_trace.jsonl" \
+        --base-url "${base_url}" \
+        --prompt-dir "${RAW_DIR}/prompts" \
+        --out-dir "${RAW_DIR}/e5_homog_drive" \
+        --timeout-s "${DRIVE_TIMEOUT_S}" \
+        --max-wall-s "${DRIVE_MAX_WALL_S}" 2>&1 | tee "${RAW_DIR}/e5_homog_drive.log" ) || pipe_rc=$?
+    curl -s --max-time 10 "${base_url}/metrics" > "${RAW_DIR}/e5_homog_metrics.json" || true
+    curl -s --max-time 10 "${base_url}/workers" > "${RAW_DIR}/e5_homog_workers.json" || true
+    return "${pipe_rc}"
+}
+
+stop_remote_homog_service() {
+    local ssh_target="$1" run_dir="$2"
+    local kill_cmd="for f in ${run_dir}/coord.pid ${run_dir}/worker0.pid ${run_dir}/worker1.pid; do if [ -f \$f ]; then kill \$(cat \$f) 2>/dev/null || true; fi; done; sleep 2; for f in ${run_dir}/coord.pid ${run_dir}/worker0.pid ${run_dir}/worker1.pid; do if [ -f \$f ]; then kill -9 \$(cat \$f) 2>/dev/null || true; fi; done; true"
+    remote_ssh "${ssh_target}" "${kill_cmd}" >/dev/null 2>&1 || true
+    SINGLE_CLEANUP_SSH=""
+    SINGLE_CLEANUP_RUN_DIR=""
+}
+
+finalize_homog_result() {
+    # $1 name $2 host_ssh $3 backend $4 device $5 model_dir $6 git_head
+    local name="$1"
+    echo "=== [homog/${name}] runtime-events + aggregate ==="
+    local rc=0
+    "${PYTHON_BIN}" -m experiments.bench.cli runtime-events \
+        --trace "${RAW_DIR}/e5_trace.jsonl" \
+        --coord-trace "${RAW_DIR}/e5_homog_coord_trace.jsonl" \
+        --map "${RAW_DIR}/e5_homog_drive/request_map.jsonl" \
+        --out "${RAW_DIR}/e5_homog_events.jsonl" 2>&1 | tee "${RAW_DIR}/e5_homog_runtime_events.log" || rc=$?
+    if [ "${rc}" != 0 ]; then
+        record_homog_attempt "${name}" "blocked" "runtime_events_failed" "runtime-events exit ${rc}"
+        return 1
+    fi
+    local hw_label="${name}-cuda:0+cuda:1 ($4)"
+    rc=0
+    ( "${PYTHON_BIN}" -m experiments.bench.cli aggregate \
+        --trace "${RAW_DIR}/e5_trace.jsonl" \
+        --events "${RAW_DIR}/e5_homog_events.jsonl" \
+        --out-json "${RAW_DIR}/e5_homog_bench_report.json" \
+        --out-md "${RAW_DIR}/e5_homog_bench_report.md" \
+        --model qwen2-0.5b \
+        --hardware "${hw_label}" \
+        --data-source runtime:coordinator-trace \
+        --meta "arm=homog" \
+        --meta "param.dispatch_mode=ring" \
+        --meta "param.seed=${TRACE_SEED}" \
+        --meta "param.num_domains=2" \
+        --meta "param.reserve_mb=${RESERVE}" \
+        --meta "param.precision=bf16" \
+        --meta "host=${name}" \
+        --meta "device=$4" > "${RAW_DIR}/e5_homog_aggregate.log" 2>&1 ) || rc=$?
+    if [ "${rc}" != 0 ]; then
+        record_homog_attempt "${name}" "blocked" "aggregate_failed" "aggregate exit ${rc}"
+        return 1
+    fi
+    rc=0
+    E5_META_ROOT="${REPO_ROOT}" \
+    E5_META_NUM_REQUESTS="${NUM_REQUESTS}" \
+    E5_META_TRACE_SEED="${TRACE_SEED}" \
+    E5_META_RESERVE="${RESERVE}" \
+    "${PYTHON_BIN}" - "${RAW_DIR}" "${name}" "$2" "$3" "$4" "$5" "$6" "${hw_label}" <<'PY' || rc=$?
+# -*- coding: utf-8 -*-
+import datetime
+import hashlib
+import json
+import os
+import sys
+
+raw, name, host_ssh, backend, device, model_dir, git_head, hw_label = sys.argv[1:9]
+env = os.environ
+
+try:
+    want = int(env.get("E5_META_NUM_REQUESTS", "0") or 0)
+except ValueError:
+    want = 0
+
+trace_path = os.path.join(raw, "e5_trace.jsonl")
+data = open(trace_path, "rb").read()
+trace_sha = hashlib.sha256(data).hexdigest()
+matches_005 = None
+ref005 = os.path.join(env.get("E5_META_ROOT", ""), "reports/005-e2-dispatch-comparison/raw/e2_trace.jsonl")
+if os.path.isfile(ref005):
+    matches_005 = hashlib.sha256(open(ref005, "rb").read()).hexdigest() == trace_sha
+
+report_path = os.path.join(raw, "e5_homog_bench_report.json")
+diag = {}
+ok = False
+if os.path.isfile(report_path):
+    rep = json.load(open(report_path, encoding="utf-8"))
+    m = rep.get("metrics", {})
+    diag = {
+        "counts": m.get("counts", {}),
+        "throughput": m.get("throughput", {}),
+        "latency": m.get("latency", {}),
+        "window_ms": m.get("window_ms"),
+        "notes": m.get("notes", {}),
+    }
+    counts = m.get("counts", {})
+    ok = counts.get("total") == want and counts.get("finished", 0) >= 1
+
+meta = {
+    "schema": "e5-homog-meta-v0",
+    "captured_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "host": name,
+    "host_ssh": host_ssh,
+    "backend": backend,
+    "device": device,
+    "hardware_label": hw_label,
+    "model": "qwen2-0.5b",
+    "model_dir": model_dir,
+    "precision": "bf16 (weights loaded as bf16 via ModelWeights::from_dir keep_original_dtype=true; compute dtype bf16 per config torch_dtype)",
+    "git_head": git_head,
+    "service_mode": "remote-coordinator+2workers(ring)",
+    "num_domains": 2,
+    "dispatch_mode": "ring",
+    "scheduling_policy": "fcfs",
+    "reserve_mb": int(env.get("E5_META_RESERVE", "0") or 0),
+    "trace": {
+        "path": "raw/e5_trace.jsonl",
+        "sha256": trace_sha,
+        "bytes": len(data),
+        "seed": int(env.get("E5_META_TRACE_SEED", "0") or 0),
+        "matches_005_default_trace": matches_005,
+    },
+    "artifacts": {
+        "coord_trace": "raw/e5_homog_coord_trace.jsonl",
+        "coordinator_log": "raw/e5_homog_coordinator.log",
+        "worker0_log": "raw/e5_homog_worker0.log",
+        "worker1_log": "raw/e5_homog_worker1.log",
+        "drive_dir": "raw/e5_homog_drive",
+        "metrics": "raw/e5_homog_metrics.json",
+        "workers": "raw/e5_homog_workers.json",
+        "events": "raw/e5_homog_events.jsonl",
+        "bench_report_json": "raw/e5_homog_bench_report.json",
+        "bench_report_md": "raw/e5_homog_bench_report.md",
+    },
+    "diag": diag,
+    "complete": bool(ok),
+}
+out = os.path.join(raw, "e5_homog_meta.json")
+tmp = out + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(meta, fh, ensure_ascii=False, indent=2)
+    fh.write("\n")
+os.replace(tmp, out)
+print("wrote raw/e5_homog_meta.json complete=%s goodput_per_s=%s" % (ok, diag.get("throughput", {}).get("goodput_per_s")))
+sys.exit(0 if ok else 1)
+PY
+    if [ "${rc}" != 0 ]; then
+        record_homog_attempt "${name}" "blocked" "incomplete_result" "bench report counts.total != ${NUM_REQUESTS} or no finished request"
+        return 1
+    fi
+    return 0
+}
+
+try_homog_remote_host() {
+    local name="$1"
+    local H_STATUS="" H_BACKEND="" H_SSH="" H_ADDR="" H_DEVICE="" H_MODEL="" H_BINARY="" H_GIT="" H_MODEL_0_5B="" H_ERROR=""
+    local assign=""
+    if ! assign="$(load_audit_host "${RAW_DIR}/e5_backend_audit.json" "${name}")"; then
+        record_homog_attempt "${name}" "blocked" "not_in_audit" "host missing from raw/e5_backend_audit.json"
+        return 1
+    fi
+    eval "${assign}"
+    if [ "${H_STATUS}" != "restored" ]; then
+        local reason="${H_STATUS#blocked:}"
+        if [ "${reason}" = "${H_STATUS}" ]; then
+            reason="not_restored"
+        fi
+        record_homog_attempt "${name}" "blocked" "${reason}" "audit status=${H_STATUS}; error=${H_ERROR}; model_0_5b=${H_MODEL_0_5B}; model_dir=${H_MODEL}"
+        return 1
+    fi
+    if [ "${H_MODEL_0_5B}" != "true" ]; then
+        record_homog_attempt "${name}" "blocked" "model_mismatch" "audit model_dir=${H_MODEL} is not Qwen2-0.5B; 7B is archive-only and never an E5 perf result"
+        return 1
+    fi
+    local repo="${H_BINARY%/rust/target/release/hcp-ringattn-rust}"
+
+    echo "=== [homog/${name}] git sync ${H_SSH}:${repo} via origin main ==="
+    local sync_cmd="if ! git -C $(shell_quote "${repo}") diff --quiet || ! git -C $(shell_quote "${repo}") diff --cached --quiet; then echo DIRTY_TRACKED; exit 11; fi; git -C $(shell_quote "${repo}") fetch origin && git -C $(shell_quote "${repo}") checkout main && git -C $(shell_quote "${repo}") pull --ff-only origin main && git -C $(shell_quote "${repo}") rev-parse --short HEAD"
+    local sync_rc=0 sync_out=""
+    sync_out="$(remote_ssh "${H_SSH}" "${sync_cmd}" 2>&1)" || sync_rc=$?
+    if [ "${sync_rc}" != 0 ]; then
+        record_homog_attempt "${name}" "blocked" "git_sync_failed" "exit ${sync_rc}: $(echo "${sync_out}" | tr '\n' ' ' | tail -c 200)"
+        return 1
+    fi
+    local git_after=""
+    git_after="$(echo "${sync_out}" | tail -1)"
+    echo "  git head after sync: ${git_after}"
+
+    echo "=== [homog/${name}] cargo build --release --features tch-backend ==="
+    local build_cmd="export LIBTORCH=\${LIBTORCH:-/home/stark/libtorch}; export LD_LIBRARY_PATH=\${LIBTORCH}/lib:\${LD_LIBRARY_PATH:-}; export PATH=\$HOME/.cargo/bin:\$PATH; cd $(shell_quote "${repo}/rust") && timeout 1500 cargo build --release --features tch-backend"
+    local build_rc=0
+    remote_ssh "${H_SSH}" "${build_cmd}" > "${RAW_DIR}/e5_homog_build_${name}.log" 2>&1 || build_rc=$?
+    if [ "${build_rc}" != 0 ]; then
+        record_homog_attempt "${name}" "blocked" "build_failed" "cargo build exit ${build_rc}; see raw/e5_homog_build_${name}.log"
+        return 1
+    fi
+    echo "  build ok (log: raw/e5_homog_build_${name}.log)"
+
+    local run_dir="/tmp/e5_homog_${name}"
+    echo "=== [homog/${name}] launching coordinator + 2 workers (num-domains 2, ring, fcfs, reserve=${RESERVE}) ==="
+    local start_cmd="set -e; rm -rf ${run_dir}; mkdir -p ${run_dir}; cd $(shell_quote "${repo}"); export LD_LIBRARY_PATH=/home/stark/libtorch/lib:\${LD_LIBRARY_PATH:-}; nohup ./rust/target/release/hcp-ringattn-rust --distributed-role coordinator --model-dir $(shell_quote "${H_MODEL}") --num-domains 2 --listen-addr 127.0.0.1:${COORD_PORT} --http-addr 0.0.0.0:${HTTP_PORT} --activation-reserve-mb ${RESERVE} --trace-jsonl ${run_dir}/coord_trace.jsonl --dispatch-mode ring --scheduling-policy fcfs > ${run_dir}/coordinator.log 2>&1 < /dev/null & echo \$! > ${run_dir}/coord.pid; sleep 1; HCP_TCH_DEVICE=cuda:0 nohup ./rust/target/release/hcp-ringattn-rust --distributed-role worker --domain-id 0 --model-dir $(shell_quote "${H_MODEL}") --listen-addr 127.0.0.1:${W0_PORT} --next-peer-addr 127.0.0.1:${W1_PORT} --coordinator-addr 127.0.0.1:${COORD_PORT} --num-domains 2 > ${run_dir}/worker0.log 2>&1 < /dev/null & echo \$! > ${run_dir}/worker0.pid; sleep 1; HCP_TCH_DEVICE=cuda:1 nohup ./rust/target/release/hcp-ringattn-rust --distributed-role worker --domain-id 1 --model-dir $(shell_quote "${H_MODEL}") --listen-addr 127.0.0.1:${W1_PORT} --next-peer-addr 127.0.0.1:${W0_PORT} --coordinator-addr 127.0.0.1:${COORD_PORT} --num-domains 2 > ${run_dir}/worker1.log 2>&1 < /dev/null & echo \$! > ${run_dir}/worker1.pid; sleep 2; cat ${run_dir}/coord.pid ${run_dir}/worker0.pid ${run_dir}/worker1.pid"
+    local start_rc=0 start_out=""
+    start_out="$(remote_ssh "${H_SSH}" "${start_cmd}" 2>&1)" || start_rc=$?
+    if [ "${start_rc}" != 0 ]; then
+        record_homog_attempt "${name}" "blocked" "start_failed" "exit ${start_rc}: $(echo "${start_out}" | tr '\n' ' ' | tail -c 200)"
+        return 1
+    fi
+    SINGLE_CLEANUP_SSH="${H_SSH}"
+    SINGLE_CLEANUP_RUN_DIR="${run_dir}"
+
+    local base_url="http://${H_ADDR}:${HTTP_PORT}"
+    echo "=== [homog/${name}] waiting for HTTP ${base_url}/health ==="
+    local ready=0
+    for _ in $(seq 1 150); do
+        if curl -s --max-time 3 "${base_url}/health" > "${RAW_DIR}/e5_homog_health_before.json" 2>/dev/null; then
+            ready=1
+            break
+        fi
+        sleep 2
+    done
+    if [ "${ready}" != 1 ]; then
+        echo "ERROR: HTTP API not ready on ${name} (homog)" >&2
+        remote_ssh "${H_SSH}" "tail -20 ${run_dir}/coordinator.log; tail -20 ${run_dir}/worker0.log; tail -20 ${run_dir}/worker1.log; true" >&2 2>/dev/null || true
+        stop_remote_homog_service "${H_SSH}" "${run_dir}"
+        record_homog_attempt "${name}" "blocked" "service_not_ready" "health endpoint not reachable at ${base_url} within 300s"
+        return 1
+    fi
+    echo "  health: $(cat "${RAW_DIR}/e5_homog_health_before.json")"
+    curl -s --max-time 10 "${base_url}/workers" > "${RAW_DIR}/e5_homog_workers_before.json" || true
+
+    local drive_rc=0
+    drive_homog_trace "${base_url}" || drive_rc=$?
+    stop_remote_homog_service "${H_SSH}" "${run_dir}"
+    fetch_remote_file "${H_SSH}" "${run_dir}/coord_trace.jsonl" "${RAW_DIR}/e5_homog_coord_trace.jsonl"
+    fetch_remote_file "${H_SSH}" "${run_dir}/coordinator.log" "${RAW_DIR}/e5_homog_coordinator.log"
+    fetch_remote_file "${H_SSH}" "${run_dir}/worker0.log" "${RAW_DIR}/e5_homog_worker0.log"
+    fetch_remote_file "${H_SSH}" "${run_dir}/worker1.log" "${RAW_DIR}/e5_homog_worker1.log"
+    if [ "${drive_rc}" != 0 ]; then
+        record_homog_attempt "${name}" "blocked" "drive_failed" "drive exit ${drive_rc}; see raw/e5_homog_drive.log"
+        return 1
+    fi
+    finalize_homog_result "${name}" "${H_SSH}" "${H_BACKEND}" "${H_DEVICE}" "${H_MODEL}" "${git_after}"
+}
+
+run_homog() {
+    echo "=== E5 homogeneous multi-GPU TP attempt (FR-903) ==="
+    if [ ! -f "${RAW_DIR}/e5_backend_audit.json" ]; then
+        run_audit
+    fi
+    ensure_e5_trace
+    ensure_e5_prompts
+    rm -f "${RAW_DIR}/e5_homog_attempts.jsonl" "${RAW_DIR}/e5_homog_blocked.json"
+    local cand
+    for cand in ${E5_HOMOG_HOSTS}; do
+        if try_homog_remote_host "${cand}"; then
+            echo "=== E5 homog OK on ${cand} (2-domain ring) ==="
+            return 0
+        fi
+    done
+    "${PYTHON_BIN}" - "${RAW_DIR}" "${E5_HOMOG_HOSTS}" "${E5_HOMOG_ARCHIVE_DOC}" <<'PY'
+# -*- coding: utf-8 -*-
+import datetime
+import json
+import os
+import sys
+
+raw, hosts, archive_doc = sys.argv[1:4]
+attempts = []
+path = os.path.join(raw, "e5_homog_attempts.jsonl")
+if os.path.isfile(path):
+    with open(path, "r", encoding="utf-8") as fh:
+        attempts = [json.loads(line) for line in fh if line.strip()]
+doc = {
+    "schema": "e5-homog-blocked-v0",
+    "checked_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "hosts_checked": hosts.split(),
+    "attempts": attempts,
+    "archived_reference": archive_doc,
+    "archived_note": "docs/A100_VALIDATION_REPORT.md records the 2026-06-13 A100 4x 7B single-node and 4-domain ring validation; it is homogeneous multi-GPU feasibility evidence only, NOT an E5 performance result (different model: 7B vs E5 Qwen2-0.5B).",
+    "note": "no homogeneous multi-GPU host was restored and eligible; see attempts; not retried",
+}
+out = os.path.join(raw, "e5_homog_blocked.json")
+tmp = out + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh, ensure_ascii=False, indent=2)
+    fh.write("\n")
+os.replace(tmp, out)
+print("wrote raw/e5_homog_blocked.json attempts=%d" % len(attempts))
+PY
+    echo "=== E5 homog BLOCKED (see raw/e5_homog_blocked.json) ==="
+    return 0
+}
+
 case "${PHASE}" in
     audit)
         run_audit
@@ -1022,13 +1354,16 @@ case "${PHASE}" in
     single)
         run_single
         ;;
+    homog)
+        run_homog
+        ;;
     all)
         run_audit
         run_smoke
         ;;
     *)
-        echo "usage: PHASE=audit|smoke|single|all bash scripts/run_e5_homogeneous_baseline.sh" >&2
-        echo "  (homog/analyze phases are added in later tasks S9-3..S9-4)" >&2
+        echo "usage: PHASE=audit|smoke|single|homog|all bash scripts/run_e5_homogeneous_baseline.sh" >&2
+        echo "  (analyze phase and full 'all' wiring are added in S9-4)" >&2
         exit 2
         ;;
 esac
