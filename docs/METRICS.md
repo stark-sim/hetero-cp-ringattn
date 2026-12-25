@@ -310,3 +310,40 @@ prefill_start/prefill_end/first_token/decode_start/decode_end/finished/error`）
 - 预测（`predict_ring_ms`）：`pred_ms = bytes_total / bytes_per_s × 1000 + compute_ms_total`；每请求取 bottleneck worker（`bytes_recv_total` 最大）。`sweep_bandwidth` 默认扫描 `[50, 100, 150, 200, 500, 1000, 10000, 100000]` kB/s，输出展开与紧凑（`observed/7`）两条曲线。
 - crossover（`crossover_bandwidth_kbytes_per_s`）：对 CP=1 prefill baseline（`cp1_trace.jsonl` 的 `formed→prefill_accepted`）解 `bytes/bw + compute == baseline`；`baseline <= compute` 返回 `null`（无有限解）；`bytes_total <= 0` fail-closed。
 - 边界：扫描曲线是实测点标定的线性解析模型，不是物理限速注入（dnctl/pfctl/tc 需 root）；样本仅 005 单次 ring run（4 请求 × 2 worker × 24 层，Qwen2-0.5B 几何），无多 run 重复/显著性检验；不把模型曲线写成实测结论；零 Rust 改动（GQA 紧凑 wire 仅为影响评估）。
+
+## 10. E3 容量边界口径（008-e3-capacity-scan）
+
+`experiments/bench/capacity.py`（CLI `capacity-scan` / `capacity-check`）定义 E3 准入容量口径（schema `e3-capacity-v0` / `e3-checks-v0`，纯 Python 3.9 stdlib）；脚本 `scripts/run_e3_capacity_scan.sh`（`PHASE=model|probe|analyze|all`）；首份报告 `reports/008-e3-capacity-scan/summary.md`。参数来源 `docs/CAPACITY_MODEL.md` 与 `rust/src/distributed/admission.rs::KvGeometry`；零 Rust 改动（Python 同构复算 + 真实 coordinator 日志逐行核对）。
+
+### 10.1 单位、几何与预算
+
+- 1 MiB = 1,048,576 字节（只允许 2 的幂 MiB；不要与 `kB=10³ B/s` 混用）；`raw_capacity_bytes(raw_mb) = raw_mb × 1 MiB`；`workspace_bytes(reserve_mb) = reserve_mb × 1 MiB`；`kv_budget_bytes = max(0, raw_bytes − workspace_bytes)`。
+- `bytes_per_token_per_layer = 2 × kv_heads × head_dim × elem_bytes`（Qwen2-0.5B bf16：`2×2×64×2 = 512` B；层总量 `layers × 512 = 12288` B/token）。
+- `worker_tickets_mib(raw_mb, reserve_mb) = max(0, raw_mb − reserve_mb)`：coordinator 握手后以 `[coordinator] worker capacities after N MiB activation reserve: [...] MiB` 打印的 tickets（用于 capacity-aware 分片与冻结 decode 调度）。
+
+### 10.2 分片与账本
+
+- `plan_chunk_sizes(prompt_tokens, domains, capacity_aware, tickets)`：均分 `ceil(prompt/domains)`（末域承接余数）或 capacity-aware 最大余数法（与 `rust/src/capacity.rs::allocate_by_capacity` 同构：`floor(prompt×c/total)`、每域 ≥1、缺额按 `(prompt×c) % total` 降序补、超限从最大块减）；任何域 0 token fail-closed。
+- 冻结 decode 账本 `frozen_assignee_sequence(tickets, request_id, total_units)`（`total_units = max_tokens × layers`；`counts[d] = floor(total_units×tickets[d]/total)` + 余数补额；平滑加权轮询、同分取小域号；`phase = request_id % total_units`）与 `service_layer_capacities_sd(...)`：`layer_capacity[d][l] = chunk_sizes[d] + owned[d][l] + headroom[d]`（headroom 仅 continuation keep_kv 预留，普通请求 0）；`d_kv[d] = counts[d] × bptpl`。standalone：`standalone_layer_capacities = [prompt + max_tokens] × layers`。
+- 准入 `evaluate_demand(...)`（同构 `admission.rs`）：逐域 `p_kv[d] = layers×chunk[d]×bptpl`、`d_kv[d]` 由 layer_capacities 求差、`required = p_kv + d_kv`；判定 `active_kv_bytes[d] + required + workspace <= raw_capacity_bytes[d]`；任一域超限整体拒绝（`CapacityExceeded`；CP=1 包装为 `capacity: no single domain fits request: ...`）。
+
+### 10.3 扫描输出与 ceilings
+
+- `capacity-scan` 默认 contexts `[1024, 2048, 4096, 8192, 16384, 30000, 32768, 65536, 131072, 200000, 262144, 524288, 600000, 1048576]`，默认 raw `[8192, 6505]` MiB（005 动态握手基线）与 reserve 1536 MiB；每 context 输出 CP=1 最佳域、CP=2 ring 均分、CP=2 ring capacity-aware 的逐域 `p_kv/d_kv/total_kv/workspace/verdict` 与 `beyond_model_context = (n > 131072)`（仅标注，不改 verdict）。`--source` 仅写入 `meta.source`（`model` / `measured_handshake`）。
+- `ceilings`：单域 CP=1 解析式 `floor((raw_d×1MiB − reserve×1MiB)/(layers×bptpl)) − max_tokens`；ring 最大 prompt 用二分解 `evaluate_demand`（均分与 capacity-aware 各一）；`aggregate_budget_bytes = Σ max(0, raw_d−reserve)×1 MiB` 及 `aggregate_ratio_ring_*_over_cp1`。
+- `ledger_concurrency`（context=1024/30000）：每域同长度并发上界 `floor(budget_bytes / total_kv_request)` 与 `floor(raw_bytes / total_kv_request)` 两口径；**账本并发 ≠ 实现并发上限**（CP=1 每域互斥 1 个请求；ring 单组占两域，当前实现每域同时 1 个请求）。
+- 2026-12-25 基线（raw=[8192,6505]，reserve 1536）：CP=1 ceiling=567,977；ring 均分 848,041（1.4931×）；ring capacity-aware 991,998（1.7465×）；`measured_handshake`（动态握手，raw 随 domain1 空闲显存波动；S8-3x 终跑 raw=[8192,6587]）为 567,977 / 862,037 / 998,996（1.7589×）。
+
+### 10.4 日志核对（`capacity-check`）
+
+- 解析 coordinator 三类行：`worker capacities after N MiB activation reserve: [...] MiB`、`(standalone|service) request R [domain D] KV byte admission: p_kv=[...] d_kv=[...] workspace=[...] active=[...] total_kv=[...] bytes_per_token_per_layer=512 status=...`、`request R rejected: capacity: no single domain fits request: KV admission domain D: active=... + required_kv=... + workspace=... > capacity=... bytes`；其他行计 `unparsed_admission_lines`（不崩）。
+- `check_admission_log` 复算 `bptpl`/`workspace`/数组长度/`total_kv=p_kv+d_kv`；standalone 反推 prompt=`p_kv/(layers×bptpl)` 与 max_tokens=`d_kv/(layers×bptpl)`，service 反推 chunks 并按 even/aware 与 SD 账本核对 `d_kv`；rejection 核对域号/`required`/`workspace`/`capacity=raw×1MiB` 与拒绝正当性；`prompts`/`rejected_prompts` 按日志出现序消费（probe 日志按 `coord_request_id` 升序传入）；缺 raw 记 skipped 不伪造；`mismatches>0` 非零退出（fail-closed）。
+- 2026-12-25 基线（S8-3x 终跑）：004-cp1（4）+ 005-cp1/ring/adaptive（各 5）+ probe（8，7 admission + 1 capacities）= 27 条，`mismatches=0 skipped=0 unparsed=0`。
+
+### 10.5 三类墙与物理探针协议
+
+- 三类墙分开写、不混用：**准入账本墙**（模型级 ceilings 56.8 万 / 99.2 万 tokens）≫ **模型上下文墙**（`context_limit = 131072`，Qwen2-0.5B `max_position_embeddings`）≫ **物理可达墙**（实测探针）。
+- 物理探针（`PHASE=probe`；两域 Mac MPS worker0 + laptop RTX 4060 CUDA worker1；`--dispatch-mode cp1 --scheduling-policy fcfs`；`RESERVE=1536`）：`PROBE_LENGTHS`（默认 `512 1024 2048 4096`，上限 131072）顺序单请求（可选 `PROBE_CONCURRENCY=2` 并发对），`max_tokens=1`（`tokenizer.json` + `gen_prompt` 生成长度精确的 prompt），单档 `PROBE_TIMEOUT_S`（默认 300s）；每档记录 HTTP code、`finish_reason`、usage、`wall_ms`、trace `prefill_ms = prefill_accepted − group_formed` 与 `decode_ms = completed − prefill_accepted`、coordinator 准入行（`p_kv/d_kv/total/status`）、worker0 RSS（`ps -o rss=`）、laptop GPU used（`nvidia-smi`，不可得记 n/a）、服务存活（`/health`）；任一档超时/崩溃/连接断开/非 200/`finish_reason=error`/prompt token 数不符 → 记 `failure` 并停止后续档位（不重试不隐藏）。
+- 动态握手：`GET /workers` 的 raw capacity 写入 `raw/e3_probe_workers.json` 并用于 `--source measured_handshake` 重算对照（domain1 随 GPU 空闲显存波动；不替代默认口径）。
+- 2026-12-25 实测基线（S8-3x 扩展 ladder，raw=[8192,6587]，reserve 1536，timeout 420s）：7/7 成功（512…32,768，单次 CP=1 / max_tokens=1，服务每档后存活）；prefill 5,183 → 8,745 → 17,444 → 34,898 → 71,465 → 160,591 → 358,898 ms（近似逐档翻倍）；最高档 32,768：prefill 358.9s / decode 0.87s / wall 359.8s，admission accepted d0（p_kv=402,653,184 B = 24×32768×512）。
+- 诚实边界（详见 spec 008 §4 与报告 §5.3）：零 Rust 改动；超过探针最高档不写物理成功率（模型口径；S8-3x 实测至 32,768 单请求，不外推批量/并发/ring）；仅 Qwen2-0.5B 两域 CP=1 探针（不跑 7B/3B、不跑 CP=2 ring 物理）；单次扫描无统计显著性/无限速注入/无抢占驱逐分页；历史 phase3 归档仅作边界引用不当 E3 实测；`beyond_model_context=true` 仅为准入账本结果（不代表模型可处理）。

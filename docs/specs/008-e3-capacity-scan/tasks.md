@@ -12,7 +12,7 @@
   - DoD：单测覆盖三类日志行、unparsed 计数、standalone/service 复算、rejected 核对、缺 raw skipped；对 004/005 本地 raw 日志实跑 `capacity-check` 得 `mismatches=0`（或如实记录差异）；`unittest discover` 全绿；`mismatches>0` 非零退出。
 - [x] **S8-3 脚本与 E3 报告（FR-803）**：`scripts/run_e3_capacity_scan.sh`（`PHASE=model|probe|analyze|all`、`SKIP_PROBE`）+ `reports/008-e3-capacity-scan/{cmd.txt,summary.md}`（5 节：输入快照、容量扫描表/ceilings/聚合比/模型级标注、账本核对表、物理探针表、结论摘要 + 诚实边界）。
   - DoD：`bash -n` OK；`PHASE=model` exit 0；`PHASE=probe` 按协议记录（有硬件 exit 0 或诚实记录阻塞/失败）；`SKIP_PROBE=1 PHASE=analyze` exit 0；报告数值与 raw 可逐项核对；`raw/` 不入库；零 Rust 改动。
-- [ ] **S8-4 文档口径（FR-804）**：`docs/METRICS.md` §10（公式/参数来源/单位/tickets/SD 账本/账本并发≠实现并发/三类墙/探针协议/诚实边界）；000 `tasks.md` M2.3 注记 008。
+- [x] **S8-4 文档口径（FR-804）**：`docs/METRICS.md` §10（公式/参数来源/单位/tickets/SD 账本/账本并发≠实现并发/三类墙/探针协议/诚实边界）；000 `tasks.md` M2.3 注记 008。
   - DoD：METRICS §10 写入且与实现一致；000 M2.3 注记占位（收尾勾选）。
 - [ ] **S8-Z 收尾**：000 `tasks.md` M2.3 勾选/注记、`plan.md` M2 注记、`docs/specs/README.md`（008 closed）、spec 008 标 closed、tasks 汇总表、子图 + 根图 graph-memory evidence。
 
