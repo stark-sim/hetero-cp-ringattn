@@ -10,7 +10,7 @@
   - DoD：outline 章节清单与 plan §1 一致；claims 覆盖 E1–E7 与 5 条验收项，每条引用已入库报告 + 可解析短 commit + 数字逐字可核；不新造数字。
 - [x] **S11-2 论文章节初稿（上）：摘要 + 第 1–4 章（FR-1103）**：`docs/thesis/chapters/{00-abstract,01-introduction,02-related-work,03-hcp-model,04-scheduling-design}.md`。
   - DoD：5 个文件落盘、非空；第 1–4 章按 outline 要点展开；数字引用与 claims 一致；文献用占位「作者（年），待补引用」；引用报告路径全部存在。
-- [ ] **S11-3 论文章节初稿（下）：第 5–8 章 + 附录（FR-1103）**：`docs/thesis/chapters/{05-implementation-method,06-evaluation,07-discussion,08-conclusion,appendix-a-repro,appendix-b-glossary}.md`。
+- [x] **S11-3 论文章节初稿（下）：第 5–8 章 + 附录（FR-1103）**：`docs/thesis/chapters/{05-implementation-method,06-evaluation,07-discussion,08-conclusion,appendix-a-repro,appendix-b-glossary}.md`。
   - DoD：6 个文件落盘、非空；E1–E7 数值与报告一致（第六章表格）；含诚实边界与有效性威胁；附录 A 指向 repro 入口与清单；outline 章节清单与 chapters 文件一致。
 - [ ] **S11-4 论文一致性与数字核对（FR-1104）**：`thesis/{__init__,consistency,cli}.py` + `thesis/tests/test_consistency.py`；`python3 -m thesis.cli check` 通过。
   - DoD：`py_compile` OK；`unittest discover -s thesis/tests` 全绿（正反用例覆盖 6 条规则）；`python3 -m thesis.cli check` exit 0（当前 docs/thesis 通过）；缺报告 / 错数字 / 坏 commit / 少验收项 / 缺章节 / 断链均报错 fail-closed。
