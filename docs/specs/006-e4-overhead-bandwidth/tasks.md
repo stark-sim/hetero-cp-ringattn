@@ -10,7 +10,7 @@
   - DoD：公式与非法参数单测；观测 bytes=peer_tokens×512×7 核对；标定/扫描/crossover 手工值与无解分支；`py_compile` OK；`unittest discover` 全绿。
 - [x] **S6-3 E4 分析脚本与报告（FR-603）**：`scripts/run_e4_overhead_analysis.sh`（`PHASE=ring|analyze|all`、`SKIP_RING`）+ `reports/006-e4-overhead-bandwidth/{cmd.txt,summary.md}`（阶段分解、comm/compute 分解、wire 核对、标定、扫描、crossover、诚实边界）。
   - DoD：`bash -n` OK；`SKIP_RING=1 PHASE=analyze`（或 `PHASE=all`）exit 0；报告数值与 raw 日志可逐项核对；`raw/` 不入库；无 Rust 改动。
-- [ ] **S6-4 文档口径（FR-604）**：`docs/METRICS.md` 增 §9（字节来源/阶段分解/带宽敏感口径）；000 `tasks.md` M2.2 注记 006。
+- [x] **S6-4 文档口径（FR-604）**：`docs/METRICS.md` 增 §9（字节来源/阶段分解/带宽敏感口径）；000 `tasks.md` M2.2 注记 006。
   - DoD：METRICS §9 写入且与实现一致；000 M2.2 注记占位（收尾勾选）。
 - [ ] **S6-Z 收尾**：000 `tasks.md` M2.2 勾选/注记、`plan.md` M2 注记、`docs/specs/README.md`（006 closed）、spec 006 标 closed、tasks 汇总表、子图 + 根图 graph-memory evidence。
 

@@ -286,3 +286,27 @@ prefill_start/prefill_end/first_token/decode_start/decode_end/finished/error`）
 - `arrival` 事件取 coordinator `enqueued_elapsed_ms`（入队时刻）：coordinator 协作循环在入队前的等待**不计入 TTFT**，但体现在 driver `responses.jsonl` 的 `wall_ms` 与 `window_ms`（窗口含 trace `arrival_ms`）；client wall 仅作旁证；
 - 映射不到 trace 的 coordinator 记录跳过；被拒请求只记 `rejected` 不计 `error`；`notes.unmatched_events` / `ttft_excluded` / `tpot_excluded` 如实统计；
 - 005 首份实测（2 域三臂 ring/cp1/adaptive）：`reports/005-e2-dispatch-comparison/summary.md`。
+
+## 9. E4 开销分解与带宽敏感口径（006-e4-overhead-bandwidth）
+
+`experiments/bench/overhead.py`（CLI `overhead`）与 `experiments/bench/wire.py` 定义 E4 口径（schema `e4-overhead-v0`，纯 Python 3.9 stdlib）；首份实测报告 `reports/006-e4-overhead-bandwidth/summary.md`（脚本 `scripts/run_e4_overhead_analysis.sh`，复用 005 S5-4 ring raw）。
+
+### 9.1 字节与阶段证据来源
+
+- E4 的传输字节只来自 ring worker 日志的 `[ring_attention] round R layer L: received micro_block i/k, B bytes` 与紧随的 `Phase 2 summary: M micro blocks, avg recv=Xms, avg compute=Yms, recv/compute=Zx` 两行配对（`parse_ring_worker_log`）；新 block 以 layer 回绕切分，悬空/层号异常/层数不等于 `layers` fail-closed。worker 日志无 `request_id`，按 block 顺序对齐已完成且非 rejected 的请求（`request_id` 升序）。
+- `bench-event-v1` 的 `bytes_in/bytes_out` 继续缺省/`null`（与 §8.1 不伪造规则一致）；reserved/released bytes 是设备 KV 预留/释放，不是线上字节。
+- 汇总口径（`summarize_ring_blocks`）：`bytes_recv_total = Σ bytes×micro_blocks`；`recv_ms_total` / `compute_ms_total` 同加权；`recv_compute_ratio_total = recv/compute`（compute=0 → `null`）；`compute_share = compute/(recv+compute)`；并保留逐层分布（`recv_ms_layer_min/median/max`、`peak_recv_layer`、`compute_ms_layer_*`）与 `layer_events`（JSON）。
+- 阶段分解（`phase_breakdown`）：`admit_ms = group_formed − enqueued`、`prefill_ms = prefill_accepted − formed`、`decode_ms = completed − prefill_accepted`、`total_ms = completed − enqueued`；0/缺坐标为 `null` 不补算，负差值 fail-closed。注意：后序请求的 `admit_ms` 含 ring 串行占满两域时的排队等待（enqueued→formed），不是传输开销。
+
+### 9.2 GQA wire 模型
+
+- 紧凑布局：`bytes_per_token_per_layer_kv = 2 × kv_heads × head_dim × elem_bytes`（Qwen2-0.5B bf16：`2×2×64×2 = 512` B）。
+- 膨胀因子：`gqa_wire_expansion = heads / kv_heads`（14/2 = 7，必须整除否则 fail-closed）；展开后每 token 每层 `512 × 7 = 3584` B。`check_wire_for_block` 用 `observed_per_layer / 3584` 反推 `peer_tokens`（必须为正整数，否则 `expanded_matches=false`），并给 `compact_model = peer_tokens × 512`；`two_worker_chunk_sum` 校验两 worker 推断 `peer_tokens` 之和 == trace `prompt_tokens`。
+- decode 单步字节为模型推导（worker 日志只有 `StationaryDecode` sends/recvs 计数，无逐层 bytes）：每域拥有 `layers/2` 层，`12 × 3584 = 43008` B/域/step（紧凑 `12 × 512 = 6144` B），不声称实测。
+
+### 9.3 带宽标定、扫描与 crossover（模型口径）
+
+- 标定（`calibrate_bandwidth`）：样本为 worker 逐层回执 `(bytes×micro_blocks, recv_ms×micro_blocks)`；`avg recv=0.00ms` 的舍入层无带宽信息，从拟合剔除并计数 `excluded_non_positive_samples`（不补值）。过原点最小二乘 `V = Σb² / Σ(b·t_s)`，输出 `kbytes_per_s`（10³ B/s，注意非 KiB/s）、`aggregate_kbytes_per_s = Σb/Σt_s`、`median_point_kbytes_per_s`、逐点 `points_kbytes_per_s` 及相对误差。
+- 预测（`predict_ring_ms`）：`pred_ms = bytes_total / bytes_per_s × 1000 + compute_ms_total`；每请求取 bottleneck worker（`bytes_recv_total` 最大）。`sweep_bandwidth` 默认扫描 `[50, 100, 150, 200, 500, 1000, 10000, 100000]` kB/s，输出展开与紧凑（`observed/7`）两条曲线。
+- crossover（`crossover_bandwidth_kbytes_per_s`）：对 CP=1 prefill baseline（`cp1_trace.jsonl` 的 `formed→prefill_accepted`）解 `bytes/bw + compute == baseline`；`baseline <= compute` 返回 `null`（无有限解）；`bytes_total <= 0` fail-closed。
+- 边界：扫描曲线是实测点标定的线性解析模型，不是物理限速注入（dnctl/pfctl/tc 需 root）；样本仅 005 单次 ring run（4 请求 × 2 worker × 24 层，Qwen2-0.5B 几何），无多 run 重复/显著性检验；不把模型曲线写成实测结论；零 Rust 改动（GQA 紧凑 wire 仅为影响评估）。
