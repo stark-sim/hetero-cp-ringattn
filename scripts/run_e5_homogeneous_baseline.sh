@@ -6,7 +6,12 @@
 #                   + NPU archived) -> raw/e5_backend_audit.json (schema e5-audit-v0)
 #   PHASE=smoke     minimal inference smoke on restored ssh CUDA/HIP hosts; updates
 #                   the audit JSON (smoke_ok / blocked:smoke_failed, no retries)
-#   PHASE=all       audit -> smoke (S9-1 scope; single/homog/analyze added later)
+#   PHASE=single    strongest single-domain baseline (FR-902): white RTX 4090 first
+#                   (git pull + cargo build + coordinator + 1 worker CP=1, same 005
+#                   trace / driver / aggregate), fallback laptop RTX 4060 via the
+#                   005-era /tmp/hcp-m0.3-src snapshot worker + local Mac coordinator
+#                   -> raw/e5_single_* or raw/e5_single_blocked.json
+#   PHASE=all       audit -> smoke (single/homog/analyze wired in later tasks)
 #
 # Host matrix mirrors harness/infra.yaml (no secrets; ssh BatchMode).
 # Raw outputs go to reports/009-e5-homogeneous-baseline/raw/ (git-ignored); the
@@ -18,6 +23,8 @@
 #   * restored = reachable + device + Qwen2-0.5B model + release binary; a100-4x
 #     only carries a 7B model -> blocked:model_mismatch (never used as E5 perf).
 #   * NPU has no host -> archived only (archived report paths listed, not E5 data).
+#   * single-domain white path syncs source only via the git remote (origin main);
+#     the laptop fallback runs the 005-era snapshot binary unmodified.
 
 set -euo pipefail
 
@@ -371,6 +378,640 @@ print("wrote %s" % PATH)
 PY
 }
 
+# ---------------------------------------------------------------------------
+# S9-2 FR-902: strongest single-domain baseline (white RTX 4090 preferred,
+# laptop RTX 4060 fallback). Same trace/model/precision as 005 E2 defaults.
+# ---------------------------------------------------------------------------
+
+export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+GEN_PROMPT="${GEN_PROMPT:-${REPO_ROOT}/rust/target/release/gen_prompt}"
+
+TRACE_SEED="${TRACE_SEED:-7}"
+NUM_REQUESTS="${NUM_REQUESTS:-4}"
+LONG_RATIO="${LONG_RATIO:-0.34}"
+SHORT_PROMPT_MIN="${SHORT_PROMPT_MIN:-32}"
+SHORT_PROMPT_MAX="${SHORT_PROMPT_MAX:-48}"
+LONG_PROMPT_MIN="${LONG_PROMPT_MIN:-96}"
+LONG_PROMPT_MAX="${LONG_PROMPT_MAX:-128}"
+SHORT_OUTPUT_MIN="${SHORT_OUTPUT_MIN:-2}"
+SHORT_OUTPUT_MAX="${SHORT_OUTPUT_MAX:-2}"
+LONG_OUTPUT_MIN="${LONG_OUTPUT_MIN:-2}"
+LONG_OUTPUT_MAX="${LONG_OUTPUT_MAX:-2}"
+ARRIVAL_RATE_PER_S="${ARRIVAL_RATE_PER_S:-1.0}"
+START_MS="${START_MS:-0}"
+LONG_SLO_TTFT_MS="${LONG_SLO_TTFT_MS:-5000}"
+LONG_SLO_TPOT_MS="${LONG_SLO_TPOT_MS:-1000}"
+DRIVE_TIMEOUT_S="${DRIVE_TIMEOUT_S:-900}"
+DRIVE_MAX_WALL_S="${DRIVE_MAX_WALL_S:-1800}"
+RESERVE="${RESERVE:-${ACTIVATION_RESERVE_MB:-1536}}"
+E5_SINGLE_CANDIDATES="${E5_SINGLE_CANDIDATES:-white laptop}"
+MAC_ADDR="${MAC_ADDR:-100.121.35.138}"
+
+SINGLE_CLEANUP_SSH=""
+SINGLE_CLEANUP_RUN_DIR=""
+SINGLE_CLEANUP_LOCAL_PID=""
+SINGLE_CLEANUP_LAPTOP_SSH=""
+LAPTOP_COORD_PID=""
+
+shell_quote() {
+    printf "'"
+    printf "%s" "$1" | sed "s/'/'\\\\''/g"
+    printf "'"
+}
+
+remote_ssh() {
+    local target="$1" cmd="$2"
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 "${target}" "bash -lc $(shell_quote "${cmd}")"
+}
+
+fetch_remote_file() {
+    local target="$1" remote_path="$2" local_path="$3"
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "${target}" "cat $(shell_quote "${remote_path}")" > "${local_path}" 2>/dev/null || : > "${local_path}"
+}
+
+cleanup_single() {
+    if [ -n "${SINGLE_CLEANUP_LOCAL_PID}" ]; then
+        kill "${SINGLE_CLEANUP_LOCAL_PID}" 2>/dev/null || true
+        SINGLE_CLEANUP_LOCAL_PID=""
+    fi
+    if [ -n "${SINGLE_CLEANUP_SSH}" ] && [ -n "${SINGLE_CLEANUP_RUN_DIR}" ]; then
+        local kill_cmd="for f in ${SINGLE_CLEANUP_RUN_DIR}/coord.pid ${SINGLE_CLEANUP_RUN_DIR}/worker0.pid; do if [ -f \$f ]; then kill \$(cat \$f) 2>/dev/null || true; fi; done; true"
+        remote_ssh "${SINGLE_CLEANUP_SSH}" "${kill_cmd}" >/dev/null 2>&1 || true
+        SINGLE_CLEANUP_SSH=""
+        SINGLE_CLEANUP_RUN_DIR=""
+    fi
+    if [ -n "${SINGLE_CLEANUP_LAPTOP_SSH}" ]; then
+        remote_ssh "${SINGLE_CLEANUP_LAPTOP_SSH}" "if [ -f /tmp/e5_single_worker0.pid ]; then kill \$(cat /tmp/e5_single_worker0.pid) 2>/dev/null || true; fi; true" >/dev/null 2>&1 || true
+        SINGLE_CLEANUP_LAPTOP_SSH=""
+    fi
+}
+trap cleanup_single EXIT INT TERM
+
+ensure_e5_trace() {
+    echo "=== Generating deterministic mixed trace (seed=${TRACE_SEED}, n=${NUM_REQUESTS}, long_ratio=${LONG_RATIO}) ==="
+    rm -f "${RAW_DIR}/e5_trace.jsonl"
+    "${PYTHON_BIN}" -m experiments.bench.cli gen-trace \
+        --out "${RAW_DIR}/e5_trace.jsonl" \
+        --seed "${TRACE_SEED}" \
+        --num-requests "${NUM_REQUESTS}" \
+        --long-ratio "${LONG_RATIO}" \
+        --short-prompt-min "${SHORT_PROMPT_MIN}" \
+        --short-prompt-max "${SHORT_PROMPT_MAX}" \
+        --long-prompt-min "${LONG_PROMPT_MIN}" \
+        --long-prompt-max "${LONG_PROMPT_MAX}" \
+        --short-output-min "${SHORT_OUTPUT_MIN}" \
+        --short-output-max "${SHORT_OUTPUT_MAX}" \
+        --long-output-min "${LONG_OUTPUT_MIN}" \
+        --long-output-max "${LONG_OUTPUT_MAX}" \
+        --arrival-rate "${ARRIVAL_RATE_PER_S}" \
+        --start-ms "${START_MS}" \
+        --long-slo-ttft-ms "${LONG_SLO_TTFT_MS}" \
+        --long-slo-tpot-ms "${LONG_SLO_TPOT_MS}"
+}
+
+ensure_e5_prompts() {
+    local prompt_dir="${RAW_DIR}/prompts"
+    local tokenizer="${MODEL_DIR}/tokenizer.json"
+    mkdir -p "${prompt_dir}"
+    if [ ! -f "${tokenizer}" ]; then
+        echo "ERROR: tokenizer not found: ${tokenizer}" >&2
+        exit 1
+    fi
+    local n
+    local token_counts
+    token_counts="$("${PYTHON_BIN}" - "${RAW_DIR}/e5_trace.jsonl" <<'PY'
+import json
+import sys
+
+seen = set()
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    for line in fh:
+        line = line.strip()
+        if line:
+            seen.add(int(json.loads(line)["prompt_tokens"]))
+for n in sorted(seen):
+    print(n)
+PY
+)"
+    while IFS= read -r n; do
+        if [ -z "${n}" ]; then
+            continue
+        fi
+        local prompt_file="${prompt_dir}/prompt_${n}.txt"
+        if [ ! -f "${prompt_file}" ]; then
+            "${GEN_PROMPT}" "${tokenizer}" "${n}" "${prompt_file}" 2> "${RAW_DIR}/gen_prompt_${n}.log"
+        fi
+        if [ ! -s "${prompt_file}" ]; then
+            echo "ERROR: failed to generate prompt file: ${prompt_file}" >&2
+            exit 1
+        fi
+    done <<< "${token_counts}"
+}
+
+record_single_attempt() {
+    local host="$1" status="$2" reason="$3" detail="$4"
+    "${PYTHON_BIN}" - "${RAW_DIR}" "${host}" "${status}" "${reason}" "${detail}" <<'PY'
+import datetime
+import json
+import os
+import sys
+
+raw, host, status, reason, detail = sys.argv[1:6]
+path = os.path.join(raw, "e5_single_attempts.jsonl")
+row = {
+    "host": host,
+    "status": status,
+    "reason": reason,
+    "detail": detail,
+    "checked_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+}
+with open(path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+print("attempt[%s]: %s %s (%s)" % (host, status, reason, detail[:160]))
+PY
+}
+
+load_audit_host() {
+    # Print eval-able H_* assignments for audit host $2 from raw/e5_backend_audit.json $1.
+    "${PYTHON_BIN}" - "$1" "$2" <<'PY'
+import json
+import shlex
+import sys
+
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+name = sys.argv[2]
+for h in doc.get("hosts", []):
+    if h.get("name") != name:
+        continue
+    host = h.get("host", "")
+    addr = host.split("@", 1)[1] if "@" in host else host
+    vals = {
+        "H_STATUS": h.get("status", ""),
+        "H_BACKEND": h.get("backend", ""),
+        "H_SSH": host,
+        "H_ADDR": addr.split(":")[0],
+        "H_DEVICE": h.get("device", ""),
+        "H_MODEL": h.get("model_dir", ""),
+        "H_BINARY": h.get("binary", ""),
+        "H_GIT": h.get("git_head", ""),
+    }
+    for k, v in vals.items():
+        print("%s=%s" % (k, shlex.quote(v)))
+    sys.exit(0)
+sys.exit(3)
+PY
+}
+
+drive_single_trace() {
+    local base_url="$1"
+    rm -rf "${RAW_DIR}/e5_single_drive"
+    echo "=== Driving trace against ${base_url} (timeout=${DRIVE_TIMEOUT_S}s, max_wall=${DRIVE_MAX_WALL_S}s) ==="
+    local pipe_rc=0
+    ( "${PYTHON_BIN}" -m experiments.bench.cli drive \
+        --trace "${RAW_DIR}/e5_trace.jsonl" \
+        --base-url "${base_url}" \
+        --prompt-dir "${RAW_DIR}/prompts" \
+        --out-dir "${RAW_DIR}/e5_single_drive" \
+        --timeout-s "${DRIVE_TIMEOUT_S}" \
+        --max-wall-s "${DRIVE_MAX_WALL_S}" 2>&1 | tee "${RAW_DIR}/e5_single_drive.log" ) || pipe_rc=$?
+    curl -s --max-time 10 "${base_url}/metrics" > "${RAW_DIR}/e5_single_metrics.json" || true
+    curl -s --max-time 10 "${base_url}/workers" > "${RAW_DIR}/e5_single_workers.json" || true
+    return "${pipe_rc}"
+}
+
+finalize_single_result() {
+    # $1 name $2 host_ssh $3 backend $4 device $5 model_dir $6 git_head $7 service_mode $8 hardware_label
+    local name="$1"
+    echo "=== [single/${name}] runtime-events + aggregate ==="
+    local rc=0
+    "${PYTHON_BIN}" -m experiments.bench.cli runtime-events \
+        --trace "${RAW_DIR}/e5_trace.jsonl" \
+        --coord-trace "${RAW_DIR}/e5_single_coord_trace.jsonl" \
+        --map "${RAW_DIR}/e5_single_drive/request_map.jsonl" \
+        --out "${RAW_DIR}/e5_single_events.jsonl" 2>&1 | tee "${RAW_DIR}/e5_single_runtime_events.log" || rc=$?
+    if [ "${rc}" != 0 ]; then
+        record_single_attempt "${name}" "blocked" "runtime_events_failed" "runtime-events exit ${rc}"
+        return 1
+    fi
+    rc=0
+    ( "${PYTHON_BIN}" -m experiments.bench.cli aggregate \
+        --trace "${RAW_DIR}/e5_trace.jsonl" \
+        --events "${RAW_DIR}/e5_single_events.jsonl" \
+        --out-json "${RAW_DIR}/e5_single_bench_report.json" \
+        --out-md "${RAW_DIR}/e5_single_bench_report.md" \
+        --model qwen2-0.5b \
+        --hardware "$8" \
+        --data-source runtime:coordinator-trace \
+        --meta "arm=single" \
+        --meta "param.dispatch_mode=cp1" \
+        --meta "param.seed=${TRACE_SEED}" \
+        --meta "param.num_domains=1" \
+        --meta "param.reserve_mb=${RESERVE}" \
+        --meta "param.precision=bf16" \
+        --meta "host=${name}" \
+        --meta "device=$4" > "${RAW_DIR}/e5_single_aggregate.log" 2>&1 ) || rc=$?
+    if [ "${rc}" != 0 ]; then
+        record_single_attempt "${name}" "blocked" "aggregate_failed" "aggregate exit ${rc}"
+        return 1
+    fi
+    rc=0
+    E5_META_ROOT="${REPO_ROOT}" \
+    E5_META_TRACE_SEED="${TRACE_SEED}" \
+    E5_META_NUM_REQUESTS="${NUM_REQUESTS}" \
+    E5_META_LONG_RATIO="${LONG_RATIO}" \
+    E5_META_SHORT_PROMPT_MIN="${SHORT_PROMPT_MIN}" \
+    E5_META_SHORT_PROMPT_MAX="${SHORT_PROMPT_MAX}" \
+    E5_META_LONG_PROMPT_MIN="${LONG_PROMPT_MIN}" \
+    E5_META_LONG_PROMPT_MAX="${LONG_PROMPT_MAX}" \
+    E5_META_SHORT_OUTPUT_MIN="${SHORT_OUTPUT_MIN}" \
+    E5_META_SHORT_OUTPUT_MAX="${SHORT_OUTPUT_MAX}" \
+    E5_META_LONG_OUTPUT_MIN="${LONG_OUTPUT_MIN}" \
+    E5_META_LONG_OUTPUT_MAX="${LONG_OUTPUT_MAX}" \
+    E5_META_ARRIVAL_RATE="${ARRIVAL_RATE_PER_S}" \
+    E5_META_START_MS="${START_MS}" \
+    E5_META_LONG_SLO_TTFT_MS="${LONG_SLO_TTFT_MS}" \
+    E5_META_LONG_SLO_TPOT_MS="${LONG_SLO_TPOT_MS}" \
+    E5_META_RESERVE="${RESERVE}" \
+    E5_META_COORD_PORT="${COORD_PORT}" \
+    E5_META_W0_PORT="${W0_PORT}" \
+    E5_META_HTTP_PORT="${HTTP_PORT}" \
+    E5_META_MODEL_DIR="${MODEL_DIR}" \
+    "${PYTHON_BIN}" - "${RAW_DIR}" "${name}" "$2" "$3" "$4" "$5" "$6" "$7" "$8" <<'PY' || rc=$?
+# -*- coding: utf-8 -*-
+import datetime
+import hashlib
+import json
+import os
+import sys
+
+raw, name, host_ssh, backend, device, model_dir, git_head, service_mode, hardware_label = sys.argv[1:10]
+env = os.environ
+
+
+def _int(key, default=0):
+    try:
+        return int(env.get(key, default))
+    except ValueError:
+        return default
+
+
+def _float(key, default=0.0):
+    try:
+        return float(env.get(key, default))
+    except ValueError:
+        return default
+
+
+trace_path = os.path.join(raw, "e5_trace.jsonl")
+data = open(trace_path, "rb").read()
+trace_sha = hashlib.sha256(data).hexdigest()
+matches_005 = None
+ref005 = os.path.join(env.get("E5_META_ROOT", ""), "reports/005-e2-dispatch-comparison/raw/e2_trace.jsonl")
+if os.path.isfile(ref005):
+    matches_005 = hashlib.sha256(open(ref005, "rb").read()).hexdigest() == trace_sha
+
+report_path = os.path.join(raw, "e5_single_bench_report.json")
+diag = {}
+ok = False
+if os.path.isfile(report_path):
+    rep = json.load(open(report_path, encoding="utf-8"))
+    m = rep.get("metrics", {})
+    diag = {
+        "counts": m.get("counts", {}),
+        "throughput": m.get("throughput", {}),
+        "latency": m.get("latency", {}),
+        "window_ms": m.get("window_ms"),
+        "notes": m.get("notes", {}),
+    }
+    counts = m.get("counts", {})
+    ok = counts.get("total") == _int("E5_META_NUM_REQUESTS") and counts.get("finished", 0) >= 1
+
+meta = {
+    "schema": "e5-single-meta-v0",
+    "captured_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "host": name,
+    "host_ssh": host_ssh,
+    "backend": backend,
+    "device": device,
+    "hardware_label": hardware_label,
+    "model": "qwen2-0.5b",
+    "model_dir": model_dir,
+    "precision": "bf16 (weights loaded as bf16 via ModelWeights::from_dir keep_original_dtype=true; compute dtype bf16 per config torch_dtype)",
+    "git_head": git_head,
+    "service_mode": service_mode,
+    "num_domains": 1,
+    "dispatch_mode": "cp1",
+    "scheduling_policy": "fcfs",
+    "reserve_mb": _int("E5_META_RESERVE"),
+    "ports": {
+        "coord": _int("E5_META_COORD_PORT"),
+        "w0": _int("E5_META_W0_PORT"),
+        "http": _int("E5_META_HTTP_PORT"),
+    },
+    "trace": {
+        "path": "raw/e5_trace.jsonl",
+        "sha256": trace_sha,
+        "bytes": len(data),
+        "seed": _int("E5_META_TRACE_SEED"),
+        "num_requests": _int("E5_META_NUM_REQUESTS"),
+        "long_ratio": _float("E5_META_LONG_RATIO"),
+        "short_prompt_min": _int("E5_META_SHORT_PROMPT_MIN"),
+        "short_prompt_max": _int("E5_META_SHORT_PROMPT_MAX"),
+        "long_prompt_min": _int("E5_META_LONG_PROMPT_MIN"),
+        "long_prompt_max": _int("E5_META_LONG_PROMPT_MAX"),
+        "short_output_min": _int("E5_META_SHORT_OUTPUT_MIN"),
+        "short_output_max": _int("E5_META_SHORT_OUTPUT_MAX"),
+        "long_output_min": _int("E5_META_LONG_OUTPUT_MIN"),
+        "long_output_max": _int("E5_META_LONG_OUTPUT_MAX"),
+        "arrival_rate_per_s": _float("E5_META_ARRIVAL_RATE"),
+        "start_ms": _int("E5_META_START_MS"),
+        "long_slo_ttft_ms": _int("E5_META_LONG_SLO_TTFT_MS"),
+        "long_slo_tpot_ms": _int("E5_META_LONG_SLO_TPOT_MS"),
+        "matches_005_default_trace": matches_005,
+    },
+    "artifacts": {
+        "coord_trace": "raw/e5_single_coord_trace.jsonl",
+        "coordinator_log": "raw/e5_single_coordinator.log",
+        "worker0_log": "raw/e5_single_worker0.log",
+        "drive_dir": "raw/e5_single_drive",
+        "metrics": "raw/e5_single_metrics.json",
+        "workers": "raw/e5_single_workers.json",
+        "events": "raw/e5_single_events.jsonl",
+        "bench_report_json": "raw/e5_single_bench_report.json",
+        "bench_report_md": "raw/e5_single_bench_report.md",
+    },
+    "diag": diag,
+    "complete": bool(ok),
+}
+out = os.path.join(raw, "e5_single_meta.json")
+tmp = out + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(meta, fh, ensure_ascii=False, indent=2)
+    fh.write("\n")
+os.replace(tmp, out)
+print("wrote raw/e5_single_meta.json complete=%s goodput_per_s=%s" % (ok, diag.get("throughput", {}).get("goodput_per_s")))
+sys.exit(0 if ok else 1)
+PY
+    if [ "${rc}" != 0 ]; then
+        record_single_attempt "${name}" "blocked" "incomplete_result" "bench report counts.total != ${NUM_REQUESTS} or no finished request"
+        return 1
+    fi
+    return 0
+}
+
+stop_remote_single_service() {
+    local ssh_target="$1" run_dir="$2"
+    local kill_cmd="for f in ${run_dir}/coord.pid ${run_dir}/worker0.pid; do if [ -f \$f ]; then kill \$(cat \$f) 2>/dev/null || true; fi; done; sleep 2; for f in ${run_dir}/coord.pid ${run_dir}/worker0.pid; do if [ -f \$f ]; then kill -9 \$(cat \$f) 2>/dev/null || true; fi; done; true"
+    remote_ssh "${ssh_target}" "${kill_cmd}" >/dev/null 2>&1 || true
+    SINGLE_CLEANUP_SSH=""
+    SINGLE_CLEANUP_RUN_DIR=""
+}
+
+try_single_remote_service() {
+    local name="$1"
+    local H_STATUS="" H_BACKEND="" H_SSH="" H_ADDR="" H_DEVICE="" H_MODEL="" H_BINARY="" H_GIT=""
+    local assign=""
+    if ! assign="$(load_audit_host "${RAW_DIR}/e5_backend_audit.json" "${name}")"; then
+        record_single_attempt "${name}" "blocked" "not_in_audit" "host missing from raw/e5_backend_audit.json"
+        return 1
+    fi
+    eval "${assign}"
+    if [ "${H_STATUS}" != "restored" ]; then
+        record_single_attempt "${name}" "blocked" "${H_STATUS}" "audit status not restored"
+        return 1
+    fi
+    local repo="${H_BINARY%/rust/target/release/hcp-ringattn-rust}"
+
+    echo "=== [single/${name}] git sync ${H_SSH}:${repo} via origin main ==="
+    local sync_cmd="if ! git -C $(shell_quote "${repo}") diff --quiet || ! git -C $(shell_quote "${repo}") diff --cached --quiet; then echo DIRTY_TRACKED; exit 11; fi; git -C $(shell_quote "${repo}") fetch origin && git -C $(shell_quote "${repo}") checkout main && git -C $(shell_quote "${repo}") pull --ff-only origin main && git -C $(shell_quote "${repo}") rev-parse --short HEAD"
+    local sync_rc=0 sync_out=""
+    sync_out="$(remote_ssh "${H_SSH}" "${sync_cmd}" 2>&1)" || sync_rc=$?
+    if [ "${sync_rc}" != 0 ]; then
+        record_single_attempt "${name}" "blocked" "git_sync_failed" "exit ${sync_rc}: $(echo "${sync_out}" | tr '\n' ' ' | tail -c 200)"
+        return 1
+    fi
+    local git_after=""
+    git_after="$(echo "${sync_out}" | tail -1)"
+    echo "  git head after sync: ${git_after}"
+
+    echo "=== [single/${name}] cargo build --release --features tch-backend ==="
+    local build_cmd="export LIBTORCH=\${LIBTORCH:-/home/stark/libtorch}; export LD_LIBRARY_PATH=\${LIBTORCH}/lib:\${LD_LIBRARY_PATH:-}; export PATH=\$HOME/.cargo/bin:\$PATH; cd $(shell_quote "${repo}/rust") && timeout 1500 cargo build --release --features tch-backend"
+    local build_rc=0
+    remote_ssh "${H_SSH}" "${build_cmd}" > "${RAW_DIR}/e5_single_build_${name}.log" 2>&1 || build_rc=$?
+    if [ "${build_rc}" != 0 ]; then
+        record_single_attempt "${name}" "blocked" "build_failed" "cargo build exit ${build_rc}; see raw/e5_single_build_${name}.log"
+        tail -5 "${RAW_DIR}/e5_single_build_${name}.log" >&2 || true
+        return 1
+    fi
+    echo "  build ok (log: raw/e5_single_build_${name}.log)"
+
+    local run_dir="/tmp/e5_single_${name}"
+    local remote_trace="${run_dir}/coord_trace.jsonl"
+    local coord_log_remote="${run_dir}/coordinator.log"
+    local worker_log_remote="${run_dir}/worker0.log"
+    echo "=== [single/${name}] launching coordinator + worker (num-domains 1, cp1, fcfs, reserve=${RESERVE}) ==="
+    local start_cmd="set -e; rm -rf ${run_dir}; mkdir -p ${run_dir}; cd $(shell_quote "${repo}"); export HCP_TCH_DEVICE=cuda:0; export LD_LIBRARY_PATH=/home/stark/libtorch/lib:\${LD_LIBRARY_PATH:-}; nohup ./rust/target/release/hcp-ringattn-rust --distributed-role coordinator --model-dir $(shell_quote "${H_MODEL}") --num-domains 1 --listen-addr 127.0.0.1:${COORD_PORT} --http-addr 0.0.0.0:${HTTP_PORT} --activation-reserve-mb ${RESERVE} --trace-jsonl ${remote_trace} --dispatch-mode cp1 --scheduling-policy fcfs > ${coord_log_remote} 2>&1 < /dev/null & echo \$! > ${run_dir}/coord.pid; sleep 1; nohup ./rust/target/release/hcp-ringattn-rust --distributed-role worker --domain-id 0 --model-dir $(shell_quote "${H_MODEL}") --listen-addr 127.0.0.1:${W0_PORT} --next-peer-addr 127.0.0.1:${W0_PORT} --coordinator-addr 127.0.0.1:${COORD_PORT} --num-domains 1 > ${worker_log_remote} 2>&1 < /dev/null & echo \$! > ${run_dir}/worker0.pid; sleep 2; cat ${run_dir}/coord.pid ${run_dir}/worker0.pid"
+    local start_rc=0 start_out=""
+    start_out="$(remote_ssh "${H_SSH}" "${start_cmd}" 2>&1)" || start_rc=$?
+    if [ "${start_rc}" != 0 ]; then
+        record_single_attempt "${name}" "blocked" "start_failed" "exit ${start_rc}: $(echo "${start_out}" | tr '\n' ' ' | tail -c 200)"
+        return 1
+    fi
+    SINGLE_CLEANUP_SSH="${H_SSH}"
+    SINGLE_CLEANUP_RUN_DIR="${run_dir}"
+
+    local base_url="http://${H_ADDR}:${HTTP_PORT}"
+    echo "=== [single/${name}] waiting for HTTP ${base_url}/health ==="
+    local ready=0
+    for _ in $(seq 1 150); do
+        if curl -s --max-time 3 "${base_url}/health" > "${RAW_DIR}/e5_single_health_before.json" 2>/dev/null; then
+            ready=1
+            break
+        fi
+        sleep 2
+    done
+    if [ "${ready}" != 1 ]; then
+        echo "ERROR: HTTP API not ready on ${name}" >&2
+        remote_ssh "${H_SSH}" "tail -20 ${coord_log_remote}; tail -20 ${worker_log_remote}; true" >&2 2>/dev/null || true
+        stop_remote_single_service "${H_SSH}" "${run_dir}"
+        record_single_attempt "${name}" "blocked" "service_not_ready" "health endpoint not reachable at ${base_url} within 300s"
+        return 1
+    fi
+    echo "  health: $(cat "${RAW_DIR}/e5_single_health_before.json")"
+    curl -s --max-time 10 "${base_url}/workers" > "${RAW_DIR}/e5_single_workers_before.json" || true
+
+    local drive_rc=0
+    drive_single_trace "${base_url}" || drive_rc=$?
+    stop_remote_single_service "${H_SSH}" "${run_dir}"
+    fetch_remote_file "${H_SSH}" "${remote_trace}" "${RAW_DIR}/e5_single_coord_trace.jsonl"
+    fetch_remote_file "${H_SSH}" "${coord_log_remote}" "${RAW_DIR}/e5_single_coordinator.log"
+    fetch_remote_file "${H_SSH}" "${worker_log_remote}" "${RAW_DIR}/e5_single_worker0.log"
+    if [ "${drive_rc}" != 0 ]; then
+        record_single_attempt "${name}" "blocked" "drive_failed" "drive exit ${drive_rc}; see raw/e5_single_drive.log"
+        return 1
+    fi
+    local hw_label="${name}-cuda:0 (${H_DEVICE})"
+    finalize_single_result "${name}" "${H_SSH}" "${H_BACKEND}" "${H_DEVICE}" "${H_MODEL}" "${git_after}" "remote-coordinator+worker" "${hw_label}"
+}
+
+stop_laptop_fallback_service() {
+    local ssh_target="$1"
+    if [ -n "${LAPTOP_COORD_PID}" ]; then
+        kill "${LAPTOP_COORD_PID}" 2>/dev/null || true
+        wait "${LAPTOP_COORD_PID}" 2>/dev/null || true
+        LAPTOP_COORD_PID=""
+    fi
+    if [ -n "${ssh_target}" ]; then
+        remote_ssh "${ssh_target}" "if [ -f /tmp/e5_single_worker0.pid ]; then kill \$(cat /tmp/e5_single_worker0.pid) 2>/dev/null || true; sleep 1; if [ -f /tmp/e5_single_worker0.pid ]; then kill -9 \$(cat /tmp/e5_single_worker0.pid) 2>/dev/null || true; fi; fi; true" >/dev/null 2>&1 || true
+    fi
+    SINGLE_CLEANUP_LAPTOP_SSH=""
+    SINGLE_CLEANUP_LOCAL_PID=""
+    sleep 1
+}
+
+try_single_laptop() {
+    local name="laptop"
+    local H_STATUS="" H_BACKEND="" H_SSH="" H_ADDR="" H_DEVICE="" H_MODEL="" H_BINARY="" H_GIT=""
+    local assign=""
+    if ! assign="$(load_audit_host "${RAW_DIR}/e5_backend_audit.json" "${name}")"; then
+        record_single_attempt "${name}" "blocked" "not_in_audit" "host missing from raw/e5_backend_audit.json"
+        return 1
+    fi
+    eval "${assign}"
+    if [ "${H_STATUS}" != "restored" ]; then
+        record_single_attempt "${name}" "blocked" "${H_STATUS}" "audit status not restored"
+        return 1
+    fi
+    local snap_repo="/tmp/hcp-m0.3-src"
+    local snap_bin="${snap_repo}/rust/target/release/hcp-ringattn-rust"
+    echo "=== [single/laptop] fallback: checking 005-era snapshot worker binary ${snap_bin} ==="
+    local snap_rc=0
+    remote_ssh "${H_SSH}" "test -x $(shell_quote "${snap_bin}")" >/dev/null 2>&1 || snap_rc=$?
+    if [ "${snap_rc}" != 0 ]; then
+        record_single_attempt "${name}" "blocked" "snapshot_binary_missing" "${snap_bin} not executable on laptop"
+        return 1
+    fi
+    echo "=== [single/laptop] launching local Mac coordinator (MPS, num-domains 1) + laptop worker (domain 0) ==="
+    rm -f "${RAW_DIR}/e5_single_coord_trace.jsonl" "${RAW_DIR}/e5_single_coordinator.log" "${RAW_DIR}/e5_single_worker0.log"
+    DYLD_LIBRARY_PATH="/Users/stark_sim/libtorch/lib:${DYLD_LIBRARY_PATH:-}" \
+    HCP_TCH_DEVICE=mps \
+    "${BINARY}" --distributed-role coordinator \
+        --model-dir "${MODEL_DIR}" \
+        --num-domains 1 \
+        --listen-addr "0.0.0.0:${COORD_PORT}" \
+        --http-addr "0.0.0.0:${HTTP_PORT}" \
+        --activation-reserve-mb "${RESERVE}" \
+        --trace-jsonl "${RAW_DIR}/e5_single_coord_trace.jsonl" \
+        --dispatch-mode cp1 --scheduling-policy fcfs \
+        > "${RAW_DIR}/e5_single_coordinator.log" 2>&1 &
+    LAPTOP_COORD_PID=$!
+    SINGLE_CLEANUP_LOCAL_PID="${LAPTOP_COORD_PID}"
+    sleep 2
+    # Single-domain worker self-rings (dial + accept on its own listen port,
+    # same as the white path's 127.0.0.1 next-peer) and only dials the Mac
+    # coordinator at ${MAC_ADDR}:${COORD_PORT}. Statements use ';' so that
+    # '&' backgrounds only the nohup worker, never the cd/export chain.
+    local worker_cmd="set -e; cd ${snap_repo}; export HCP_TCH_DEVICE=cuda:0; export LD_LIBRARY_PATH=/home/stark/libtorch/lib:\${LD_LIBRARY_PATH:-}; rm -f /tmp/e5_single_worker0.pid; nohup ./rust/target/release/hcp-ringattn-rust --distributed-role worker --domain-id 0 --model-dir $(shell_quote "${H_MODEL}") --listen-addr 0.0.0.0:${W0_PORT} --next-peer-addr 127.0.0.1:${W0_PORT} --coordinator-addr ${MAC_ADDR}:${COORD_PORT} --num-domains 1 > /tmp/e5_single_worker0.log 2>&1 < /dev/null & echo \$! > /tmp/e5_single_worker0.pid; sleep 1; cat /tmp/e5_single_worker0.pid"
+    local worker_rc=0 worker_pid=""
+    worker_pid="$(remote_ssh "${H_SSH}" "${worker_cmd}" 2>&1)" || worker_rc=$?
+    if [ "${worker_rc}" != 0 ]; then
+        stop_laptop_fallback_service ""
+        record_single_attempt "${name}" "blocked" "start_failed" "laptop worker exit ${worker_rc}: $(echo "${worker_pid}" | tr '\n' ' ' | tail -c 160)"
+        return 1
+    fi
+    SINGLE_CLEANUP_LAPTOP_SSH="${H_SSH}"
+    echo "  laptop worker pid: ${worker_pid}"
+
+    local base_url="http://127.0.0.1:${HTTP_PORT}"
+    echo "=== [single/laptop] waiting for HTTP ${base_url}/health ==="
+    local ready=0
+    for _ in $(seq 1 150); do
+        if curl -s --max-time 3 "${base_url}/health" > "${RAW_DIR}/e5_single_health_before.json" 2>/dev/null; then
+            ready=1
+            break
+        fi
+        sleep 2
+    done
+    if [ "${ready}" != 1 ]; then
+        echo "ERROR: HTTP API not ready on laptop fallback" >&2
+        stop_laptop_fallback_service "${H_SSH}"
+        record_single_attempt "${name}" "blocked" "service_not_ready" "health endpoint not reachable at ${base_url} within 300s"
+        return 1
+    fi
+    echo "  health: $(cat "${RAW_DIR}/e5_single_health_before.json")"
+    curl -s --max-time 10 "${base_url}/workers" > "${RAW_DIR}/e5_single_workers_before.json" || true
+
+    local drive_rc=0
+    drive_single_trace "${base_url}" || drive_rc=$?
+    stop_laptop_fallback_service "${H_SSH}"
+    fetch_remote_file "${H_SSH}" "/tmp/e5_single_worker0.log" "${RAW_DIR}/e5_single_worker0.log"
+    if [ "${drive_rc}" != 0 ]; then
+        record_single_attempt "${name}" "blocked" "drive_failed" "drive exit ${drive_rc}; see raw/e5_single_drive.log"
+        return 1
+    fi
+    local hw_label="laptop-cuda:0 (${H_DEVICE})"
+    finalize_single_result "${name}" "${H_SSH}" "cuda" "${H_DEVICE}" "${H_MODEL}" "snapshot:${snap_repo}" "local-mac-coordinator+laptop-worker" "${hw_label}"
+}
+
+run_single() {
+    echo "=== E5 single-domain baseline: strongest single GPU (FR-902) ==="
+    if [ ! -f "${RAW_DIR}/e5_backend_audit.json" ]; then
+        run_audit
+    fi
+    ensure_e5_trace
+    ensure_e5_prompts
+    rm -f "${RAW_DIR}/e5_single_attempts.jsonl" "${RAW_DIR}/e5_single_blocked.json"
+    local cand
+    for cand in ${E5_SINGLE_CANDIDATES}; do
+        case "${cand}" in
+            white)
+                if try_single_remote_service "white"; then
+                    echo "=== E5 single baseline OK on white (RTX 4090) ==="
+                    return 0
+                fi
+                ;;
+            laptop)
+                if try_single_laptop; then
+                    echo "=== E5 single baseline OK on laptop (RTX 4060, fallback) ==="
+                    return 0
+                fi
+                ;;
+            *)
+                record_single_attempt "${cand}" "blocked" "unknown_candidate" "not a supported single-host candidate"
+                ;;
+        esac
+    done
+    "${PYTHON_BIN}" - "${RAW_DIR}" <<'PY'
+# -*- coding: utf-8 -*-
+import datetime
+import json
+import os
+import sys
+
+raw = sys.argv[1]
+attempts = []
+path = os.path.join(raw, "e5_single_attempts.jsonl")
+if os.path.isfile(path):
+    with open(path, "r", encoding="utf-8") as fh:
+        attempts = [json.loads(line) for line in fh if line.strip()]
+doc = {
+    "schema": "e5-single-blocked-v0",
+    "checked_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "attempts": attempts,
+    "note": "no candidate produced a complete single-domain baseline; see attempts",
+}
+out = os.path.join(raw, "e5_single_blocked.json")
+tmp = out + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh, ensure_ascii=False, indent=2)
+    fh.write("\n")
+os.replace(tmp, out)
+print("wrote raw/e5_single_blocked.json attempts=%d" % len(attempts))
+PY
+    echo "=== E5 single baseline BLOCKED (see raw/e5_single_blocked.json) ==="
+    return 0
+}
+
 case "${PHASE}" in
     audit)
         run_audit
@@ -378,13 +1019,16 @@ case "${PHASE}" in
     smoke)
         run_smoke
         ;;
+    single)
+        run_single
+        ;;
     all)
         run_audit
         run_smoke
         ;;
     *)
-        echo "usage: PHASE=audit|smoke|all bash scripts/run_e5_homogeneous_baseline.sh" >&2
-        echo "  (single/homog/analyze phases are added in later tasks S9-2..S9-4)" >&2
+        echo "usage: PHASE=audit|smoke|single|all bash scripts/run_e5_homogeneous_baseline.sh" >&2
+        echo "  (homog/analyze phases are added in later tasks S9-3..S9-4)" >&2
         exit 2
         ;;
 esac
