@@ -5721,4 +5721,121 @@ mod tests {
             assert_eq!(kind, None);
         }
     }
+
+    #[test]
+    fn model_level_adaptive_dispatch_short_cp1_long_ring_oversize_reject() {
+        // 004 S4-5 model-level evidence (NOT a physical long-prompt run):
+        // M0.2 handshake-style raw capacities [8192, 6505] MiB with a
+        // 6000 MiB activation reserve -> tickets [2192, 505] MiB, Qwen2-0.5B
+        // geometry (24 layers, 2 kv heads, head_dim 64, bf16 -> 512 B per
+        // token per layer = 12288 B per token across all layers).
+        //
+        // Short prompts take CP=1 on the headroom-richest domain; a 200k
+        // prompt exceeds every single-domain headroom but the capacity-aware
+        // ring split fits both tickets; 250k exceeds the whole ring and is
+        // rejected. The physical 200k ring run is skipped because moving its
+        // KV over the measured 0.1-0.2 MB/s Tailscale relay would take hours.
+        let raw_capacity_mb = [8192u64, 6505];
+        let reserve_mb = 6000u64;
+        let tickets: Vec<u64> = raw_capacity_mb
+            .iter()
+            .map(|c| c - reserve_mb)
+            .collect();
+        assert_eq!(tickets, vec![2192, 505]);
+
+        let mut config = test_model_config();
+        config.hidden_size = 896;
+        config.num_layers = 24;
+        config.num_heads = 14;
+        config.num_kv_heads = Some(2);
+        config.intermediate_size = 4864;
+        config.vocab_size = 151936;
+        config.torch_dtype = Some("bfloat16".to_string());
+        config.max_position_embeddings = Some(32768);
+        let geom = KvGeometry {
+            num_kv_heads: config.num_kv_heads(),
+            head_dim: config.head_dim(),
+            element_size_bytes: config.kv_element_size_bytes(),
+        };
+        assert_eq!(geom.head_dim, 64);
+        assert_eq!(geom.bytes_per_token_per_layer().unwrap(), 512);
+
+        let empty = DomainOccupancy::for_domains(2);
+        let probe_for = |prompt_tokens: usize| {
+            let mut job = job_for_test(1);
+            job.max_tokens = 2;
+            let profile = RequestProfile::for_job(&job, prompt_tokens);
+            let entry = PendingJob { job, profile };
+            probe_pending_dispatch(
+                DispatchMode::Adaptive,
+                &entry,
+                &[0, 0],
+                &empty,
+                &config,
+                &tickets,
+                &raw_capacity_mb,
+                reserve_mb,
+                &None,
+                true,
+                0,
+                2,
+            )
+        };
+
+        // A 64-token prompt is CP=1 admissible on domain 0 (most headroom).
+        let (probe, kind) = probe_for(64);
+        assert_eq!(probe, PendingProbe::Admissible);
+        assert_eq!(kind, Some(DispatchDecision::Cp1 { domain: 0 }));
+
+        // A 200k prompt cannot fit any single domain (2.29 GiB > 2192 MiB)
+        // but the capacity-aware ring split fits both tickets.
+        let chunks = plan_chunk_sizes(200_000, &None, true, &tickets, 2).unwrap();
+        let reservation =
+            service_layer_capacities_sd(&tickets, 1, &chunks, 2, config.num_layers, &[])
+                .unwrap();
+        let ring_estimate = evaluate_demand(
+            &raw_capacity_mb,
+            &[0, 0],
+            &chunks,
+            &reservation,
+            geom,
+            reserve_mb,
+        )
+        .unwrap_or_else(|e| panic!("200k ring split should fit: {e}"));
+        assert!(evaluate_standalone_demand(
+            &raw_capacity_mb,
+            &[0, 0],
+            0,
+            200_000,
+            2,
+            config.num_layers,
+            &geom,
+            reserve_mb,
+        )
+        .is_err());
+        let (probe, kind) = probe_for(200_000);
+        assert_eq!(probe, PendingProbe::Admissible);
+        assert_eq!(kind, Some(DispatchDecision::Ring));
+
+        // A 250k prompt exceeds the whole ring: both paths reject with the
+        // ring's semantic `capacity:` reason.
+        let (probe, kind) = probe_for(250_000);
+        match probe {
+            PendingProbe::Reject(reason) => {
+                assert!(reason.starts_with("capacity: domain "), "reason={reason}");
+                assert!(reason.contains("required_kv_bytes="));
+                assert!(reason.contains("capacity_bytes="));
+            }
+            other => panic!("expected capacity reject, got {other:?}"),
+        }
+        assert_eq!(kind, None);
+
+        println!(
+            "[s4-5 model-level adaptive] raw={raw_capacity_mb:?} tickets={tickets:?} \
+             chunks_200k={chunks:?} p_kv={:?} d_kv={:?} total_kv={:?}",
+            ring_estimate.p_kv_bytes_per_domain,
+            ring_estimate.d_kv_bytes_per_domain,
+            ring_estimate.total_kv_bytes_per_domain,
+        );
+    }
 }

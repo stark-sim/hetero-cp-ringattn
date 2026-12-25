@@ -1,0 +1,77 @@
+# 004 cp1-dataplane / S4-5 — 两域 CP=1 冒烟 + adaptive/ring 对照 + G3 logits 记录复跑命令
+# 运行时间: 2026-12-25 15:13–15:17 (CST, 本地)
+# 代码基线: 58e2b32 (S4-4 graph evidence; 主仓实现 d2b63fc) + 运行前工作区 S4-5 改动
+#   (rust/src/distributed/coordinator.rs tests 新增 model_level_adaptive_dispatch_short_cp1_long_ring_oversize_reject,
+#    scripts/run_cp1_smoke.sh)；无生产控制面/数据面逻辑改动；
+#    release 二进制由 58e2b32 源码提前构建（测试新增在 cfg(test)，不进 release 二进制）。
+# 原始产物写入 reports/004-cp1-smoke/raw/ (已由 .gitignore 的 reports/**/raw/ 忽略)。
+
+## 0. 前置：两域环境
+#   Mac (coordinator + worker0, MPS): 100.121.35.138, 模型 /Users/stark_sim/models/qwen2-0.5b
+#   laptop (worker1, CUDA RTX 4060 Laptop 8GB): 100.96.154.1 (user stark), 模型 ~/models/Qwen2-0.5B
+#   非破坏快照 /tmp/hcp-m0.3-src：rust/target 软链共享既有 target；
+#     rust/.cargo/config.toml 已设 [env] LIBTORCH=/home/stark/libtorch, CARGO_NET_OFFLINE=true
+#   本次动态握手容量 (GET /workers):
+#     cp1 phase:      domain0 8192 MiB (MPS), domain1 6125 MiB (CUDA) -> tickets [2192, 125] MiB
+#     ring phase:     domain0 8192 MiB,        domain1 6107 MiB        -> tickets [2192, 107] MiB
+#     adaptive phase: domain0 8192 MiB,        domain1 6605 MiB        -> tickets [2192, 605] MiB
+#     g3 phase:       domain0 8192 MiB,        domain1 6145 MiB        -> tickets [2192, 145] MiB
+
+## 1. 同步 rust 源码到 laptop 快照并重建 release 二进制
+rsync -az --exclude target --exclude .git rust/ stark@100.96.154.1:/tmp/hcp-m0.3-src/rust/
+ssh stark@100.96.154.1 'bash -lc "cd /tmp/hcp-m0.3-src/rust && touch build.rs && cargo build --features tch-backend --release"'
+# 远程构建结果：Finished `release` profile ... in 12.95s (仅 3 个既有 warning)
+
+## 2. 本机 release 构建 (hcp-ringattn-rust + gen_prompt bin)
+cd /Users/stark_sim/workspace/hetero_projects/hetero-cp-ringattn/rust
+touch build.rs
+HCP_ENABLE_TORCH=1 LIBTORCH=/Users/stark_sim/libtorch \
+  DYLD_LIBRARY_PATH=/Users/stark_sim/libtorch/lib CARGO_NET_OFFLINE=true \
+  cargo build --features tch-backend --release
+# 本地构建结果：Finished `release` profile ... in 25.31s (仅 3 个既有 warning)
+
+## 3. S4-5 adaptive 长请求模型级证据 (单测, --nocapture 打印 200k ring 拆分与 KV 分解)
+cd /Users/stark_sim/workspace/hetero_projects/hetero-cp-ringattn/rust
+HCP_ENABLE_TORCH=1 LIBTORCH=/Users/stark_sim/libtorch \
+  DYLD_LIBRARY_PATH=/Users/stark_sim/libtorch/lib CARGO_NET_OFFLINE=true \
+  cargo test --lib \
+  distributed::coordinator::tests::model_level_adaptive_dispatch_short_cp1_long_ring_oversize_reject \
+  -- --nocapture
+# 结果：1 passed；输出 raw=[8192, 6505] tickets=[2192, 505] chunks_200k=[162551, 37449]
+#   p_kv=[1997426688, 460173312] d_kv=[19968, 4608] total_kv=[1997446656, 460177920]
+
+## 4. 两域冒烟 (CP=1 并发 + ring 对照 + adaptive + G3 logits)
+cd /Users/stark_sim/workspace/hetero_projects/hetero-cp-ringattn
+PHASE=all bash scripts/run_cp1_smoke.sh
+# 可拆分：PHASE=cp1 / ring / adaptive / g3
+# 关键默认 env (见脚本头部)：
+#   ACTIVATION_RESERVE_MB=6000, SHORT_A_TOKENS=64, SHORT_B_TOKENS=128,
+#   OVERCAP_TOKENS=200000, ADAPTIVE_OVERCAP_TOKENS=250000, MAX_NEW_TOKENS=3, G3_MAX_TOKENS=1
+# 每 phase coordinator 关键参数：
+#   cp1:      --dispatch-mode cp1      --scheduling-policy fcfs --activation-reserve-mb 6000 --trace-jsonl raw/cp1_trace.jsonl (端口 29610/29611/29612/18180)
+#   ring:     --dispatch-mode ring     --scheduling-policy fcfs --activation-reserve-mb 6000 --trace-jsonl raw/ring_trace.jsonl (29620-29622/18181)
+#   adaptive: --dispatch-mode adaptive --scheduling-policy fcfs --capacity-aware --activation-reserve-mb 6000 --trace-jsonl raw/adaptive_trace.jsonl (29630-29632/18182)
+#   g3:       --dispatch-mode cp1      --scheduling-policy fcfs --export-logits-dir raw/g3_export --trace-jsonl raw/g3_trace.jsonl (29640-29642/18183)
+# G3 golden (单机 Mac MPS, 1 domain, max_tokens=1 只导出 prefill logits)：
+#   HCP_TCH_DEVICE=mps hcp-ringattn-rust --infer-model-dir /Users/stark_sim/models/qwen2-0.5b \
+#     --infer-prompt-file raw/g3_prompt.txt --infer-max-tokens 1 \
+#     --infer-temperature 0.0 --infer-top-p 1.0 --infer-num-domains 1 \
+#     --export-logits raw/g3_golden
+
+## 5. G3 logits 比较 (脚本内自动完成包装 + 比较)
+#   raw/g3_golden/logits.bin (header vocab,chunks=1) chunk0 -> raw/g3_golden_cmp/logits_1.bin
+#   raw/g3_export/request_1/prefill_last_logits.f32le (607744 B, vocab=151936)
+#     -> raw/g3_cp1_cmp/logits_1.bin (header vocab,chunks=1)
+RAW=reports/004-cp1-smoke/raw
+python3 scripts/compare_logits_dir.py "$RAW/g3_golden_cmp" "$RAW/g3_cp1_cmp" --json > "$RAW/g3_compare.json"
+python3 scripts/compare_logits_dir.py "$RAW/g3_golden_cmp" "$RAW/g3_cp1_cmp" > "$RAW/g3_compare.txt"
+
+## 6. Rust 验证 (S4-5 提交前)
+cd /Users/stark_sim/workspace/hetero_projects/hetero-cp-ringattn/rust
+HCP_ENABLE_TORCH=1 LIBTORCH=/Users/stark_sim/libtorch \
+  DYLD_LIBRARY_PATH=/Users/stark_sim/libtorch/lib CARGO_NET_OFFLINE=true cargo test --lib
+# 结果：261 passed; 0 failed; 5 ignored
+HCP_ENABLE_TORCH=1 LIBTORCH=/Users/stark_sim/libtorch \
+  DYLD_LIBRARY_PATH=/Users/stark_sim/libtorch/lib CARGO_NET_OFFLINE=true \
+  cargo check --lib --message-format short
+# 结果：仅 3 个既有 warning

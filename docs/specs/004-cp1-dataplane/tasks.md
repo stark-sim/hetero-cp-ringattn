@@ -12,7 +12,7 @@
   - DoD：模式解析/域占用互斥/cp1 拒绝/adaptive 回退 ring/账本向量/完成释放域/trace hop 单测全绿；`cargo check --lib` 仅既有 3 warning；`cargo test --lib` 全绿（ring 路径不回归）。
 - [x] **S4-4 多域 CP=1 并发（FR-404）**：同轮多域选择/预扣/回滚（`plan_cp1_batch` 纯函数）+ `prepare/finish` 批量 `StandalonePrefill`（send-all-then-collect）+ `decode_iteration` CP=1 批量 `StandaloneDecode`（send-all-then-collect），单请求失败隔离。
   - DoD：批量选择/预扣/回滚/互斥纯单测全绿；`cargo test --lib` 全绿；既有 ring 测试不回归。
-- [ ] **S4-5 两域冒烟与 G3 记录（FR-405）**：`scripts/run_cp1_smoke.sh`（cp1 / adaptive / ring 对照 / g3 + logits 对比）；产出 `reports/004-cp1-smoke/{cmd.txt,summary.md}`。
+- [x] **S4-5 两域冒烟与 G3 记录（FR-405）**：`scripts/run_cp1_smoke.sh`（cp1 / adaptive / ring 对照 / g3 + logits 对比）；产出 `reports/004-cp1-smoke/{cmd.txt,summary.md}`。
   - DoD：`summary.md` 含 commit/命令/实测结果/诚实边界；确认 CP=1 请求无 ring KV 传输日志/字节；并发墙钟证据或诚实说明；G3 argmax/max diff/margin 记录（非 bitwise gate）。
 - [ ] **S4-Z 收尾**：更新 `docs/specs/000-thesis-program/{plan,tasks}.md` M1.3 注记/相关里程碑、`docs/specs/README.md`（004 状态 closed）；spec 004 标 closed；子图 + 根图 graph-memory evidence。
 
