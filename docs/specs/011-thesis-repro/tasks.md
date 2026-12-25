@@ -6,7 +6,7 @@
 
 - [x] **S11-open 规格开启**：`docs/specs/011-thesis-repro/{spec,plan,tasks}.md` + `docs/specs/README.md` 规格行 + 000 `tasks.md` M4 注记 + 子图 task/decision/evidence（动机剖析六问）。
   - DoD：spec/plan/tasks 落盘且互相一致；README 加 011 active 行；000 M4 注记 011；子图 task 节点（DEPENDS_ON 007/010）、decision（PART_OF + preference GOVERNS）、evidence（SUPPORTS）；主仓 commit + 子图 graph commit 均 push。
-- [ ] **S11-1 论文大纲与主张台账（FR-1101 / FR-1102）**：`docs/thesis/outline.md`（题名、摘要要点、8 章 + 附录骨架、每章要点/素材/字数预算、验收项 → 章节映射 5/5）+ `docs/thesis/claims.md`（C-01… 主张台账：报告路径 / commit / 关键数字 / data_source / 诚实边界；000 spec §5 验收映射 5/5）。
+- [x] **S11-1 论文大纲与主张台账（FR-1101 / FR-1102）**：`docs/thesis/outline.md`（题名、摘要要点、8 章 + 附录骨架、每章要点/素材/字数预算、验收项 → 章节映射 5/5）+ `docs/thesis/claims.md`（C-01… 主张台账：报告路径 / commit / 关键数字 / data_source / 诚实边界；000 spec §5 验收映射 5/5）。
   - DoD：outline 章节清单与 plan §1 一致；claims 覆盖 E1–E7 与 5 条验收项，每条引用已入库报告 + 可解析短 commit + 数字逐字可核；不新造数字。
 - [ ] **S11-2 论文章节初稿（上）：摘要 + 第 1–4 章（FR-1103）**：`docs/thesis/chapters/{00-abstract,01-introduction,02-related-work,03-hcp-model,04-scheduling-design}.md`。
   - DoD：5 个文件落盘、非空；第 1–4 章按 outline 要点展开；数字引用与 claims 一致；文献用占位「作者（年），待补引用」；引用报告路径全部存在。
