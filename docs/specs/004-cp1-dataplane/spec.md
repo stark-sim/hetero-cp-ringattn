@@ -1,6 +1,6 @@
 # 004 cp1-dataplane — 多域 ring 上的每请求 CP=1 单域数据面
 
-状态：active（2026-12-25 开启）
+状态：closed（2026-12-25 完成；S4-Z 汇总见 tasks.md，图记忆 evidence-cp1-dataplane-s4-5-20261225 / evidence-cp1-dataplane-s4-z-20261225）
 来源：`docs/specs/000-thesis-program/tasks.md` M1.3 注记 + 003 spec §4 非目标（「多域 ring 上每请求 CP=1 单域独立执行」拆到 004）；000 FR-2（请求级并行）、FR-3（弹性 CP 组）、E2/E3 对照臂依赖。
 目的：让多域部署的 worker 能以「单域整序列本地 attention」方式执行一个完整请求（prefill + decode），不经过 KV ring 传输；coordinator 把普通请求按 CP=1 派发到单个域，并支持同轮多域并发与 adaptive 回退 ring；既有 ring 路径语义不变。
 

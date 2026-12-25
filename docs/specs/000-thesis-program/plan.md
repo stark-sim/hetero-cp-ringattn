@@ -41,7 +41,7 @@
 ## 3. 里程碑与实验矩阵
 
 - **M0 可信基座**：`001-g0-fail-closed` 完成；bench harness（工作负载生成器、统一 metrics、日志格式）落地。
-- **M1 调度器 v1**：资源注册、准入、请求池 CP=1、弹性 CP 组生命周期；两域（Mac MPS + laptop 4060）跑通；G1/G2 实验。（003 承接控制面；每请求 CP=1 单域数据面拆到 004，见 `003-scheduler-v1/plan.md` §4。）（2026-12-25 完成：M1.1–M1.4 由 003 交付控制面与两域记录 `reports/003-scheduler-v1-smoke/`；G2 为模型级证据，CP=1 单域数据面与 M1.3 数据面部分待 004。）
+- **M1 调度器 v1**：资源注册、准入、请求池 CP=1、弹性 CP 组生命周期；两域（Mac MPS + laptop 4060）跑通；G1/G2 实验。（003 承接控制面；每请求 CP=1 单域数据面拆到 004，见 `003-scheduler-v1/plan.md` §4。）（2026-12-25 完成：M1.1–M1.4 由 003 交付控制面与两域记录 `reports/003-scheduler-v1-smoke/`；G2 为模型级证据；004 交付每请求 CP=1 单域数据面、域互斥与多域并发，两域冒烟 + G3 logits 记录 `reports/004-cp1-smoke/`（adaptive 长请求 ring 回退为模型级证据）。）
 - **M2 对照与边界**：策略对比、开销分解、带宽敏感、容量边界、同构基线、仿真器 sweep；尽量恢复更多后端做外部效度。
 - **M3 RL 扩展**：解耦 rollout/learner 调度 + adapter 版本/租约 + staleness；0.5B/1.5B LoRA 小规模 RL 三组对照。
 - **M4 论文与复现包**：写作、图表、脚本、SHA-256 清单。

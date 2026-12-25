@@ -38,4 +38,4 @@ docs/specs/<NNN>-<feature>/
 | 001 | g0-fail-closed | closed | 000 |
 | 002 | bench-harness-v0 | closed | 000, 001 |
 | 003 | scheduler-v1 | closed | 000, 001, 002 |
-| 004 | cp1-dataplane | active | 000, 003 |
+| 004 | cp1-dataplane | closed | 000, 003 |
