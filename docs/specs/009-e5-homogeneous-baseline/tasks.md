@@ -14,8 +14,15 @@
   - DoD：`PHASE=homog` exit 0；blocked JSON 或实测 raw 二者其一；不重试刷结果、不上 7B 当 E5 性能。
 - [x] **S9-4 报告与文档（FR-904）**：`PHASE=analyze` 生成 `reports/009-e5-homogeneous-baseline/{cmd.txt,summary.md}`（5 节）；`docs/METRICS.md` §11；000 `tasks.md` M2.4 注记 009。
   - DoD：`SKIP_*=1 PHASE=analyze` exit 0；报告 5 节数值与 raw 可核对、报告相对路径、诚实边界（同负载/同模型/同精度约束、硬件差异非因果）；METRICS §11 写入；unittest ≥166 不回归；零 Rust 改动。
-- [ ] **S9-Z 收尾**：000 `tasks.md` M2.4 勾选/注记、`plan.md` M2 注记、`docs/specs/README.md`（009 closed）、spec 009 标 closed、tasks 汇总表、子图 + 根图 graph-memory evidence。
+- [x] **S9-Z 收尾**：000 `tasks.md` M2.4 勾选/注记、`plan.md` M2 注记、`docs/specs/README.md`（009 closed）、spec 009 标 closed、tasks 汇总表、子图 + 根图 graph-memory evidence。（2026-12-25 完成）
 
 ## 汇总（完成后填）
 
-（S9-Z 完成后填写各 FR 提交、验证命令与结果）
+| 任务 | Commit（主仓 / graph） | 验证命令 | 结果 |
+|---|---|---|---|
+| S9-open | `05e53a4` / `cd1decb` | spec/plan/tasks 落盘；README 009 active；000 M2.4 注记 | OK |
+| S9-1（FR-901） | `31c0786` / `c144473` | `bash -n scripts/run_e5_homogeneous_baseline.sh`；`PHASE=audit`；`PHASE=smoke` | exit 0；3/4 后端 restored（mps local-mac、cuda white 4090 / laptop 4060、hip pearl gfx1200；smoke 4439 / 3908 / 6963 ms ok）；npu archived（36 条归档引用）；sd-1/sd-2 blocked:ssh_timeout、a100-4x blocked:ssh_auth+7B |
+| S9-2（FR-902） | `2d068d6` / `0a53af7` | `PHASE=single`（white 4090 git sync `c144473` + cargo build + coordinator+1 worker CP=1 + drive 同 trace） | goodput 1.9259/s、TTFT p50 24.50 / p99 186.14 ms、TPOT p50 13.00 / p99 20.76 ms、4/4 finished slo_met 4、window 2077 ms、capacity 22406/20870 MiB；trace sha 61c6a6cc matches_005=True；laptop 回退路径修 2 bug 后开发期实测 0.4798/s（正式 raw 仅 white） |
+| S9-3（FR-903） | `16621ba` / `797a108` | `PHASE=homog` | exit 0；raw/e5_homog_blocked.json 3 条（sd-1 ssh_timeout、sd-2 ssh_timeout、a100-4x ssh_auth+model_0_5b=false）；归档 docs/A100_VALIDATION_REPORT.md；不重试 |
+| S9-4（FR-904） | `6ed481b` / `8d12ffc` | `SKIP_AUDIT=1 SKIP_SINGLE=1 SKIP_HOMOG=1 PHASE=analyze`；`bash -n`；`py_compile`；`unittest discover` | exit 0；reports/009-e5-homogeneous-baseline/{summary.md（5 节）,cmd.txt}；docs/METRICS.md §11；166 tests OK；零 Rust 改动 |
+| S9-Z | 本 commit / 见 graph | 000 M2.4 勾选+注记、000 plan M2 注记、README 009 closed、spec 009 closed、汇总表、子图+根图 evidence | 009 closed |

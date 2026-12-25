@@ -1,6 +1,6 @@
 # 009 e5-homogeneous-baseline — E5 同构基线：后端可达性审计（3/4 后端）+ 最强单域/同构多卡同负载对照 + 归档证据边界
 
-状态：active（2026-12-25 开启）
+状态：closed（2026-12-25 开启并完成）
 来源：`docs/specs/000-thesis-program/tasks.md` M2.4（同构基线与外部效度 E5：尽力恢复 3/4 后端；否则标注归档证据边界）+ 000 plan 实验矩阵 E5 行（最强单域、同构多卡 TP 如可得，同负载对照）+ `docs/METRICS.md` §7 E5 行（与 E2 相同字段；`meta.hardware/model/params` 标注臂别；不可得时以归档证据边界说明）+ 005 E2 默认 trace / 口径（`reports/005-e2-dispatch-comparison/`）+ `harness/infra.yaml`（主机与路径清单）+ `docs/A100_VALIDATION_REPORT.md`（4×A100 同构 7B 归档）。
 
 ## 1. 问题
