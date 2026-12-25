@@ -1,6 +1,6 @@
 # 006 e4-overhead-bandwidth — E4 开销分解、GQA wire 膨胀与带宽敏感
 
-状态：active（2026-12-25 开启）
+状态：closed（2026-12-25 完成；S6-Z 汇总见 tasks.md，图记忆 evidence-e4-overhead-bandwidth-s6-4-20261225 / evidence-e4-overhead-bandwidth-s6-z-20261225）
 来源：`docs/specs/000-thesis-program/tasks.md` M2.2（E4：传输字节、阶段耗时、限速注入曲线；GQA wire 修正影响评估）+ 000 plan 实验矩阵 E4 行（GQA wire 膨胀修正前后、LAN vs 限速链路；传输字节、阶段耗时、CP 阈值曲线）+ 005 实跑侦察（ring worker 日志逐层记录 `received micro_block ... bytes` 与 `Phase 2 summary avg recv/compute`；coordinator trace 有 enqueued/formed/prefill_accepted/completed 四坐标）。
 
 ## 1. 问题

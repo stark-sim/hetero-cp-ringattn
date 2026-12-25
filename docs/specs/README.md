@@ -40,4 +40,4 @@ docs/specs/<NNN>-<feature>/
 | 003 | scheduler-v1 | closed | 000, 001, 002 |
 | 004 | cp1-dataplane | closed | 000, 003 |
 | 005 | e2-dispatch-comparison | closed | 000, 002, 003, 004 |
-| 006 | e4-overhead-bandwidth | active | 000, 002, 005 |
+| 006 | e4-overhead-bandwidth | closed | 000, 002, 005 |
