@@ -186,6 +186,11 @@ impl BatchScheduler {
         self.active.len() < self.max_batch_size
     }
 
+    /// 004 FR-404: active batch 还可接纳的新请求数（批量 CP=1 选域上限）。
+    pub fn remaining_capacity(&self) -> usize {
+        self.max_batch_size.saturating_sub(self.active.len())
+    }
+
     /// 尝试从 pending 队列中取出一个请求（如果 batch 未满）。
     pub fn try_dequeue_pending(&mut self) -> Option<InferenceJob> {
         if self.can_admit() {

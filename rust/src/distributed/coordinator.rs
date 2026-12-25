@@ -17,8 +17,8 @@ use crate::distributed::admission::{
     ActiveKvReservation, AdmissionError, KvGeometry, ReservationGuard,
 };
 use crate::distributed::dispatch::{
-    probe_job_dispatch, DispatchCandidate, DispatchDecision, DispatchMode, DispatchProbe,
-    DomainOccupancy,
+    plan_cp1_batch, probe_job_dispatch, Cp1BatchCandidate, DispatchCandidate, DispatchDecision,
+    DispatchMode, DispatchProbe, DomainOccupancy,
 };
 use crate::distributed::groups::GroupRegistry;
 use crate::distributed::policy::{
@@ -1400,46 +1400,37 @@ fn prefill_single_request_inner(
     })
 }
 
-/// 004 FR-403: prefill a single CP=1 standalone request on one domain.
-///
-/// Parallel to `prefill_single_request`, but the full prompt runs locally on
-/// `worker_streams[domain]` (no KV ring exchange, no `SyncGlobalSeqLen`) and
-/// the reservation only books bytes on that domain. On any error the wrapper
-/// sends `ReleaseRequest` to the owning domain only (other domains never saw
-/// the request).
-#[allow(clippy::too_many_arguments)]
-fn prefill_standalone_request(
+/// 004 FR-404: state of one CP=1 prefill whose `StandalonePrefill` command has
+/// been sent to its owning domain, awaiting `PrefillDone` in
+/// `finish_standalone_prefill`.
+struct PreparedStandalonePrefill {
     job: InferenceJob,
-    tokenizer: &tokenizers::Tokenizer,
-    config: &ModelConfig,
-    worker_streams: &mut [(quinn::SendStream, quinn::RecvStream)],
+    request_id: u64,
     domain: usize,
-    raw_worker_capacities: &[u64],
-    workspace_reserve_mb: u64,
-    kv_ledger: &mut ActiveKvReservation,
-    rt: &tokio::runtime::Runtime,
-    export_logits_dir: Option<&str>,
-) -> Result<ActiveRequest, String> {
-    let request_id = job.request_id;
-    let outcome = prefill_standalone_request_inner(
-        job,
-        tokenizer,
-        config,
-        worker_streams,
-        domain,
-        raw_worker_capacities,
-        workspace_reserve_mb,
-        kv_ledger,
-        rt,
-        export_logits_dir,
-    );
-    release_on_error(outcome, || {
-        release_request_on_domain(worker_streams, domain, request_id, rt)
-    })
+    prompt_ids: Vec<i64>,
+    prompt_tokens: usize,
 }
 
+/// Send the terminal error result for a standalone prefill whose job is still
+/// owned by the prefill path.
+fn send_prepare_error(tx: tokio::sync::oneshot::Sender<InferenceResult>, message: &str) {
+    let _ = tx.send(InferenceResult {
+        text: format!("[error: {message}]"),
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        finish_reason: Some("error".to_string()),
+    });
+}
+
+/// 004 FR-403/FR-404: prepare one CP=1 standalone prefill on `domain` —
+/// tokenize, run the single-domain KV byte admission, reserve only this
+/// domain's slice of the ledger, and send `StandalonePrefill`. Does not wait
+/// for `PrefillDone`, so callers can send every command first (send-all) and
+/// collect afterwards via `finish_standalone_prefill` (collect). On error the
+/// reservation is rolled back and the error result is sent to the job; the
+/// caller sends `ReleaseRequest` to the owning domain only.
 #[allow(clippy::too_many_arguments)]
-fn prefill_standalone_request_inner(
+fn prepare_standalone_prefill(
     job: InferenceJob,
     tokenizer: &tokenizers::Tokenizer,
     config: &ModelConfig,
@@ -1449,21 +1440,13 @@ fn prefill_standalone_request_inner(
     workspace_reserve_mb: u64,
     kv_ledger: &mut ActiveKvReservation,
     rt: &tokio::runtime::Runtime,
-    export_logits_dir: Option<&str>,
-) -> Result<ActiveRequest, String> {
-    let eos_token = config.eos_token_id();
-    let vocab_size = config.vocab_size;
+) -> Result<PreparedStandalonePrefill, String> {
     if domain >= worker_streams.len() {
         let message = format!(
             "standalone prefill domain {domain} out of range ({} domains)",
             worker_streams.len()
         );
-        let _ = job.tx.send(InferenceResult {
-            text: format!("[error: {message}]"),
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            finish_reason: Some("error".to_string()),
-        });
+        send_prepare_error(job.tx, &message);
         return Err(message);
     }
 
@@ -1472,12 +1455,7 @@ fn prefill_standalone_request_inner(
         Ok(encoding) => encoding,
         Err(e) => {
             let message = format!("encode failed: {e}");
-            let _ = job.tx.send(InferenceResult {
-                text: format!("[error: {message}]"),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                finish_reason: Some("error".to_string()),
-            });
+            send_prepare_error(job.tx, &message);
             return Err(message);
         }
     };
@@ -1485,12 +1463,7 @@ fn prefill_standalone_request_inner(
     let prompt_tokens = prompt_ids.len();
     if prompt_tokens == 0 {
         let message = "standalone CP=1 prefill requires a non-empty prompt".to_string();
-        let _ = job.tx.send(InferenceResult {
-            text: format!("[error: {message}]"),
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            finish_reason: Some("error".to_string()),
-        });
+        send_prepare_error(job.tx, &message);
         return Err(message);
     }
 
@@ -1502,12 +1475,7 @@ fn prefill_standalone_request_inner(
         Ok(caps) => caps,
         Err(error) => {
             let message = format!("standalone KV byte admission failed: {error}");
-            let _ = job.tx.send(InferenceResult {
-                text: format!("[error: {message}]"),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                finish_reason: Some("error".to_string()),
-            });
+            send_prepare_error(job.tx, &message);
             return Err(message);
         }
     };
@@ -1530,12 +1498,7 @@ fn prefill_standalone_request_inner(
         Ok(estimate) => estimate,
         Err(error) => {
             let message = format!("standalone KV byte admission failed: {error}");
-            let _ = job.tx.send(InferenceResult {
-                text: format!("[error: {message}]"),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                finish_reason: Some("error".to_string()),
-            });
+            send_prepare_error(job.tx, &message);
             return Err(message);
         }
     };
@@ -1546,15 +1509,11 @@ fn prefill_standalone_request_inner(
     let mut reserve_vec = vec![0u64; raw_worker_capacities.len()];
     reserve_vec[domain] = estimate.total_kv_bytes_per_domain[0];
     if let Err(error) = kv_ledger.try_reserve(job.request_id, &reserve_vec) {
-        let _ = job.tx.send(InferenceResult {
-            text: format!("[error: {error}]"),
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            finish_reason: Some("error".to_string()),
-        });
+        send_prepare_error(job.tx, &error);
         return Err(error);
     }
-    let mut reservation_guard = ReservationGuard::new(kv_ledger, job.request_id);
+    // From here on the reservation is live: every error path must release it.
+    let request_id = job.request_id;
     println!(
         "[coordinator] standalone request {} domain {} KV byte admission: p_kv={:?} d_kv={:?} workspace={:?} active={:?} total_kv={:?} bytes_per_token_per_layer={} status=accepted",
         job.request_id,
@@ -1569,32 +1528,53 @@ fn prefill_standalone_request_inner(
 
     let position_ids: Vec<i64> = (0..prompt_tokens as i64).collect();
     let cmd = WorkerCommand::StandalonePrefill {
-        request_id: job.request_id,
+        request_id,
         chunk: prompt_ids.clone(),
         seq_offset: 0,
         position_ids: Some(position_ids),
         layer_kv_capacities: Some(caps),
     };
     if let Err(e) = send_command_quic(&mut worker_streams[domain].0, &cmd, rt.handle()) {
+        kv_ledger.release(request_id);
         let message = format!("send StandalonePrefill failed: {e}");
-        let _ = job.tx.send(InferenceResult {
-            text: format!("[error: {message}]"),
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            finish_reason: Some("error".to_string()),
-        });
+        send_prepare_error(job.tx, &message);
         return Err(message);
     }
+    Ok(PreparedStandalonePrefill {
+        job,
+        request_id,
+        domain,
+        prompt_ids,
+        prompt_tokens,
+    })
+}
+
+/// 004 FR-403/FR-404: collect the `PrefillDone` for one prepared CP=1
+/// prefill, sample the first token, optionally export logits, and build the
+/// active request. On error the error result is sent to the job and the
+/// caller must release the ledger reservation and the worker state exactly
+/// once.
+fn finish_standalone_prefill(
+    prepared: PreparedStandalonePrefill,
+    config: &ModelConfig,
+    worker_streams: &mut [(quinn::SendStream, quinn::RecvStream)],
+    rt: &tokio::runtime::Runtime,
+    export_logits_dir: Option<&str>,
+) -> Result<ActiveRequest, String> {
+    let PreparedStandalonePrefill {
+        job,
+        request_id: _,
+        domain,
+        prompt_ids,
+        prompt_tokens,
+    } = prepared;
+    let eos_token = config.eos_token_id();
+    let vocab_size = config.vocab_size;
     let resp = match recv_response_quic(&mut worker_streams[domain].1, rt.handle()) {
         Ok(resp) => resp,
         Err(e) => {
             let message = format!("recv StandalonePrefillDone failed: {e}");
-            let _ = job.tx.send(InferenceResult {
-                text: format!("[error: {message}]"),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                finish_reason: Some("error".to_string()),
-            });
+            send_prepare_error(job.tx, &message);
             return Err(message);
         }
     };
@@ -1605,22 +1585,12 @@ fn prefill_standalone_request_inner(
         } => bytes,
         WorkerResponse::Error { message, .. } => {
             let message = format!("worker {domain} standalone prefill error: {message}");
-            let _ = job.tx.send(InferenceResult {
-                text: format!("[error: {message}]"),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                finish_reason: Some("error".to_string()),
-            });
+            send_prepare_error(job.tx, &message);
             return Err(message);
         }
         other => {
             let message = format!("unexpected response from worker {domain}: {other:?}");
-            let _ = job.tx.send(InferenceResult {
-                text: format!("[error: {message}]"),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                finish_reason: Some("error".to_string()),
-            });
+            send_prepare_error(job.tx, &message);
             return Err(message);
         }
     };
@@ -1635,24 +1605,14 @@ fn prefill_standalone_request_inner(
             vocab_size,
             logits_vec.len()
         );
-        let _ = job.tx.send(InferenceResult {
-            text: format!("[error: {message}]"),
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            finish_reason: Some("error".to_string()),
-        });
+        send_prepare_error(job.tx, &message);
         return Err(message);
     }
     let first_token = match sample_from_logits_vec(&logits_vec, job.temperature, job.top_p) {
         Ok(t) => t,
         Err(e) => {
             let message = format!("sample_token failed: {e}");
-            let _ = job.tx.send(InferenceResult {
-                text: format!("[error: {message}]"),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                finish_reason: Some("error".to_string()),
-            });
+            send_prepare_error(job.tx, &message);
             return Err(message);
         }
     };
@@ -1687,10 +1647,6 @@ fn prefill_standalone_request_inner(
     if Some(token) == eos_token {
         finish_reason = Some("stop".to_string());
     }
-
-    // Prefill succeeded and the request is entering the active set: keep the
-    // reservation. Drop of the guard then releases nothing.
-    reservation_guard.committed = true;
 
     Ok(ActiveRequest {
         request_id: job.request_id,
@@ -2415,6 +2371,18 @@ struct DecodeIterationOutcome {
     failed_cp1: Vec<(u64, String)>,
 }
 
+/// 004 FR-404: decode context snapshotted for one active request before the
+/// send-all / collect phases of one decode iteration.
+struct DecodeSnapshot {
+    request_id: u64,
+    token: i64,
+    position: i64,
+    token_offset: usize,
+    decode_horizon: usize,
+    starter_domain: usize,
+    execution: ExecutionMode,
+}
+
 /// Execute one decode iteration for all active requests in the scheduler,
 /// driving each request through the mainline self-driving decode ring
 /// (merged 2026-08-16). Every active ring request takes one StationaryDecode
@@ -2442,50 +2410,80 @@ fn decode_iteration(
 
     let mut completed = Vec::new();
     let mut failed_cp1: Vec<(u64, String)> = Vec::new();
+
+    // Snapshot every active request's decode context before sending commands.
+    let mut snapshots: Vec<DecodeSnapshot> = Vec::with_capacity(request_ids.len());
     for request_id in request_ids {
-        // Snapshot the per-request decode context before borrowing the stream.
-        let (token, position, token_offset, decode_horizon, starter_domain, execution) = {
-            let req = match scheduler.get_active_mut(request_id) {
-                Some(r) => r,
-                None => continue, // request may have already been removed
-            };
-            // generated_ids already contains the first sampled token, so the
-            // 0-based decode step offset is len - 1 (0 for the first fed token).
-            let token_offset = req.generated_ids.len().saturating_sub(1);
-            (
-                req.next_token,
-                req.next_position,
-                token_offset,
-                req.max_tokens,
-                req.next_starter,
-                req.execution,
-            )
+        let req = match scheduler.get_active_mut(request_id) {
+            Some(r) => r,
+            None => continue, // request may have already been removed
         };
+        // generated_ids already contains the first sampled token, so the
+        // 0-based decode step offset is len - 1 (0 for the first fed token).
+        let token_offset = req.generated_ids.len().saturating_sub(1);
+        snapshots.push(DecodeSnapshot {
+            request_id,
+            token: req.next_token,
+            position: req.next_position,
+            token_offset,
+            decode_horizon: req.max_tokens,
+            starter_domain: req.next_starter,
+            execution: req.execution,
+        });
+    }
+
+    // 004 FR-404: send-all phase. Every CP=1 request gets its
+    // `StandaloneDecode` before any response is collected, so CP=1 requests
+    // on different domains decode concurrently within one iteration. Send
+    // failures are isolated to the failing request. Ring requests take their
+    // StationaryDecode step in the collect loop below (single packet, N-1
+    // hops per layer), so their command order is unchanged.
+    let mut cp1_sent: Vec<bool> = vec![false; snapshots.len()];
+    for (index, snapshot) in snapshots.iter().enumerate() {
+        if let ExecutionMode::Cp1 { domain } = snapshot.execution {
+            let domain = domain as usize;
+            if domain >= domains {
+                failed_cp1.push((
+                    snapshot.request_id,
+                    format!("owning domain {domain} out of range ({domains} domains)"),
+                ));
+                continue;
+            }
+            let cmd = WorkerCommand::StandaloneDecode {
+                request_id: snapshot.request_id,
+                token: snapshot.token,
+            };
+            if let Err(e) = send_command_quic(&mut worker_streams[domain].0, &cmd, rt.handle()) {
+                failed_cp1.push((
+                    snapshot.request_id,
+                    format!("send StandaloneDecode failed: {e}"),
+                ));
+                continue;
+            }
+            cp1_sent[index] = true;
+        }
+    }
+
+    // Collect phase: CP=1 responses on their owning domains and ring steps
+    // in deterministic request_id order.
+    for (index, snapshot) in snapshots.iter().enumerate() {
+        let request_id = snapshot.request_id;
+        let token = snapshot.token;
+        let position = snapshot.position;
+        let token_offset = snapshot.token_offset;
+        let decode_horizon = snapshot.decode_horizon;
+        let starter_domain = snapshot.starter_domain;
+        let execution = snapshot.execution;
 
         let logits_vec = match execution {
             ExecutionMode::Cp1 { domain } => {
+                if !cp1_sent[index] {
+                    // The send already failed and is recorded in failed_cp1.
+                    continue;
+                }
                 // Single-domain standalone decode: no ring exchange. Errors
                 // are isolated to this request (S5).
                 let domain = domain as usize;
-                if domain >= worker_streams.len() {
-                    failed_cp1.push((
-                        request_id,
-                        format!(
-                            "owning domain {domain} out of range ({} domains)",
-                            worker_streams.len()
-                        ),
-                    ));
-                    continue;
-                }
-                let cmd = WorkerCommand::StandaloneDecode { request_id, token };
-                if let Err(e) = send_command_quic(&mut worker_streams[domain].0, &cmd, rt.handle())
-                {
-                    failed_cp1.push((
-                        request_id,
-                        format!("send StandaloneDecode failed: {e}"),
-                    ));
-                    continue;
-                }
                 let resp = match recv_response_quic(&mut worker_streams[domain].1, rt.handle()) {
                     Ok(resp) => resp,
                     Err(e) => {
@@ -3737,25 +3735,27 @@ pub fn run() {
         {
             let mut guard = worker_streams.lock().unwrap_or_else(|e| e.into_inner());
 
-            // 2a: Prefill one pending request if batch has room.
+            // 2a: Prefill pending requests if batch has room.
             // 003 FR-303: probe every pending entry against the capacity model
-            // and let the configured scheduling policy pick at most one
-            // admissible entry; statically-unadmittable entries are rejected
-            // immediately instead of blocking the queue.
+            // and let the configured scheduling policy pick; statically-
+            // unadmittable entries are rejected immediately instead of
+            // blocking the queue. 004 FR-404: under CP=1-capable modes the
+            // policy picks an ordered batch of CP=1 requests, one per free
+            // domain, prefilled send-all-then-collect so domains run
+            // concurrently; ring and CP=1 never mix within one round.
             if scheduler.can_admit() && !scheduler.pending_is_empty() {
                 let now_ms = trace_sink.elapsed_ms();
                 let ledger_used: Vec<u64> = kv_ledger.used_bytes().to_vec();
-                let pending_view: Vec<PendingView> = scheduler
-                    .pending_entries()
-                    .iter()
-                    .map(|entry| entry.profile.to_view(now_ms, false))
-                    .collect();
-                // 004 FR-403: dispatch kind recorded per pending index for the
-                // selected entry (ring mode has no decision table and always
-                // runs the legacy ring path).
-                let mut dispatch_kinds: Vec<Option<DispatchDecision>> = Vec::new();
-                let probes: Vec<PendingProbe> = if args.dispatch_mode == DispatchMode::Ring {
-                    scheduler
+                let mut ring_selected_entry: Option<PendingJob> = None;
+                let mut cp1_batch: Vec<(PendingJob, usize)> = Vec::new();
+                if args.dispatch_mode == DispatchMode::Ring {
+                    // Legacy ring path: the policy picks at most one entry.
+                    let pending_view: Vec<PendingView> = scheduler
+                        .pending_entries()
+                        .iter()
+                        .map(|entry| entry.profile.to_view(now_ms, false))
+                        .collect();
+                    let probes: Vec<PendingProbe> = scheduler
                         .pending_entries()
                         .iter()
                         .map(|entry| {
@@ -3785,24 +3785,97 @@ pub fn run() {
                                 }
                             }
                         })
-                        .collect()
+                        .collect();
+                    let plan = plan_pending_decisions(
+                        &pending_view,
+                        &probes,
+                        scheduler.active_is_empty(),
+                        scheduling_policy.as_ref(),
+                        now_ms,
+                    );
+                    let (selected, rejected_entries) = apply_pending_plan(&mut scheduler, &plan);
+                    for (entry, reason) in rejected_entries {
+                        reject_request(
+                            entry.job,
+                            reason,
+                            &mut groups,
+                            &mut trace_sink,
+                            &rejected_counter,
+                            &groups_rejected_counter,
+                            now_ms,
+                        );
+                    }
+                    ring_selected_entry = selected;
                 } else {
+                    // 004 FR-404: CP=1 / Adaptive multi-domain batch planning.
+                    // Reject reasons under non-ring modes are static (they do
+                    // not depend on the ledger or occupancy), so they are
+                    // collected once at the head of the pending queue.
                     let occupancy = domain_occupancy(&scheduler, raw_capacity_mb.len());
-                    scheduler
-                        .pending_entries()
-                        .iter()
-                        .map(|entry| {
-                            if entry.job.append {
-                                dispatch_kinds.push(None);
-                                return PendingProbe::Reject(
-                                    "keep_kv_requires_ring".to_string(),
-                                );
-                            }
-                            let (probe, kind) = probe_pending_dispatch(
-                                args.dispatch_mode,
-                                entry,
-                                &ledger_used,
-                                &occupancy,
+                    let ledger_budget = kv_ledger.budgets().to_vec();
+                    let mut reject_reasons: Vec<(usize, String)> = Vec::new();
+                    let mut candidates: Vec<Cp1BatchCandidate> = Vec::new();
+                    let mut candidate_pending_indices: Vec<usize> = Vec::new();
+                    let mut views: Vec<PendingView> = Vec::new();
+                    for (pending_index, entry) in scheduler.pending_entries().iter().enumerate() {
+                        if entry.job.append || entry.job.keep_kv {
+                            reject_reasons
+                                .push((pending_index, "keep_kv_requires_ring".to_string()));
+                            continue;
+                        }
+                        let (probe, _kind) = probe_pending_dispatch(
+                            args.dispatch_mode,
+                            entry,
+                            &ledger_used,
+                            &occupancy,
+                            &config,
+                            &worker_capacities,
+                            &raw_capacity_mb,
+                            args.activation_reserve_mb,
+                            &args.chunk_sizes,
+                            args.capacity_aware,
+                            args.session_continuation_tokens,
+                            args.num_domains,
+                        );
+                        if let PendingProbe::Reject(reason) = probe {
+                            reject_reasons.push((pending_index, reason));
+                            continue;
+                        }
+                        candidates.push(Cp1BatchCandidate {
+                            request_id: entry.job.request_id,
+                            prompt_tokens: entry.profile.prompt_tokens,
+                            max_tokens: entry.job.max_tokens,
+                            keep_kv: entry.job.keep_kv,
+                            append: entry.job.append,
+                        });
+                        candidate_pending_indices.push(pending_index);
+                        views.push(entry.profile.to_view(now_ms, false));
+                    }
+                    let geom = KvGeometry {
+                        num_kv_heads: config.num_kv_heads(),
+                        head_dim: config.head_dim(),
+                        element_size_bytes: config.kv_element_size_bytes(),
+                    };
+                    let service_idle = scheduler.active_is_empty();
+                    let mut ring_candidate: Option<usize> = None;
+                    let batch_plan = plan_cp1_batch(
+                        &candidates,
+                        args.dispatch_mode,
+                        &raw_capacity_mb,
+                        &ledger_budget,
+                        &ledger_used,
+                        &occupancy,
+                        config.num_layers,
+                        &geom,
+                        args.activation_reserve_mb,
+                        scheduler.remaining_capacity(),
+                        |candidate_index, active_ledger| {
+                            let pending_index = candidate_pending_indices[candidate_index];
+                            let entry = &scheduler.pending_entries()[pending_index];
+                            match probe_pending_admission(
+                                &entry.job,
+                                entry.profile.prompt_tokens,
+                                active_ledger,
                                 &config,
                                 &worker_capacities,
                                 &raw_capacity_mb,
@@ -3811,35 +3884,99 @@ pub fn run() {
                                 args.capacity_aware,
                                 args.session_continuation_tokens,
                                 args.num_domains,
+                            ) {
+                                PendingAdmission::Admissible => Ok(true),
+                                PendingAdmission::WaitForCapacity => Ok(false),
+                                PendingAdmission::Reject { reason } => Err(reason),
+                            }
+                        },
+                        |remaining, probes| {
+                            let view_entries: Vec<PendingView> =
+                                remaining.iter().map(|&ci| views[ci].clone()).collect();
+                            let pending_probes: Vec<PendingProbe> = probes
+                                .iter()
+                                .map(|probe| match probe {
+                                    DispatchProbe::Cp1Admissible { .. }
+                                    | DispatchProbe::RingAdmissible => PendingProbe::Admissible,
+                                    DispatchProbe::Cp1Wait | DispatchProbe::RingWait => {
+                                        PendingProbe::WaitForCapacity
+                                    }
+                                    DispatchProbe::Reject { reason } => {
+                                        PendingProbe::Reject(reason.clone())
+                                    }
+                                })
+                                .collect();
+                            let decision = plan_pending_decisions(
+                                &view_entries,
+                                &pending_probes,
+                                service_idle,
+                                scheduling_policy.as_ref(),
+                                now_ms,
                             );
-                            dispatch_kinds.push(kind);
-                            probe
-                        })
-                        .collect()
-                };
-                let plan = plan_pending_decisions(
-                    &pending_view,
-                    &probes,
-                    scheduler.active_is_empty(),
-                    scheduling_policy.as_ref(),
-                    now_ms,
-                );
-                let selected_dispatch = plan
-                    .selected
-                    .and_then(|index| dispatch_kinds.get(index).copied().flatten());
-                let (selected, rejected_entries) = apply_pending_plan(&mut scheduler, &plan);
-                for (entry, reason) in rejected_entries {
-                    reject_request(
-                        entry.job,
-                        reason,
-                        &mut groups,
-                        &mut trace_sink,
-                        &rejected_counter,
-                        &groups_rejected_counter,
-                        now_ms,
+                            let position = decision.selected?;
+                            let candidate_index = *remaining.get(position)?;
+                            match probes.get(position) {
+                                Some(DispatchProbe::Cp1Admissible { .. }) => {
+                                    Some(candidate_index)
+                                }
+                                Some(DispatchProbe::RingAdmissible) => {
+                                    // Adaptive ring fallback: remember the pick
+                                    // and stop the CP=1 batch (never mix).
+                                    ring_candidate = Some(candidate_index);
+                                    None
+                                }
+                                _ => None,
+                            }
+                        },
                     );
+
+                    // Remove rejected / selected entries from the pending queue
+                    // in descending index order so earlier indices stay valid.
+                    let mut removal_indices: Vec<usize> =
+                        reject_reasons.iter().map(|(index, _)| *index).collect();
+                    for selection in &batch_plan.selections {
+                        removal_indices.push(candidate_pending_indices[selection.index]);
+                    }
+                    if batch_plan.selections.is_empty() {
+                        if let Some(candidate_index) = ring_candidate {
+                            removal_indices.push(candidate_pending_indices[candidate_index]);
+                        }
+                    }
+                    removal_indices.sort_unstable();
+                    removal_indices.dedup();
+                    let mut removed: HashMap<usize, PendingJob> = HashMap::new();
+                    for index in removal_indices.into_iter().rev() {
+                        if let Some(entry) = scheduler.remove_pending(index) {
+                            removed.insert(index, entry);
+                        }
+                    }
+                    for (pending_index, reason) in reject_reasons {
+                        if let Some(entry) = removed.remove(&pending_index) {
+                            reject_request(
+                                entry.job,
+                                reason,
+                                &mut groups,
+                                &mut trace_sink,
+                                &rejected_counter,
+                                &groups_rejected_counter,
+                                now_ms,
+                            );
+                        }
+                    }
+                    for selection in &batch_plan.selections {
+                        let pending_index = candidate_pending_indices[selection.index];
+                        if let Some(entry) = removed.remove(&pending_index) {
+                            cp1_batch.push((entry, selection.domain));
+                        }
+                    }
+                    if batch_plan.selections.is_empty() {
+                        if let Some(candidate_index) = ring_candidate {
+                            let pending_index = candidate_pending_indices[candidate_index];
+                            ring_selected_entry = removed.remove(&pending_index);
+                        }
+                    }
                 }
-                if let Some(entry) = selected {
+                if let Some(entry) = ring_selected_entry {
                     let job = entry.job;
                     let job_request_id = job.request_id;
                     if job.append {
@@ -3930,94 +4067,6 @@ pub fn run() {
                                 &groups_rejected_counter,
                                 now_ms,
                             );
-                        }
-                    } else if let Some(DispatchDecision::Cp1 { domain }) = selected_dispatch {
-                        // 004 FR-403: single-domain CP=1 standalone prefill.
-                        // keep_kv was already rejected in the probe; keep the
-                        // fail-closed guard here as well.
-                        if job.keep_kv {
-                            reject_request(
-                                job,
-                                "keep_kv_requires_ring".to_string(),
-                                &mut groups,
-                                &mut trace_sink,
-                                &rejected_counter,
-                                &groups_rejected_counter,
-                                now_ms,
-                            );
-                        } else {
-                            let group_domain =
-                                group_domains.get(domain).copied().unwrap_or(domain as u64);
-                            if let Err(error) = groups
-                                .create(job_request_id, 1, vec![group_domain], now_ms)
-                                .and_then(|_| groups.begin_forming(job_request_id, now_ms))
-                            {
-                                // Fail closed: a group-record anomaly must never
-                                // let prefill run untracked.
-                                let reason = format!("group_formation_failed: {error}");
-                                reject_request(
-                                    job,
-                                    reason,
-                                    &mut groups,
-                                    &mut trace_sink,
-                                    &rejected_counter,
-                                    &groups_rejected_counter,
-                                    now_ms,
-                                );
-                            } else {
-                                match prefill_standalone_request(
-                                    job,
-                                    &tokenizer,
-                                    &config,
-                                    &mut guard,
-                                    domain,
-                                    &raw_capacity_mb,
-                                    args.activation_reserve_mb,
-                                    &mut kv_ledger,
-                                    &rt,
-                                    args.export_logits_dir.as_deref(),
-                                ) {
-                                    Ok(active_req) => {
-                                        active_counter.fetch_add(1, Ordering::SeqCst);
-                                        trace_sink.set_request_cp_degree(job_request_id, 1);
-                                        match groups.activate(job_request_id, now_ms) {
-                                            Ok(()) => {
-                                                groups_formed_counter
-                                                    .fetch_add(1, Ordering::SeqCst);
-                                                trace_sink.group_active(job_request_id, now_ms);
-                                            }
-                                            Err(error) => {
-                                                eprintln!(
-                                                    "[coordinator] request {job_request_id} group activate failed: {error}"
-                                                );
-                                            }
-                                        }
-                                        trace_sink.prefill_accepted(
-                                            active_req.request_id,
-                                            kv_ledger
-                                                .reserved_bytes(active_req.request_id)
-                                                .unwrap_or_default()
-                                                .to_vec(),
-                                            active_req.prompt_tokens,
-                                            active_req.max_tokens,
-                                        );
-                                        scheduler.add_active(active_req);
-                                    }
-                                    Err(e) => {
-                                        eprintln!("[coordinator] standalone prefill failed: {e}");
-                                        if let Err(error) =
-                                            groups.fail(job_request_id, e.clone(), now_ms)
-                                        {
-                                            eprintln!(
-                                                "[coordinator] request {job_request_id} group fail record failed: {error}"
-                                            );
-                                        }
-                                        trace_sink.group_failed(job_request_id);
-                                        trace_sink.fail(job_request_id, e);
-                                        // Error result already sent via job.tx in prefill_standalone_request
-                                    }
-                                }
-                            }
                         }
                     } else {
                         let keep_kv = job.keep_kv;
@@ -4118,6 +4167,118 @@ pub fn run() {
                                     trace_sink.fail(job_request_id, e);
                                     // Error result already sent via job.tx in prefill_single_request
                                 }
+                            }
+                        }
+                    }
+                }
+                if !cp1_batch.is_empty() {
+                    // 004 FR-404: send-all phase. Create the group record and
+                    // send every StandalonePrefill first so the selected
+                    // domains prefill concurrently; failures are isolated to
+                    // the failing request and never affect the other slots.
+                    let mut prepared_list: Vec<PreparedStandalonePrefill> = Vec::new();
+                    for (entry, domain) in cp1_batch {
+                        let job = entry.job;
+                        let job_request_id = job.request_id;
+                        let group_domain =
+                            group_domains.get(domain).copied().unwrap_or(domain as u64);
+                        if let Err(error) = groups
+                            .create(job_request_id, 1, vec![group_domain], now_ms)
+                            .and_then(|_| groups.begin_forming(job_request_id, now_ms))
+                        {
+                            // Fail closed: a group-record anomaly must never
+                            // let prefill run untracked.
+                            let reason = format!("group_formation_failed: {error}");
+                            reject_request(
+                                job,
+                                reason,
+                                &mut groups,
+                                &mut trace_sink,
+                                &rejected_counter,
+                                &groups_rejected_counter,
+                                now_ms,
+                            );
+                            continue;
+                        }
+                        match prepare_standalone_prefill(
+                            job,
+                            &tokenizer,
+                            &config,
+                            &mut guard,
+                            domain,
+                            &raw_capacity_mb,
+                            args.activation_reserve_mb,
+                            &mut kv_ledger,
+                            &rt,
+                        ) {
+                            Ok(prepared) => prepared_list.push(prepared),
+                            Err(e) => {
+                                eprintln!(
+                                    "[coordinator] standalone prefill prepare failed: {e}"
+                                );
+                                kv_ledger.release(job_request_id);
+                                release_request_on_domain(&mut guard, domain, job_request_id, &rt);
+                                if let Err(error) = groups.fail(job_request_id, e.clone(), now_ms) {
+                                    eprintln!(
+                                        "[coordinator] request {job_request_id} group fail record failed: {error}"
+                                    );
+                                }
+                                trace_sink.group_failed(job_request_id);
+                                trace_sink.fail(job_request_id, e);
+                                // Error result already sent via job.tx in
+                                // prepare_standalone_prefill.
+                            }
+                        }
+                    }
+                    // collect phase: wait for each PrefillDone and promote.
+                    for prepared in prepared_list {
+                        let job_request_id = prepared.request_id;
+                        let domain = prepared.domain;
+                        match finish_standalone_prefill(
+                            prepared,
+                            &config,
+                            &mut guard,
+                            &rt,
+                            args.export_logits_dir.as_deref(),
+                        ) {
+                            Ok(active_req) => {
+                                active_counter.fetch_add(1, Ordering::SeqCst);
+                                trace_sink.set_request_cp_degree(job_request_id, 1);
+                                match groups.activate(job_request_id, now_ms) {
+                                    Ok(()) => {
+                                        groups_formed_counter.fetch_add(1, Ordering::SeqCst);
+                                        trace_sink.group_active(job_request_id, now_ms);
+                                    }
+                                    Err(error) => {
+                                        eprintln!(
+                                            "[coordinator] request {job_request_id} group activate failed: {error}"
+                                        );
+                                    }
+                                }
+                                trace_sink.prefill_accepted(
+                                    active_req.request_id,
+                                    kv_ledger
+                                        .reserved_bytes(active_req.request_id)
+                                        .unwrap_or_default()
+                                        .to_vec(),
+                                    active_req.prompt_tokens,
+                                    active_req.max_tokens,
+                                );
+                                scheduler.add_active(active_req);
+                            }
+                            Err(e) => {
+                                eprintln!("[coordinator] standalone prefill failed: {e}");
+                                kv_ledger.release(job_request_id);
+                                release_request_on_domain(&mut guard, domain, job_request_id, &rt);
+                                if let Err(error) = groups.fail(job_request_id, e.clone(), now_ms) {
+                                    eprintln!(
+                                        "[coordinator] request {job_request_id} group fail record failed: {error}"
+                                    );
+                                }
+                                trace_sink.group_failed(job_request_id);
+                                trace_sink.fail(job_request_id, e);
+                                // Error result already sent via job.tx in
+                                // finish_standalone_prefill.
                             }
                         }
                     }

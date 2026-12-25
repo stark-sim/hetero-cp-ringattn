@@ -12,7 +12,7 @@
 //! while any ring request is active (`free_for_cp1 == false`).
 
 use crate::distributed::admission::{
-    select_cp1_domain_excluding, Cp1DomainDecision, KvGeometry,
+    evaluate_standalone_demand, select_cp1_domain_excluding, Cp1DomainDecision, KvGeometry,
 };
 
 /// 004 FR-403: coordinator dispatch mode (`--dispatch-mode`).
@@ -263,6 +263,198 @@ fn probe_cp1(
         Cp1DomainDecision::WaitForCapacity => DispatchProbe::Cp1Wait,
         Cp1DomainDecision::NotAdmissible { reason } => DispatchProbe::Reject { reason },
     }
+}
+
+/// 004 FR-404: one pending candidate fed into the pure CP=1 batch planner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cp1BatchCandidate {
+    pub request_id: u64,
+    pub prompt_tokens: usize,
+    pub max_tokens: usize,
+    pub keep_kv: bool,
+    pub append: bool,
+}
+
+/// 004 FR-404: one selected CP=1 slot from the batch planner: which candidate
+/// runs on which domain, with the per-domain ledger reservation vector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cp1BatchSelection {
+    /// Index into the planner's candidate slice.
+    pub index: usize,
+    pub request_id: u64,
+    pub domain: usize,
+    /// Per-domain reservation vector (only `domain` is non-zero).
+    pub reserve_bytes: Vec<u64>,
+}
+
+/// 004 FR-404: outcome of planning one round's CP=1 batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cp1BatchPlan {
+    pub selections: Vec<Cp1BatchSelection>,
+    /// Per-domain sum of all selected reservations (ledger delta).
+    pub reserved_total: Vec<u64>,
+    /// Simulated ledger after all selections (`initial + reserved_total`).
+    pub active_after: Vec<u64>,
+    /// Simulated occupancy after all selections.
+    pub occupancy_after: DomainOccupancy,
+    /// Candidates whose simulated `try_reserve` exceeded the ledger budget
+    /// and were rolled back (never selected, domain stays free).
+    pub rolled_back: Vec<usize>,
+}
+
+/// 004 FR-404: greedily plan one round's multi-domain CP=1 batch.
+///
+/// Starting from `initial_active_kv_bytes` / `initial_occupancy`, repeatedly
+/// probes every remaining candidate with the simulated ledger and occupancy
+/// (`probe_job_dispatch` under `mode`) and asks `pick` to choose the next
+/// candidate index among `remaining`. A chosen candidate is only selected when
+/// its probe is `Cp1Admissible`: its CP=1 KV bytes are pre-reserved on the
+/// chosen domain in the simulated ledger and that domain is marked owned in
+/// the simulated occupancy, so later probes exclude the domain and see the
+/// updated ledger. Selecting any non-`Cp1Admissible` candidate (ring / wait /
+/// reject) stops the batch: ring and CP=1 never mix within a round.
+///
+/// A candidate whose simulated `try_reserve` exceeds `ledger_budget_bytes` is
+/// rolled back (never selected, ledger and occupancy unchanged) and flagged
+/// in `rolled_back`. At most `max_selections` slots are planned (the
+/// scheduler's remaining active-batch capacity).
+///
+/// `ring_probe` is called as `ring_probe(candidate_index, &simulated_ledger)`
+/// only by `Adaptive` when CP=1 is not admissible now.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_cp1_batch(
+    candidates: &[Cp1BatchCandidate],
+    mode: DispatchMode,
+    raw_capacity_mb: &[u64],
+    ledger_budget_bytes: &[u64],
+    initial_active_kv_bytes: &[u64],
+    initial_occupancy: &DomainOccupancy,
+    layers: usize,
+    geom: &KvGeometry,
+    workspace_reserve_mb: u64,
+    max_selections: usize,
+    ring_probe: impl Fn(usize, &[u64]) -> RingProbe,
+    mut pick: impl FnMut(&[usize], &[DispatchProbe]) -> Option<usize>,
+) -> Cp1BatchPlan {
+    let domains = raw_capacity_mb.len();
+    let mut active = initial_active_kv_bytes.to_vec();
+    let mut occupancy = initial_occupancy.clone();
+    let mut remaining: Vec<usize> = (0..candidates.len()).collect();
+    let mut selections: Vec<Cp1BatchSelection> = Vec::new();
+    let mut rolled_back: Vec<usize> = Vec::new();
+    let mut reserved_total = vec![0_u64; domains];
+    loop {
+        if remaining.is_empty() || selections.len() >= max_selections {
+            break;
+        }
+        let probes: Vec<DispatchProbe> = remaining
+            .iter()
+            .map(|&index| {
+                let candidate = &candidates[index];
+                let cand = DispatchCandidate {
+                    prompt_tokens: candidate.prompt_tokens,
+                    max_tokens: candidate.max_tokens,
+                    keep_kv: candidate.keep_kv,
+                    append: candidate.append,
+                };
+                probe_job_dispatch(
+                    mode,
+                    &cand,
+                    raw_capacity_mb,
+                    &active,
+                    &occupancy,
+                    layers,
+                    geom,
+                    workspace_reserve_mb,
+                    || ring_probe(index, &active),
+                )
+            })
+            .collect();
+        let Some(chosen) = pick(&remaining, &probes) else {
+            break;
+        };
+        let Some(position) = remaining.iter().position(|&index| index == chosen) else {
+            break;
+        };
+        let domain = match &probes[position] {
+            DispatchProbe::Cp1Admissible { domain } => *domain,
+            // Ring / wait / reject: never mix into a CP=1 batch.
+            _ => break,
+        };
+        let candidate = &candidates[chosen];
+        let reserve = match evaluate_standalone_demand(
+            raw_capacity_mb,
+            &active,
+            domain,
+            candidate.prompt_tokens,
+            candidate.max_tokens,
+            layers,
+            geom,
+            workspace_reserve_mb,
+        ) {
+            Ok(estimate) => estimate.total_kv_bytes_per_domain[0],
+            Err(_) => {
+                rolled_back.push(chosen);
+                remaining.remove(position);
+                continue;
+            }
+        };
+        let within_budget = active[domain]
+            .checked_add(reserve)
+            .map(|sum| sum <= ledger_budget_bytes.get(domain).copied().unwrap_or(0))
+            .unwrap_or(false);
+        if !within_budget {
+            // Simulated try_reserve failure: roll back this candidate only.
+            rolled_back.push(chosen);
+            remaining.remove(position);
+            continue;
+        }
+        active[domain] += reserve;
+        reserved_total[domain] = reserved_total[domain].saturating_add(reserve);
+        if let Some(owner) = occupancy.cp1_owner.get_mut(domain) {
+            *owner = Some(candidate.request_id);
+        }
+        let mut reserve_bytes = vec![0_u64; domains];
+        reserve_bytes[domain] = reserve;
+        selections.push(Cp1BatchSelection {
+            index: chosen,
+            request_id: candidate.request_id,
+            domain,
+            reserve_bytes,
+        });
+        remaining.remove(position);
+    }
+    Cp1BatchPlan {
+        selections,
+        reserved_total,
+        active_after: active,
+        occupancy_after: occupancy,
+        rolled_back,
+    }
+}
+
+/// 004 FR-404: pure rollback of one planned slot (e.g. its prefill
+/// preparation failed after the batch planner assumed its reservation).
+/// Removes the slot's reservation from the simulated ledger and frees its
+/// domain, leaving every other slot intact (single-request isolation).
+pub fn rollback_cp1_slot(
+    active_after: &[u64],
+    occupancy_after: &DomainOccupancy,
+    slot: &Cp1BatchSelection,
+) -> (Vec<u64>, DomainOccupancy) {
+    let mut active = active_after.to_vec();
+    for (domain, &bytes) in slot.reserve_bytes.iter().enumerate() {
+        if let Some(used) = active.get_mut(domain) {
+            *used = used.saturating_sub(bytes);
+        }
+    }
+    let mut occupancy = occupancy_after.clone();
+    if let Some(owner) = occupancy.cp1_owner.get_mut(slot.domain) {
+        if *owner == Some(slot.request_id) {
+            *owner = None;
+        }
+    }
+    (active, occupancy)
 }
 
 #[cfg(test)]
@@ -700,5 +892,282 @@ mod tests {
                 }
             );
         }
+    }
+
+    fn batch_cand(request_id: u64, prompt_tokens: usize, max_tokens: usize) -> Cp1BatchCandidate {
+        Cp1BatchCandidate {
+            request_id,
+            prompt_tokens,
+            max_tokens,
+            keep_kv: false,
+            append: false,
+        }
+    }
+
+    /// Pick the first remaining candidate whose probe is CP1-admissible.
+    fn pick_first_cp1(remaining: &[usize], probes: &[DispatchProbe]) -> Option<usize> {
+        probes
+            .iter()
+            .position(|probe| matches!(probe, DispatchProbe::Cp1Admissible { .. }))
+            .map(|pos| remaining[pos])
+    }
+
+    #[test]
+    fn cp1_batch_plan_selects_one_request_per_free_domain_and_prereserves_ledger() {
+        let geom = tiny_geom();
+        let candidates = vec![batch_cand(11, 8, 2), batch_cand(12, 8, 2)];
+        // 32 bytes/token/layer * 1 layer * (8 prompt + 2 max) = 320 bytes.
+        let reserve = 320_u64;
+        let plan = plan_cp1_batch(
+            &candidates,
+            DispatchMode::Cp1,
+            &[2, 2],
+            &[2 * MIB, 2 * MIB],
+            &[0, 0],
+            &DomainOccupancy::for_domains(2),
+            1,
+            &geom,
+            0,
+            2,
+            |_, _| panic!("cp1 mode must not call ring_probe"),
+            pick_first_cp1,
+        );
+        assert!(plan.rolled_back.is_empty());
+        assert_eq!(
+            plan.selections,
+            vec![
+                Cp1BatchSelection {
+                    index: 0,
+                    request_id: 11,
+                    domain: 0,
+                    reserve_bytes: vec![reserve, 0],
+                },
+                Cp1BatchSelection {
+                    index: 1,
+                    request_id: 12,
+                    domain: 1,
+                    reserve_bytes: vec![0, reserve],
+                },
+            ]
+        );
+        assert_eq!(plan.reserved_total, vec![reserve, reserve]);
+        assert_eq!(plan.active_after, vec![reserve, reserve]);
+        assert_eq!(plan.occupancy_after.cp1_owner, vec![Some(11), Some(12)]);
+        assert_eq!(plan.occupancy_after.cp1_domains(), vec![0, 1]);
+        // Both domains owned by CP=1 -> the ring cannot run this round.
+        assert!(!plan.occupancy_after.ring_allowed());
+
+        // max_selections caps the batch even when more domains are free.
+        let capped = plan_cp1_batch(
+            &candidates,
+            DispatchMode::Cp1,
+            &[2, 2],
+            &[2 * MIB, 2 * MIB],
+            &[0, 0],
+            &DomainOccupancy::for_domains(2),
+            1,
+            &geom,
+            0,
+            1,
+            |_, _| panic!("cp1 mode must not call ring_probe"),
+            pick_first_cp1,
+        );
+        assert_eq!(capped.selections.len(), 1);
+        assert_eq!(capped.selections[0].request_id, 11);
+    }
+
+    #[test]
+    fn cp1_batch_plan_waits_when_ring_active_or_domains_owned() {
+        let geom = tiny_geom();
+        let candidates = vec![batch_cand(31, 8, 2)];
+        // Existing CP=1 owners fill both domains: probes are Cp1Wait and the
+        // planner selects nothing (wait, not reject).
+        let owned = occ(&[Some(7), Some(8)], 0);
+        let plan = plan_cp1_batch(
+            &candidates,
+            DispatchMode::Cp1,
+            &[2, 2],
+            &[2 * MIB, 2 * MIB],
+            &[0, 0],
+            &owned,
+            1,
+            &geom,
+            0,
+            2,
+            |_, _| panic!("cp1 mode must not call ring_probe"),
+            pick_first_cp1,
+        );
+        assert!(plan.selections.is_empty());
+        assert!(plan.rolled_back.is_empty());
+        assert_eq!(plan.active_after, vec![0, 0]);
+        assert_eq!(plan.occupancy_after, owned);
+
+        // An active ring request blocks CP=1 on every domain.
+        let ring_occ = occ(&[None, None], 1);
+        let plan = plan_cp1_batch(
+            &candidates,
+            DispatchMode::Cp1,
+            &[2, 2],
+            &[2 * MIB, 2 * MIB],
+            &[0, 0],
+            &ring_occ,
+            1,
+            &geom,
+            0,
+            2,
+            |_, _| panic!("cp1 mode must not call ring_probe"),
+            pick_first_cp1,
+        );
+        assert!(plan.selections.is_empty());
+        assert!(plan.rolled_back.is_empty());
+
+        // A pick that asks for a waiting candidate stops the batch instead of
+        // selecting it.
+        let plan = plan_cp1_batch(
+            &candidates,
+            DispatchMode::Cp1,
+            &[2, 2],
+            &[2 * MIB, 2 * MIB],
+            &[0, 0],
+            &owned,
+            1,
+            &geom,
+            0,
+            2,
+            |_, _| panic!("cp1 mode must not call ring_probe"),
+            |_, _| Some(0),
+        );
+        assert!(plan.selections.is_empty());
+    }
+
+    #[test]
+    fn cp1_batch_plan_adaptive_never_mixes_ring_and_cp1_in_one_round() {
+        let geom = tiny_geom();
+        // raw 2 MiB per domain, workspace 1 MiB -> ~1 MiB usable per domain.
+        // The long request (60000 tokens * 32 B = 1.92 MB) cannot fit one
+        // domain but the (simulated) ring probe says it fits the ring.
+        let short = batch_cand(41, 8, 2);
+        let long = batch_cand(42, 30_000, 30_000);
+        let ring_fits = |_: usize, _: &[u64]| Ok(true);
+
+        // Policy picks the long ring-only candidate first: the batch stops
+        // empty (no CP=1 slot) and the ring candidate is surfaced to the
+        // caller through the observed probe.
+        let probes_seen = std::cell::RefCell::new(Vec::new());
+        let plan = plan_cp1_batch(
+            &[long.clone(), short.clone()],
+            DispatchMode::Adaptive,
+            &[2, 2],
+            &[2 * MIB, 2 * MIB],
+            &[0, 0],
+            &DomainOccupancy::for_domains(2),
+            1,
+            &geom,
+            1,
+            2,
+            ring_fits,
+            |remaining, probes| {
+                *probes_seen.borrow_mut() = probes.to_vec();
+                probes
+                    .iter()
+                    .position(|probe| matches!(probe, DispatchProbe::RingAdmissible))
+                    .map(|_| remaining[0])
+            },
+        );
+        assert_eq!(
+            probes_seen.borrow().first(),
+            Some(&DispatchProbe::RingAdmissible)
+        );
+        assert!(plan.selections.is_empty());
+        assert_eq!(plan.active_after, vec![0, 0]);
+
+        // Policy picks the short CP=1 candidate first; after its reservation
+        // the long candidate's ring fallback becomes a wait (ring_allowed is
+        // false once a CP=1 owner exists) and the batch ends with one slot.
+        let plan = plan_cp1_batch(
+            &[short.clone(), long],
+            DispatchMode::Adaptive,
+            &[2, 2],
+            &[2 * MIB, 2 * MIB],
+            &[0, 0],
+            &DomainOccupancy::for_domains(2),
+            1,
+            &geom,
+            1,
+            2,
+            ring_fits,
+            pick_first_cp1,
+        );
+        assert_eq!(plan.selections.len(), 1);
+        assert_eq!(plan.selections[0].request_id, 41);
+        assert_eq!(plan.selections[0].domain, 0);
+        assert_eq!(plan.selections[0].reserve_bytes, vec![320, 0]);
+        assert!(!plan.occupancy_after.ring_allowed());
+    }
+
+    #[test]
+    fn cp1_batch_plan_rolls_back_budget_failure_and_slot_rollback_isolates() {
+        let geom = tiny_geom();
+        // Ledger budget on domain 0 is tighter than the admission total: the
+        // simulated try_reserve fails and the candidate is rolled back with
+        // the ledger and occupancy left untouched.
+        let candidates = vec![batch_cand(51, 8, 2)];
+        let plan = plan_cp1_batch(
+            &candidates,
+            DispatchMode::Cp1,
+            &[2],
+            &[100],
+            &[0],
+            &DomainOccupancy::for_domains(1),
+            1,
+            &geom,
+            0,
+            1,
+            |_, _| panic!("cp1 mode must not call ring_probe"),
+            pick_first_cp1,
+        );
+        assert!(plan.selections.is_empty());
+        assert_eq!(plan.rolled_back, vec![0]);
+        assert_eq!(plan.reserved_total, vec![0]);
+        assert_eq!(plan.active_after, vec![0]);
+        assert_eq!(plan.occupancy_after.cp1_owner, vec![None]);
+
+        // Two planned slots: rolling back one slot (its prefill failed)
+        // restores only that slot's ledger bytes and domain ownership; the
+        // other slot stays intact.
+        let plan = plan_cp1_batch(
+            &[batch_cand(61, 8, 2), batch_cand(62, 8, 2)],
+            DispatchMode::Cp1,
+            &[2, 2],
+            &[2 * MIB, 2 * MIB],
+            &[0, 0],
+            &DomainOccupancy::for_domains(2),
+            1,
+            &geom,
+            0,
+            2,
+            |_, _| panic!("cp1 mode must not call ring_probe"),
+            pick_first_cp1,
+        );
+        assert_eq!(plan.selections.len(), 2);
+        let (active, occupancy) =
+            rollback_cp1_slot(&plan.active_after, &plan.occupancy_after, &plan.selections[0]);
+        assert_eq!(active, vec![0, 320]);
+        assert_eq!(occupancy.cp1_owner, vec![None, Some(62)]);
+        assert!(!occupancy.ring_allowed());
+        let (active, occupancy) =
+            rollback_cp1_slot(&plan.active_after, &plan.occupancy_after, &plan.selections[1]);
+        assert_eq!(active, vec![320, 0]);
+        assert_eq!(occupancy.cp1_owner, vec![Some(61), None]);
+        let (mut active, mut occupancy) =
+            (plan.active_after.clone(), plan.occupancy_after.clone());
+        for slot in &plan.selections {
+            let (next_active, next_occupancy) = rollback_cp1_slot(&active, &occupancy, slot);
+            active = next_active;
+            occupancy = next_occupancy;
+        }
+        assert_eq!(active, vec![0, 0]);
+        assert_eq!(occupancy.cp1_owner, vec![None, None]);
+        assert!(occupancy.ring_allowed());
     }
 }
