@@ -8,7 +8,7 @@ Subcommands::
     python3 -m experiments.bench.cli drive --trace trace.jsonl --base-url URL --prompt-dir DIR --out-dir DIR [--timeout-s S] [--max-wall-s S] [--dry-run]
     python3 -m experiments.bench.cli compare-arms --out-json cmp.json --out-md cmp.md ARM=report.json ...
     python3 -m experiments.bench.cli overhead --coord-trace coord.jsonl [--worker-log NAME=PATH ...] [--cp1-trace cp1.jsonl] [--out-json ov.json] [--out-md ov.md]
-    python3 -m experiments.bench.cli capacity-scan [--raw-capacity-mb A,B] [--reserve-mb N] [--contexts ...] [--max-tokens N] [--out-json cs.json] [--out-md cs.md]
+    python3 -m experiments.bench.cli capacity-scan [--raw-capacity-mb A,B] [--reserve-mb N] [--contexts ...] [--max-tokens N] [--source model] [--out-json cs.json] [--out-md cs.md]
     python3 -m experiments.bench.cli capacity-check --coordinator-log LOG --raw-capacity-mb A,B --reserve-mb N [--max-tokens N] [--prompts ...] [--rejected-prompts ...] [--out-json cc.json]
     python3 -m experiments.bench.cli demo --out-dir DIR [--seed N] [--num-requests N]
 
@@ -366,6 +366,7 @@ def _cmd_capacity_scan(args: argparse.Namespace, command: str) -> int:
         "geometry": geometry,
         "max_tokens": args.max_tokens,
         "request_id": args.request_id,
+        "source": args.source,
     }
     if contexts is not None:
         kwargs["contexts"] = contexts
@@ -695,6 +696,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cs.add_argument("--max-tokens", type=int, default=1)
     cs.add_argument("--request-id", type=int, default=1)
+    cs.add_argument(
+        "--source",
+        default="model",
+        help="report meta source label (e.g. model or measured_handshake)",
+    )
     cs.add_argument("--out-json", default=None)
     cs.add_argument("--out-md", default=None)
     cs.add_argument("--layers", type=int, default=24)

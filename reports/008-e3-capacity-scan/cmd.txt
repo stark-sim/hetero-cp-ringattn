@@ -1,0 +1,51 @@
+# 008 e3-capacity-scan / S8-3 — E3 容量边界扫描 + 准入日志核对 + 可达规模探针 复跑命令
+# 运行时间: 2026-12-25 17:33:39 CST（UTC 2026-12-25T09:33:39Z）；脚本 PHASE=analyze
+# 代码基线: 9f3f9c9（零 Rust 改动：容量模型为 Python 同构复算，不改 Rust 生产代码）
+# 原始产物写入 reports/008-e3-capacity-scan/raw/ (已由 .gitignore 的 reports/**/raw/ 忽略)。
+
+## 0. 输入与拓扑
+#   Mac (coordinator + worker0, MPS): 100.121.35.138, 模型 /Users/stark_sim/models/qwen2-0.5b
+#   laptop (worker1, CUDA RTX 4060 Laptop 8GB): 100.96.154.1 (user stark), 快照 /tmp/hcp-m0.3-src
+#   模型参数：raw capacities=[8192,6505] MiB，reserve=1536 MiB
+#   几何：Qwen2-0.5B layers=24 kv_heads=2 head_dim=64 elem_bytes=2 -> bptpl=512 B/token/layer (12288 B/token)
+#   端口：coordinator=29810 worker0=29811 worker1=29812 http=18191
+
+## 1. 静态检查
+cd /Users/stark_sim/workspace/hetero_projects/hetero-cp-ringattn
+bash -n scripts/run_e3_capacity_scan.sh
+python3 -m py_compile experiments/bench/*.py experiments/bench/tests/*.py
+python3 -m unittest discover -s experiments/bench/tests -p 'test_*.py'
+# 结果：bash -n OK；py_compile OK；unittest 166 tests OK（006 基线 115 + 008 新增 51）
+
+## 2. 模型阶段（离线，零硬件依赖）
+PHASE=model bash scripts/run_e3_capacity_scan.sh
+# 等价单命令：
+python3 -m experiments.bench.cli capacity-scan --raw-capacity-mb 8192,6505 --reserve-mb 1536 --source model \
+  --out-json reports/008-e3-capacity-scan/raw/e3_capacity_scan.json \
+  --out-md reports/008-e3-capacity-scan/raw/e3_capacity_scan.md
+# 日志核对（capacity-check，写 raw/e3_capacity_checks.json；mismatches>0 非零退出）：
+#   004-cp1:      --coordinator-log reports/004-cp1-smoke/raw/cp1_coordinator.log --raw-capacity-mb 8192,6125 --reserve-mb 6000 --max-tokens 3 --prompts 64,128 --rejected-prompts 200000
+#   005-cp1:      --coordinator-log reports/005-e2-dispatch-comparison/raw/cp1_coordinator.log --raw-capacity-mb 8192,6485 --reserve-mb 1536 --max-tokens 2 --prompts 105,102,38,39
+#   005-ring:     --coordinator-log reports/005-e2-dispatch-comparison/raw/ring_coordinator.log --raw-capacity-mb 8192,6505 --reserve-mb 1536 --max-tokens 2 --prompts 105,102,38,39
+#   005-adaptive: --coordinator-log reports/005-e2-dispatch-comparison/raw/adaptive_coordinator.log --raw-capacity-mb 8192,6325 --reserve-mb 1536 --max-tokens 2 --prompts 105,102,38,39
+#   probe:        raw 取 raw/e3_probe_workers.json 动态握手值，prompts 取 raw/e3_probe_results.json 已准入行（按 coord request id 序）
+
+## 3. 物理探针阶段（两域硬件 + ssh；仅 Qwen2-0.5B / CP=1 / max_tokens=1）
+PHASE=probe bash scripts/run_e3_capacity_scan.sh
+# 关键默认 env：PROBE_LENGTHS="512 1024 2048 4096" PROBE_CONCURRENCY=1 PROBE_TIMEOUT_S=300 RESERVE=1536
+# 流程：本地/远端预检 -> gen_prompt 生成 raw/prompts/prompt_<n>.txt -> 启动两域服务
+#   （coordinator --dispatch-mode cp1 --scheduling-policy fcfs --activation-reserve-mb 1536 --trace-jsonl raw/probe_trace.jsonl）
+#   -> GET /workers -> raw/e3_probe_workers.json -> 逐档 POST /v1/completions（失败即停，不重试）
+#   -> raw/e3_probe_results.json -> GET /metrics /workers after -> 停服务
+
+## 4. 分析阶段（离线）
+SKIP_PROBE=1 PHASE=analyze bash scripts/run_e3_capacity_scan.sh
+# 或 PHASE=all（model -> probe -> analyze；probe 阻塞/失败仍继续 analyze，最终按 probe 退出码返回）
+# analyze：重跑日志核对（含 probe 日志）-> 若 raw/e3_probe_workers.json 存在用动态 raw 重跑
+#   capacity-scan --source measured_handshake -> raw/e3_capacity_scan_measured.{json,md}
+#   -> 生成 reports/008-e3-capacity-scan/{summary.md,cmd.txt}
+
+## 5. 本次运行摘要
+#   scan: CP=1 ceiling=567,977 / ring even=848,041 / ring aware=991,998；aware/CP=1=1.7465x
+#   checks: logs_checked=5 skipped_missing=0 checked=24 mismatches=0 skipped=0 unparsed=0
+#   probe: rows=4 ok=4 failed=0 stopped_at_length=None stop_reason=

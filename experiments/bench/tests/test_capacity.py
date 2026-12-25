@@ -440,6 +440,16 @@ class CapacityScanTest(unittest.TestCase):
         self.assertEqual(meta["source"], "model")
         self.assertIn("MiB", meta["units_note"])
 
+    def test_source_override(self):
+        report = capacity_scan(
+            raw_capacities_mib=[8192, 6505],
+            reserve_mb=1536,
+            geometry=QWEN_GEOM,
+            contexts=[1024],
+            source="measured_handshake",
+        )
+        self.assertEqual(report["meta"]["source"], "measured_handshake")
+
     def test_context_limit_flag(self):
         by_ctx = {row["context"]: row for row in self.report["scan"]}
         self.assertFalse(by_ctx[131072]["beyond_model_context"])
