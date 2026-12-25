@@ -15,6 +15,21 @@ use crate::api::types::{InferenceJob, InferenceResult};
 use crate::distributed::policy::PendingView;
 use std::collections::{HashMap, VecDeque};
 
+/// 004 FR-403: 请求的执行路径（整环 ring 或单域 CP=1）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionMode {
+    /// 常规多域 ring 执行（prefill 分片 + 自驱动 decode）。
+    Ring,
+    /// 004: 单域 CP=1 standalone 执行；`domain` 为该请求独占的域索引。
+    Cp1 { domain: u64 },
+}
+
+impl Default for ExecutionMode {
+    fn default() -> Self {
+        ExecutionMode::Ring
+    }
+}
+
 /// 一个处于 decode batch 中的活跃请求。
 pub struct ActiveRequest {
     pub request_id: u64,
@@ -42,6 +57,9 @@ pub struct ActiveRequest {
     pub next_starter: usize,
     /// 完成原因（None = 还在生成）。
     pub finish_reason: Option<String>,
+
+    /// 执行路径：ring 或 CP=1 单域（004 FR-403）。
+    pub execution: ExecutionMode,
 
     /// 结果回传通道（非 streaming）。
     pub result_tx: tokio::sync::oneshot::Sender<InferenceResult>,
@@ -354,6 +372,7 @@ mod tests {
             finish_reason: None,
             result_tx: tx1,
             stream_tx: None,
+            execution: ExecutionMode::Ring,
         });
 
         let j2 = scheduler.try_dequeue_pending().unwrap();
@@ -375,6 +394,7 @@ mod tests {
             finish_reason: None,
             result_tx: tx2,
             stream_tx: None,
+            execution: ExecutionMode::Ring,
         });
 
         assert_eq!(scheduler.active_len(), 2);
@@ -417,6 +437,7 @@ mod tests {
             finish_reason: None,
             result_tx: tx,
             stream_tx: None,
+            execution: ExecutionMode::Ring,
         });
         assert!(scheduler.has_work());
 
@@ -452,6 +473,7 @@ mod tests {
             finish_reason: None,
             result_tx: tx1,
             stream_tx: None,
+            execution: ExecutionMode::Ring,
         });
 
         let j2 = scheduler.try_dequeue_pending().unwrap();
@@ -472,6 +494,7 @@ mod tests {
             finish_reason: None,
             result_tx: tx2,
             stream_tx: None,
+            execution: ExecutionMode::Ring,
         });
 
         assert_eq!(scheduler.active_len(), 2);
@@ -513,6 +536,7 @@ mod tests {
             finish_reason: None,
             result_tx: tx3,
             stream_tx: None,
+            execution: ExecutionMode::Ring,
         });
 
         assert_eq!(scheduler.active_len(), 2);
@@ -548,6 +572,7 @@ mod tests {
             finish_reason: None,
             result_tx: tx,
             stream_tx: None,
+            execution: ExecutionMode::Ring,
         });
 
         // Modify next_token via mutable access

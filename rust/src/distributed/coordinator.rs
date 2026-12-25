@@ -13,8 +13,12 @@ use crate::api::types::{InferenceJob, InferenceResult, StreamChunk};
 use crate::api::{build_router, ApiState};
 use crate::capacity::{admit_reserved_kv_bytes, capacity_mb_to_bytes};
 use crate::distributed::admission::{
-    evaluate_demand, kv_budgets_bytes, ActiveKvReservation, AdmissionError, KvGeometry,
-    ReservationGuard,
+    evaluate_demand, evaluate_standalone_demand, kv_budgets_bytes, standalone_layer_capacities,
+    ActiveKvReservation, AdmissionError, KvGeometry, ReservationGuard,
+};
+use crate::distributed::dispatch::{
+    probe_job_dispatch, DispatchCandidate, DispatchDecision, DispatchMode, DispatchProbe,
+    DomainOccupancy,
 };
 use crate::distributed::groups::GroupRegistry;
 use crate::distributed::policy::{
@@ -25,7 +29,9 @@ use crate::distributed::protocol::{
     WorkerResponse,
 };
 use crate::distributed::registry::WorkerRegistry;
-use crate::distributed::scheduler::{ActiveRequest, BatchScheduler, PendingJob, RequestProfile};
+use crate::distributed::scheduler::{
+    ActiveRequest, BatchScheduler, ExecutionMode, PendingJob, RequestProfile,
+};
 use crate::model::attention::strategy::{
     build_assignment, build_domain_positions, RingSchedulingStrategy,
 };
@@ -146,6 +152,9 @@ struct CoordinatorArgs {
     /// Pending-queue scheduling policy name (003 FR-304):
     /// `fcfs` | `capacity-greedy` | `slo-aware`. Default `fcfs`.
     scheduling_policy: String,
+    /// 004 FR-403: execution dispatch mode (`ring` | `cp1` | `adaptive`).
+    /// Default `ring` preserves the historical multi-domain behavior.
+    dispatch_mode: DispatchMode,
 }
 
 fn parse_args() -> CoordinatorArgs {
@@ -174,6 +183,7 @@ fn parse_args() -> CoordinatorArgs {
     let mut activation_reserve_mb = 1536u64;
     let mut nixl_exchange = false;
     let mut scheduling_policy = crate::distributed::policy::DEFAULT_POLICY_NAME.to_string();
+    let mut dispatch_mode = DispatchMode::Ring;
 
     let mut args = std::env::args().skip(1); // skip binary name
     while let Some(arg) = args.next() {
@@ -255,6 +265,11 @@ fn parse_args() -> CoordinatorArgs {
                     .unwrap_or_else(|e| panic!("invalid --scheduling-policy: {e}"));
                 scheduling_policy = s;
             }
+            "--dispatch-mode" => {
+                let s = args.next().unwrap();
+                dispatch_mode = DispatchMode::from_str(&s)
+                    .unwrap_or_else(|e| panic!("invalid --dispatch-mode: {e}"));
+            }
             _ => eprintln!("[coordinator] unknown arg: {arg}"),
         }
     }
@@ -285,6 +300,7 @@ fn parse_args() -> CoordinatorArgs {
         activation_reserve_mb,
         nixl_exchange,
         scheduling_policy,
+        dispatch_mode,
     }
 }
 
@@ -427,6 +443,35 @@ fn release_request_on_workers(
     rt: &tokio::runtime::Runtime,
 ) {
     for (send, _recv) in worker_streams.iter_mut() {
+        let cmd = WorkerCommand::ReleaseRequest { request_id };
+        let _ = send_command_quic(send, &cmd, rt.handle());
+    }
+}
+
+/// 004 FR-403: domains that must receive `ReleaseRequest` for a request
+/// executing under `execution`. CP=1 requests only touch their owning domain;
+/// ring requests broadcast to every domain (historical behavior).
+fn execution_release_domains(execution: ExecutionMode, num_domains: usize) -> Vec<usize> {
+    match execution {
+        ExecutionMode::Cp1 { domain } => {
+            if (domain as usize) < num_domains {
+                vec![domain as usize]
+            } else {
+                Vec::new()
+            }
+        }
+        ExecutionMode::Ring => (0..num_domains).collect(),
+    }
+}
+
+/// Best-effort `ReleaseRequest` to the single domain that owns a CP=1 request.
+fn release_request_on_domain(
+    worker_streams: &mut [(quinn::SendStream, quinn::RecvStream)],
+    domain: usize,
+    request_id: u64,
+    rt: &tokio::runtime::Runtime,
+) {
+    if let Some((send, _recv)) = worker_streams.get_mut(domain) {
         let cmd = WorkerCommand::ReleaseRequest { request_id };
         let _ = send_command_quic(send, &cmd, rt.handle());
     }
@@ -844,6 +889,15 @@ impl TraceSink {
         }
     }
 
+    /// 004 FR-403: stamp the request's actual CP degree. Enqueue defaults to
+    /// `self.domains` (ring path); a CP=1 request is stamped to 1 before
+    /// `prefill_accepted`, which makes its hop counts naturally zero.
+    fn set_request_cp_degree(&mut self, request_id: u64, cp_degree: usize) {
+        if let Some(trace) = self.in_flight.get_mut(&request_id) {
+            trace.cp_degree = cp_degree;
+        }
+    }
+
     fn prefill_accepted(
         &mut self,
         request_id: u64,
@@ -857,7 +911,7 @@ impl TraceSink {
             trace.reserved_bytes = reserved;
             trace.prompt_tokens = prompt_tokens;
             trace.max_tokens = max_tokens;
-            trace.prefill_hops = self.layers * self.domains.saturating_sub(1);
+            trace.prefill_hops = self.layers * trace.cp_degree.saturating_sub(1);
         }
     }
 
@@ -873,7 +927,7 @@ impl TraceSink {
                     trace.first_token_elapsed_ms = now;
                 }
                 trace.decode_hops =
-                    trace.decode_steps * self.layers * self.domains.saturating_sub(1);
+                    trace.decode_steps * self.layers * trace.cp_degree.saturating_sub(1);
             }
         }
     }
@@ -888,7 +942,8 @@ impl TraceSink {
             trace.completed_elapsed_ms = self.elapsed_ms();
             trace.finish_reason = finish_reason;
             trace.released_bytes = released_bytes;
-            trace.decode_hops = trace.decode_steps * self.layers * self.domains.saturating_sub(1);
+            trace.decode_hops =
+                trace.decode_steps * self.layers * trace.cp_degree.saturating_sub(1);
             self.emit(&trace);
         }
     }
@@ -1339,6 +1394,322 @@ fn prefill_single_request_inner(
         next_position: prompt_tokens as i64,
         next_starter: (job.request_id as usize) % worker_streams.len(),
         finish_reason,
+        execution: ExecutionMode::Ring,
+        result_tx: job.tx,
+        stream_tx: job.stream_tx,
+    })
+}
+
+/// 004 FR-403: prefill a single CP=1 standalone request on one domain.
+///
+/// Parallel to `prefill_single_request`, but the full prompt runs locally on
+/// `worker_streams[domain]` (no KV ring exchange, no `SyncGlobalSeqLen`) and
+/// the reservation only books bytes on that domain. On any error the wrapper
+/// sends `ReleaseRequest` to the owning domain only (other domains never saw
+/// the request).
+#[allow(clippy::too_many_arguments)]
+fn prefill_standalone_request(
+    job: InferenceJob,
+    tokenizer: &tokenizers::Tokenizer,
+    config: &ModelConfig,
+    worker_streams: &mut [(quinn::SendStream, quinn::RecvStream)],
+    domain: usize,
+    raw_worker_capacities: &[u64],
+    workspace_reserve_mb: u64,
+    kv_ledger: &mut ActiveKvReservation,
+    rt: &tokio::runtime::Runtime,
+    export_logits_dir: Option<&str>,
+) -> Result<ActiveRequest, String> {
+    let request_id = job.request_id;
+    let outcome = prefill_standalone_request_inner(
+        job,
+        tokenizer,
+        config,
+        worker_streams,
+        domain,
+        raw_worker_capacities,
+        workspace_reserve_mb,
+        kv_ledger,
+        rt,
+        export_logits_dir,
+    );
+    release_on_error(outcome, || {
+        release_request_on_domain(worker_streams, domain, request_id, rt)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_standalone_request_inner(
+    job: InferenceJob,
+    tokenizer: &tokenizers::Tokenizer,
+    config: &ModelConfig,
+    worker_streams: &mut [(quinn::SendStream, quinn::RecvStream)],
+    domain: usize,
+    raw_worker_capacities: &[u64],
+    workspace_reserve_mb: u64,
+    kv_ledger: &mut ActiveKvReservation,
+    rt: &tokio::runtime::Runtime,
+    export_logits_dir: Option<&str>,
+) -> Result<ActiveRequest, String> {
+    let eos_token = config.eos_token_id();
+    let vocab_size = config.vocab_size;
+    if domain >= worker_streams.len() {
+        let message = format!(
+            "standalone prefill domain {domain} out of range ({} domains)",
+            worker_streams.len()
+        );
+        let _ = job.tx.send(InferenceResult {
+            text: format!("[error: {message}]"),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            finish_reason: Some("error".to_string()),
+        });
+        return Err(message);
+    }
+
+    // Tokenize
+    let encoding = match tokenizer.encode(job.prompt.as_str(), true) {
+        Ok(encoding) => encoding,
+        Err(e) => {
+            let message = format!("encode failed: {e}");
+            let _ = job.tx.send(InferenceResult {
+                text: format!("[error: {message}]"),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                finish_reason: Some("error".to_string()),
+            });
+            return Err(message);
+        }
+    };
+    let prompt_ids: Vec<i64> = encoding.get_ids().iter().map(|&id| id as i64).collect();
+    let prompt_tokens = prompt_ids.len();
+    if prompt_tokens == 0 {
+        let message = "standalone CP=1 prefill requires a non-empty prompt".to_string();
+        let _ = job.tx.send(InferenceResult {
+            text: format!("[error: {message}]"),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            finish_reason: Some("error".to_string()),
+        });
+        return Err(message);
+    }
+
+    // Standalone CP=1 admission (004 FR-402): every layer reserves the whole
+    // prompt + decode horizon on this single domain; one-byte short fails
+    // closed before any worker sees StandalonePrefill.
+    let caps = match standalone_layer_capacities(prompt_tokens, job.max_tokens, config.num_layers)
+    {
+        Ok(caps) => caps,
+        Err(error) => {
+            let message = format!("standalone KV byte admission failed: {error}");
+            let _ = job.tx.send(InferenceResult {
+                text: format!("[error: {message}]"),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                finish_reason: Some("error".to_string()),
+            });
+            return Err(message);
+        }
+    };
+    let geom = KvGeometry {
+        num_kv_heads: config.num_kv_heads(),
+        head_dim: config.head_dim(),
+        element_size_bytes: config.kv_element_size_bytes(),
+    };
+    let active_before = kv_ledger.used_bytes().to_vec();
+    let estimate = match evaluate_standalone_demand(
+        raw_worker_capacities,
+        &active_before,
+        domain,
+        prompt_tokens,
+        job.max_tokens,
+        config.num_layers,
+        &geom,
+        workspace_reserve_mb,
+    ) {
+        Ok(estimate) => estimate,
+        Err(error) => {
+            let message = format!("standalone KV byte admission failed: {error}");
+            let _ = job.tx.send(InferenceResult {
+                text: format!("[error: {message}]"),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                finish_reason: Some("error".to_string()),
+            });
+            return Err(message);
+        }
+    };
+
+    // CP=1 ledger vector: only the owning domain is charged; every other
+    // domain reserves 0 bytes so ring admission on the remaining domains sees
+    // an unchanged ledger (domain mutual exclusion is enforced by occupancy).
+    let mut reserve_vec = vec![0u64; raw_worker_capacities.len()];
+    reserve_vec[domain] = estimate.total_kv_bytes_per_domain[0];
+    if let Err(error) = kv_ledger.try_reserve(job.request_id, &reserve_vec) {
+        let _ = job.tx.send(InferenceResult {
+            text: format!("[error: {error}]"),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            finish_reason: Some("error".to_string()),
+        });
+        return Err(error);
+    }
+    let mut reservation_guard = ReservationGuard::new(kv_ledger, job.request_id);
+    println!(
+        "[coordinator] standalone request {} domain {} KV byte admission: p_kv={:?} d_kv={:?} workspace={:?} active={:?} total_kv={:?} bytes_per_token_per_layer={} status=accepted",
+        job.request_id,
+        domain,
+        estimate.p_kv_bytes_per_domain,
+        estimate.d_kv_bytes_per_domain,
+        estimate.workspace_bytes_per_domain,
+        active_before,
+        estimate.total_kv_bytes_per_domain,
+        estimate.bytes_per_token_per_layer
+    );
+
+    let position_ids: Vec<i64> = (0..prompt_tokens as i64).collect();
+    let cmd = WorkerCommand::StandalonePrefill {
+        request_id: job.request_id,
+        chunk: prompt_ids.clone(),
+        seq_offset: 0,
+        position_ids: Some(position_ids),
+        layer_kv_capacities: Some(caps),
+    };
+    if let Err(e) = send_command_quic(&mut worker_streams[domain].0, &cmd, rt.handle()) {
+        let message = format!("send StandalonePrefill failed: {e}");
+        let _ = job.tx.send(InferenceResult {
+            text: format!("[error: {message}]"),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            finish_reason: Some("error".to_string()),
+        });
+        return Err(message);
+    }
+    let resp = match recv_response_quic(&mut worker_streams[domain].1, rt.handle()) {
+        Ok(resp) => resp,
+        Err(e) => {
+            let message = format!("recv StandalonePrefillDone failed: {e}");
+            let _ = job.tx.send(InferenceResult {
+                text: format!("[error: {message}]"),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                finish_reason: Some("error".to_string()),
+            });
+            return Err(message);
+        }
+    };
+    let last_logits_bytes = match resp {
+        WorkerResponse::PrefillDone {
+            last_logits_bytes: bytes,
+            ..
+        } => bytes,
+        WorkerResponse::Error { message, .. } => {
+            let message = format!("worker {domain} standalone prefill error: {message}");
+            let _ = job.tx.send(InferenceResult {
+                text: format!("[error: {message}]"),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                finish_reason: Some("error".to_string()),
+            });
+            return Err(message);
+        }
+        other => {
+            let message = format!("unexpected response from worker {domain}: {other:?}");
+            let _ = job.tx.send(InferenceResult {
+                text: format!("[error: {message}]"),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                finish_reason: Some("error".to_string()),
+            });
+            return Err(message);
+        }
+    };
+
+    let logits_vec: Vec<f32> = last_logits_bytes
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    if logits_vec.len() != vocab_size {
+        let message = format!(
+            "logits size mismatch: expected {}, got {}",
+            vocab_size,
+            logits_vec.len()
+        );
+        let _ = job.tx.send(InferenceResult {
+            text: format!("[error: {message}]"),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            finish_reason: Some("error".to_string()),
+        });
+        return Err(message);
+    }
+    let first_token = match sample_from_logits_vec(&logits_vec, job.temperature, job.top_p) {
+        Ok(t) => t,
+        Err(e) => {
+            let message = format!("sample_token failed: {e}");
+            let _ = job.tx.send(InferenceResult {
+                text: format!("[error: {message}]"),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                finish_reason: Some("error".to_string()),
+            });
+            return Err(message);
+        }
+    };
+
+    if let Some(dir) = export_logits_dir {
+        let out_dir = Path::new(dir).join(format!("request_{}", job.request_id));
+        let meta = serde_json::json!({
+            "mode": "cp1",
+            "domain": domain,
+            "device": "distributed-workers",
+            "request_id": job.request_id,
+            "session_id": job.session_id,
+            "keep_kv": job.keep_kv,
+            "domains": 1,
+            "layers": config.num_layers,
+            "prompt_tokens": prompt_tokens,
+            "prefill_argmax": first_token,
+        });
+        if let Err(e) = export_logits_dump(&out_dir, &[("prefill_last_logits", &logits_vec)], &meta)
+        {
+            eprintln!(
+                "[coordinator] request {} standalone prefill logits export failed: {e}",
+                job.request_id
+            );
+        }
+    }
+
+    let mut generated_ids: Vec<u32> = Vec::new();
+    let mut finish_reason = None;
+    let token = first_token as u32;
+    generated_ids.push(token);
+    if Some(token) == eos_token {
+        finish_reason = Some("stop".to_string());
+    }
+
+    // Prefill succeeded and the request is entering the active set: keep the
+    // reservation. Drop of the guard then releases nothing.
+    reservation_guard.committed = true;
+
+    Ok(ActiveRequest {
+        request_id: job.request_id,
+        prompt: job.prompt,
+        max_tokens: job.max_tokens,
+        temperature: job.temperature,
+        top_p: job.top_p,
+        prompt_ids,
+        prompt_tokens,
+        chunk_boundaries: vec![0, prompt_tokens],
+        generated_ids,
+        next_token: first_token,
+        next_position: prompt_tokens as i64,
+        // Standalone decode has no ring starter rotation.
+        next_starter: 0,
+        finish_reason,
+        execution: ExecutionMode::Cp1 {
+            domain: domain as u64,
+        },
         result_tx: job.tx,
         stream_tx: job.stream_tx,
     })
@@ -1490,6 +1861,96 @@ enum PendingProbe {
     Reject(String),
 }
 
+/// 004 FR-403: snapshot active CP=1 domain owners and ring activity for one
+/// scheduling round. Used by the mode-aware pending probe to enforce domain
+/// mutual exclusion between ring and CP=1 requests.
+fn domain_occupancy(scheduler: &BatchScheduler, domains: usize) -> DomainOccupancy {
+    let mut occupancy = DomainOccupancy::for_domains(domains);
+    for req in scheduler.active_requests().values() {
+        match req.execution {
+            ExecutionMode::Ring => occupancy.ring_active += 1,
+            ExecutionMode::Cp1 { domain } => {
+                if let Some(slot) = occupancy.cp1_owner.get_mut(domain as usize) {
+                    *slot = Some(req.request_id);
+                }
+            }
+        }
+    }
+    occupancy
+}
+
+/// 004 FR-403: probe one non-append pending entry under a CP=1-capable mode
+/// (`Cp1` / `Adaptive`). Returns the policy-facing probe plus the concrete
+/// dispatch decision to execute if the entry is selected this round.
+#[allow(clippy::too_many_arguments)]
+fn probe_pending_dispatch(
+    mode: DispatchMode,
+    entry: &PendingJob,
+    ledger_used: &[u64],
+    occupancy: &DomainOccupancy,
+    config: &ModelConfig,
+    worker_capacities: &[u64],
+    raw_capacity_mb: &[u64],
+    workspace_reserve_mb: u64,
+    chunk_sizes_override: &Option<Vec<usize>>,
+    capacity_aware: bool,
+    continuation_budget: usize,
+    num_domains: usize,
+) -> (PendingProbe, Option<DispatchDecision>) {
+    let geom = KvGeometry {
+        num_kv_heads: config.num_kv_heads(),
+        head_dim: config.head_dim(),
+        element_size_bytes: config.kv_element_size_bytes(),
+    };
+    let cand = DispatchCandidate {
+        prompt_tokens: entry.profile.prompt_tokens,
+        max_tokens: entry.job.max_tokens,
+        keep_kv: entry.job.keep_kv,
+        append: entry.job.append,
+    };
+    let probe = probe_job_dispatch(
+        mode,
+        &cand,
+        raw_capacity_mb,
+        ledger_used,
+        occupancy,
+        config.num_layers,
+        &geom,
+        workspace_reserve_mb,
+        || match probe_pending_admission(
+            &entry.job,
+            entry.profile.prompt_tokens,
+            ledger_used,
+            config,
+            worker_capacities,
+            raw_capacity_mb,
+            workspace_reserve_mb,
+            chunk_sizes_override,
+            capacity_aware,
+            continuation_budget,
+            num_domains,
+        ) {
+            PendingAdmission::Admissible => Ok(true),
+            PendingAdmission::WaitForCapacity => Ok(false),
+            PendingAdmission::Reject { reason } => Err(reason),
+        },
+    );
+    match probe {
+        DispatchProbe::Cp1Admissible { domain } => (
+            PendingProbe::Admissible,
+            Some(DispatchDecision::Cp1 { domain }),
+        ),
+        DispatchProbe::Cp1Wait | DispatchProbe::RingWait => {
+            (PendingProbe::WaitForCapacity, None)
+        }
+        DispatchProbe::RingAdmissible => (
+            PendingProbe::Admissible,
+            Some(DispatchDecision::Ring),
+        ),
+        DispatchProbe::Reject { reason } => (PendingProbe::Reject(reason), None),
+    }
+}
+
 /// Pure scheduling decision over a pending-queue snapshot.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct PendingPlan {
@@ -1632,6 +2093,11 @@ fn reject_request(
 /// [`RequestProfile`] stamped by the scheduler. Appends keep their phase-1
 /// profile placeholder (prompt_tokens 0); their capacity is enforced by
 /// `append_continuation_request`.
+///
+/// 004 FR-403: under non-ring dispatch modes `keep_kv`/`append` requests are
+/// rejected with `keep_kv_requires_ring`, and static admission is probed under
+/// the configured mode (CP=1 empty-ledger domain fit; adaptive falls back to
+/// the ring probe).
 #[allow(clippy::too_many_arguments)]
 fn enqueue_job_with_probe(
     job: InferenceJob,
@@ -1647,6 +2113,7 @@ fn enqueue_job_with_probe(
     capacity_aware: bool,
     continuation_budget: usize,
     num_domains: usize,
+    dispatch_mode: DispatchMode,
     rejected_counter: &AtomicU64,
     groups_rejected_counter: &AtomicU64,
     now_ms: u64,
@@ -1654,8 +2121,32 @@ fn enqueue_job_with_probe(
     let request_id = job.request_id;
     trace_sink.enqueue(request_id);
     if job.append {
+        if dispatch_mode != DispatchMode::Ring {
+            reject_request(
+                job,
+                "keep_kv_requires_ring".to_string(),
+                groups,
+                trace_sink,
+                rejected_counter,
+                groups_rejected_counter,
+                now_ms,
+            );
+            return;
+        }
         let profile = RequestProfile::for_job(&job, 0);
         scheduler.enqueue_with_profile(job, profile, now_ms);
+        return;
+    }
+    if job.keep_kv && dispatch_mode != DispatchMode::Ring {
+        reject_request(
+            job,
+            "keep_kv_requires_ring".to_string(),
+            groups,
+            trace_sink,
+            rejected_counter,
+            groups_rejected_counter,
+            now_ms,
+        );
         return;
     }
     let prompt_tokens = match tokenizer.encode(job.prompt.as_str(), true) {
@@ -1674,20 +2165,48 @@ fn enqueue_job_with_probe(
             return;
         }
     };
+    // Static (empty-ledger) admission probe under the configured dispatch mode.
     let empty_ledger = vec![0u64; raw_capacity_mb.len()];
-    if let PendingAdmission::Reject { reason } = probe_pending_admission(
-        &job,
+    let empty_occupancy = DomainOccupancy::for_domains(raw_capacity_mb.len());
+    let geom = KvGeometry {
+        num_kv_heads: config.num_kv_heads(),
+        head_dim: config.head_dim(),
+        element_size_bytes: config.kv_element_size_bytes(),
+    };
+    let cand = DispatchCandidate {
         prompt_tokens,
-        &empty_ledger,
-        config,
-        worker_capacities,
+        max_tokens: job.max_tokens,
+        keep_kv: job.keep_kv,
+        append: false,
+    };
+    let probe = probe_job_dispatch(
+        dispatch_mode,
+        &cand,
         raw_capacity_mb,
+        &empty_ledger,
+        &empty_occupancy,
+        config.num_layers,
+        &geom,
         workspace_reserve_mb,
-        chunk_sizes_override,
-        capacity_aware,
-        continuation_budget,
-        num_domains,
-    ) {
+        || match probe_pending_admission(
+            &job,
+            prompt_tokens,
+            &empty_ledger,
+            config,
+            worker_capacities,
+            raw_capacity_mb,
+            workspace_reserve_mb,
+            chunk_sizes_override,
+            capacity_aware,
+            continuation_budget,
+            num_domains,
+        ) {
+            PendingAdmission::Admissible => Ok(true),
+            PendingAdmission::WaitForCapacity => Ok(false),
+            PendingAdmission::Reject { reason } => Err(reason),
+        },
+    );
+    if let DispatchProbe::Reject { reason } = probe {
         reject_request(
             job,
             reason,
@@ -1862,6 +2381,7 @@ fn append_continuation_request(
         next_position: (session.global_seq_len + m) as i64,
         next_starter: next_finisher,
         finish_reason,
+        execution: ExecutionMode::Ring,
         result_tx: job.tx,
         stream_tx: job.stream_tx,
     })
@@ -1884,14 +2404,28 @@ fn batch_request_tokens(scheduler: &BatchScheduler) -> Vec<(u64, i64)> {
     request_tokens
 }
 
+/// Result of one decode iteration (004 FR-403).
+///
+/// `completed` are requests that hit EOS or `max_tokens`. `failed_cp1` are
+/// CP=1 requests that failed individually (send/recv/worker error): they are
+/// isolated from the rest of the batch, unlike ring failures which surface as
+/// `Err` and fail every active request.
+struct DecodeIterationOutcome {
+    completed: Vec<u64>,
+    failed_cp1: Vec<(u64, String)>,
+}
+
 /// Execute one decode iteration for all active requests in the scheduler,
 /// driving each request through the mainline self-driving decode ring
-/// (merged 2026-08-16). Every active request takes one StationaryDecode step
-/// (single packet, N-1 hops per layer) with its frozen per-(token,layer)
-/// assignee schedule; the coordinator collects the finisher's logits and
-/// samples the next token per request.
+/// (merged 2026-08-16). Every active ring request takes one StationaryDecode
+/// step (single packet, N-1 hops per layer) with its frozen per-(token,layer)
+/// assignee schedule; CP=1 active requests (004 FR-403) instead take one
+/// StandaloneDecode step on their owning domain (no ring exchange). The
+/// coordinator collects the finisher's logits and samples the next token per
+/// request.
 ///
-/// Returns the list of request IDs that have completed (EOS or max_tokens).
+/// Returns the completed request IDs and the CP=1 requests that failed
+/// individually.
 #[allow(clippy::too_many_arguments)]
 fn decode_iteration(
     scheduler: &mut BatchScheduler,
@@ -1901,15 +2435,16 @@ fn decode_iteration(
     eos_token: Option<u32>,
     vocab_size: usize,
     rt: &tokio::runtime::Runtime,
-) -> Result<Vec<u64>, String> {
+) -> Result<DecodeIterationOutcome, String> {
     let domains = worker_streams.len();
     let mut request_ids: Vec<u64> = scheduler.active_request_ids();
     request_ids.sort_unstable();
 
     let mut completed = Vec::new();
+    let mut failed_cp1: Vec<(u64, String)> = Vec::new();
     for request_id in request_ids {
         // Snapshot the per-request decode context before borrowing the stream.
-        let (token, position, token_offset, decode_horizon, starter_domain) = {
+        let (token, position, token_offset, decode_horizon, starter_domain, execution) = {
             let req = match scheduler.get_active_mut(request_id) {
                 Some(r) => r,
                 None => continue, // request may have already been removed
@@ -1923,26 +2458,92 @@ fn decode_iteration(
                 token_offset,
                 req.max_tokens,
                 req.next_starter,
+                req.execution,
             )
         };
 
-        let logits_vec = stationary_decode(
-            request_id,
-            token,
-            position,
-            capacity_tickets,
-            starter_domain,
-            token_offset,
-            decode_horizon,
-            layers,
-            worker_streams,
-            rt,
-        )?;
+        let logits_vec = match execution {
+            ExecutionMode::Cp1 { domain } => {
+                // Single-domain standalone decode: no ring exchange. Errors
+                // are isolated to this request (S5).
+                let domain = domain as usize;
+                if domain >= worker_streams.len() {
+                    failed_cp1.push((
+                        request_id,
+                        format!(
+                            "owning domain {domain} out of range ({} domains)",
+                            worker_streams.len()
+                        ),
+                    ));
+                    continue;
+                }
+                let cmd = WorkerCommand::StandaloneDecode { request_id, token };
+                if let Err(e) = send_command_quic(&mut worker_streams[domain].0, &cmd, rt.handle())
+                {
+                    failed_cp1.push((
+                        request_id,
+                        format!("send StandaloneDecode failed: {e}"),
+                    ));
+                    continue;
+                }
+                let resp = match recv_response_quic(&mut worker_streams[domain].1, rt.handle()) {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        failed_cp1.push((
+                            request_id,
+                            format!("recv StandaloneDecodeDone failed: {e}"),
+                        ));
+                        continue;
+                    }
+                };
+                match resp {
+                    WorkerResponse::DecodeDone { logits_bytes, .. } => logits_bytes
+                        .chunks_exact(4)
+                        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                        .collect::<Vec<f32>>(),
+                    WorkerResponse::Error { message, .. } => {
+                        failed_cp1.push((
+                            request_id,
+                            format!("worker {domain} standalone decode error: {message}"),
+                        ));
+                        continue;
+                    }
+                    other => {
+                        failed_cp1.push((
+                            request_id,
+                            format!("unexpected response from worker {domain}: {other:?}"),
+                        ));
+                        continue;
+                    }
+                }
+            }
+            ExecutionMode::Ring => stationary_decode(
+                request_id,
+                token,
+                position,
+                capacity_tickets,
+                starter_domain,
+                token_offset,
+                decode_horizon,
+                layers,
+                worker_streams,
+                rt,
+            )?,
+        };
         if logits_vec.len() != vocab_size {
             eprintln!(
                 "[coordinator] request {request_id} logits size mismatch: expected {vocab_size}, got {}",
                 logits_vec.len()
             );
+            if matches!(execution, ExecutionMode::Cp1 { .. }) {
+                failed_cp1.push((
+                    request_id,
+                    format!(
+                        "logits size mismatch: expected {vocab_size}, got {}",
+                        logits_vec.len()
+                    ),
+                ));
+            }
             continue;
         }
 
@@ -1954,6 +2555,9 @@ fn decode_iteration(
             Ok(t) => t as u32,
             Err(e) => {
                 eprintln!("[coordinator] request {request_id} sample_token failed: {e}");
+                if matches!(execution, ExecutionMode::Cp1 { .. }) {
+                    failed_cp1.push((request_id, format!("sample_token failed: {e}")));
+                }
                 continue;
             }
         };
@@ -1961,9 +2565,18 @@ fn decode_iteration(
         req.generated_ids.push(next_token);
         req.next_token = next_token as i64;
         req.next_position = position + 1;
-        // The next step starts at this step's final finisher (producer
-        // rotation), matching the golden self-driving decode reference.
-        req.next_starter = continuation_final_finisher(starter_domain, layers, domains)?;
+        match execution {
+            ExecutionMode::Ring => {
+                // The next step starts at this step's final finisher
+                // (producer rotation), matching the golden self-driving
+                // decode reference.
+                req.next_starter = continuation_final_finisher(starter_domain, layers, domains)?;
+            }
+            ExecutionMode::Cp1 { .. } => {
+                // Standalone decode has no ring starter rotation.
+                req.next_starter = 0;
+            }
+        }
 
         if Some(next_token) == eos_token {
             req.finish_reason = Some("stop".to_string());
@@ -1974,7 +2587,10 @@ fn decode_iteration(
         }
     }
 
-    Ok(completed)
+    Ok(DecodeIterationOutcome {
+        completed,
+        failed_cp1,
+    })
 }
 
 /// Legacy Q-ring decode iteration (pre-merge mainline decode): broadcasts one
@@ -2730,6 +3346,10 @@ pub fn run() {
         "[coordinator] scheduling policy: {}",
         scheduling_policy.name()
     );
+    println!(
+        "[coordinator] dispatch mode: {}",
+        args.dispatch_mode.as_str()
+    );
 
     // Load tokenizer and config
     let config_path = Path::new(&args.model_dir).join("config.json");
@@ -3099,6 +3719,7 @@ pub fn run() {
                         args.capacity_aware,
                         args.session_continuation_tokens,
                         args.num_domains,
+                        args.dispatch_mode,
                         &rejected_counter,
                         &groups_rejected_counter,
                         now_ms,
@@ -3129,17 +3750,59 @@ pub fn run() {
                     .iter()
                     .map(|entry| entry.profile.to_view(now_ms, false))
                     .collect();
-                let probes: Vec<PendingProbe> = scheduler
-                    .pending_entries()
-                    .iter()
-                    .map(|entry| {
-                        if entry.job.append {
-                            PendingProbe::Append
-                        } else {
-                            match probe_pending_admission(
-                                &entry.job,
-                                entry.profile.prompt_tokens,
+                // 004 FR-403: dispatch kind recorded per pending index for the
+                // selected entry (ring mode has no decision table and always
+                // runs the legacy ring path).
+                let mut dispatch_kinds: Vec<Option<DispatchDecision>> = Vec::new();
+                let probes: Vec<PendingProbe> = if args.dispatch_mode == DispatchMode::Ring {
+                    scheduler
+                        .pending_entries()
+                        .iter()
+                        .map(|entry| {
+                            if entry.job.append {
+                                PendingProbe::Append
+                            } else {
+                                match probe_pending_admission(
+                                    &entry.job,
+                                    entry.profile.prompt_tokens,
+                                    &ledger_used,
+                                    &config,
+                                    &worker_capacities,
+                                    &raw_capacity_mb,
+                                    args.activation_reserve_mb,
+                                    &args.chunk_sizes,
+                                    args.capacity_aware,
+                                    args.session_continuation_tokens,
+                                    args.num_domains,
+                                ) {
+                                    PendingAdmission::Admissible => PendingProbe::Admissible,
+                                    PendingAdmission::WaitForCapacity => {
+                                        PendingProbe::WaitForCapacity
+                                    }
+                                    PendingAdmission::Reject { reason } => {
+                                        PendingProbe::Reject(reason)
+                                    }
+                                }
+                            }
+                        })
+                        .collect()
+                } else {
+                    let occupancy = domain_occupancy(&scheduler, raw_capacity_mb.len());
+                    scheduler
+                        .pending_entries()
+                        .iter()
+                        .map(|entry| {
+                            if entry.job.append {
+                                dispatch_kinds.push(None);
+                                return PendingProbe::Reject(
+                                    "keep_kv_requires_ring".to_string(),
+                                );
+                            }
+                            let (probe, kind) = probe_pending_dispatch(
+                                args.dispatch_mode,
+                                entry,
                                 &ledger_used,
+                                &occupancy,
                                 &config,
                                 &worker_capacities,
                                 &raw_capacity_mb,
@@ -3148,14 +3811,12 @@ pub fn run() {
                                 args.capacity_aware,
                                 args.session_continuation_tokens,
                                 args.num_domains,
-                            ) {
-                                PendingAdmission::Admissible => PendingProbe::Admissible,
-                                PendingAdmission::WaitForCapacity => PendingProbe::WaitForCapacity,
-                                PendingAdmission::Reject { reason } => PendingProbe::Reject(reason),
-                            }
-                        }
-                    })
-                    .collect();
+                            );
+                            dispatch_kinds.push(kind);
+                            probe
+                        })
+                        .collect()
+                };
                 let plan = plan_pending_decisions(
                     &pending_view,
                     &probes,
@@ -3163,6 +3824,9 @@ pub fn run() {
                     scheduling_policy.as_ref(),
                     now_ms,
                 );
+                let selected_dispatch = plan
+                    .selected
+                    .and_then(|index| dispatch_kinds.get(index).copied().flatten());
                 let (selected, rejected_entries) = apply_pending_plan(&mut scheduler, &plan);
                 for (entry, reason) in rejected_entries {
                     reject_request(
@@ -3266,6 +3930,94 @@ pub fn run() {
                                 &groups_rejected_counter,
                                 now_ms,
                             );
+                        }
+                    } else if let Some(DispatchDecision::Cp1 { domain }) = selected_dispatch {
+                        // 004 FR-403: single-domain CP=1 standalone prefill.
+                        // keep_kv was already rejected in the probe; keep the
+                        // fail-closed guard here as well.
+                        if job.keep_kv {
+                            reject_request(
+                                job,
+                                "keep_kv_requires_ring".to_string(),
+                                &mut groups,
+                                &mut trace_sink,
+                                &rejected_counter,
+                                &groups_rejected_counter,
+                                now_ms,
+                            );
+                        } else {
+                            let group_domain =
+                                group_domains.get(domain).copied().unwrap_or(domain as u64);
+                            if let Err(error) = groups
+                                .create(job_request_id, 1, vec![group_domain], now_ms)
+                                .and_then(|_| groups.begin_forming(job_request_id, now_ms))
+                            {
+                                // Fail closed: a group-record anomaly must never
+                                // let prefill run untracked.
+                                let reason = format!("group_formation_failed: {error}");
+                                reject_request(
+                                    job,
+                                    reason,
+                                    &mut groups,
+                                    &mut trace_sink,
+                                    &rejected_counter,
+                                    &groups_rejected_counter,
+                                    now_ms,
+                                );
+                            } else {
+                                match prefill_standalone_request(
+                                    job,
+                                    &tokenizer,
+                                    &config,
+                                    &mut guard,
+                                    domain,
+                                    &raw_capacity_mb,
+                                    args.activation_reserve_mb,
+                                    &mut kv_ledger,
+                                    &rt,
+                                    args.export_logits_dir.as_deref(),
+                                ) {
+                                    Ok(active_req) => {
+                                        active_counter.fetch_add(1, Ordering::SeqCst);
+                                        trace_sink.set_request_cp_degree(job_request_id, 1);
+                                        match groups.activate(job_request_id, now_ms) {
+                                            Ok(()) => {
+                                                groups_formed_counter
+                                                    .fetch_add(1, Ordering::SeqCst);
+                                                trace_sink.group_active(job_request_id, now_ms);
+                                            }
+                                            Err(error) => {
+                                                eprintln!(
+                                                    "[coordinator] request {job_request_id} group activate failed: {error}"
+                                                );
+                                            }
+                                        }
+                                        trace_sink.prefill_accepted(
+                                            active_req.request_id,
+                                            kv_ledger
+                                                .reserved_bytes(active_req.request_id)
+                                                .unwrap_or_default()
+                                                .to_vec(),
+                                            active_req.prompt_tokens,
+                                            active_req.max_tokens,
+                                        );
+                                        scheduler.add_active(active_req);
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[coordinator] standalone prefill failed: {e}");
+                                        if let Err(error) =
+                                            groups.fail(job_request_id, e.clone(), now_ms)
+                                        {
+                                            eprintln!(
+                                                "[coordinator] request {job_request_id} group fail record failed: {error}"
+                                            );
+                                        }
+                                        trace_sink.group_failed(job_request_id);
+                                        trace_sink.fail(job_request_id, e);
+                                        // Error result already sent via job.tx in prefill_standalone_request
+                                    }
+                                }
+                            }
                         }
                     } else {
                         let keep_kv = job.keep_kv;
@@ -3386,7 +4138,7 @@ pub fn run() {
                 let sd_decode = std::env::var("HCP_RING_DECODE_SD")
                     .map(|v| v != "0")
                     .unwrap_or(true);
-                let decode_result = if sd_decode {
+                let decode_result: Result<DecodeIterationOutcome, String> = if sd_decode {
                     decode_iteration(
                         &mut scheduler,
                         &mut guard,
@@ -3398,10 +4150,51 @@ pub fn run() {
                     )
                 } else {
                     decode_iteration_legacy(&mut scheduler, &mut guard, eos_token, vocab_size, &rt)
+                        .map(|completed| DecodeIterationOutcome {
+                            completed,
+                            failed_cp1: Vec::new(),
+                        })
                 };
                 match decode_result {
-                    Ok(completed) => {
+                    Ok(outcome) => {
                         trace_sink.decode_step(&batch_ids);
+                        // 004 FR-403: CP=1 per-request failure isolation. Only
+                        // the failed request is torn down; its KV lives on the
+                        // owning domain only.
+                        for (request_id, e) in outcome.failed_cp1 {
+                            if let Some(req) = scheduler.remove_active(request_id) {
+                                active_counter.fetch_sub(1, Ordering::SeqCst);
+                                kv_ledger.release(request_id);
+                                session_bindings.remove(&request_id);
+                                session_remove_by_request(&mut sessions, request_id);
+                                let reason = format!("standalone decode failed: {e}");
+                                let now_ms = trace_sink.elapsed_ms();
+                                if let Err(error) =
+                                    groups.fail(request_id, reason.clone(), now_ms)
+                                {
+                                    eprintln!(
+                                        "[coordinator] request {request_id} group fail record failed: {error}"
+                                    );
+                                }
+                                trace_sink.group_failed(request_id);
+                                trace_sink.fail(request_id, reason);
+                                if let ExecutionMode::Cp1 { domain } = req.execution {
+                                    release_request_on_domain(
+                                        &mut guard,
+                                        domain as usize,
+                                        request_id,
+                                        &rt,
+                                    );
+                                }
+                                let _ = req.result_tx.send(InferenceResult {
+                                    text: format!("[error: standalone decode failed: {e}]"),
+                                    prompt_tokens: req.prompt_tokens,
+                                    completion_tokens: req.generated_ids.len(),
+                                    finish_reason: Some("error".to_string()),
+                                });
+                            }
+                        }
+                        let completed = outcome.completed;
                         // Emit streaming chunks for all active requests.
                         for req in scheduler.active_requests_mut().values_mut() {
                             if let Some(ref chunk_tx) = req.stream_tx {
@@ -3427,7 +4220,15 @@ pub fn run() {
                             if session_bindings.contains_key(request_id) {
                                 continue;
                             }
-                            for (send, _recv) in guard.iter_mut() {
+                            // 004 FR-403: CP=1 releases only its owning domain;
+                            // ring releases broadcast to every domain.
+                            let execution = scheduler
+                                .active_requests()
+                                .get(request_id)
+                                .map(|req| req.execution)
+                                .unwrap_or(ExecutionMode::Ring);
+                            for domain in execution_release_domains(execution, guard.len()) {
+                                let (send, _recv) = &mut guard[domain];
                                 let cmd = WorkerCommand::ReleaseRequest {
                                     request_id: *request_id,
                                 };
@@ -3580,6 +4381,7 @@ pub fn run() {
                         args.capacity_aware,
                         args.session_continuation_tokens,
                         args.num_domains,
+                        args.dispatch_mode,
                         &rejected_counter,
                         &groups_rejected_counter,
                         now_ms,
@@ -3722,6 +4524,7 @@ mod tests {
             next_position: 0,
             next_starter: 0,
             finish_reason: None,
+            execution: ExecutionMode::Ring,
             result_tx: tx,
             stream_tx: None,
         });
@@ -4512,5 +5315,249 @@ mod tests {
         assert!(failed["group_released_elapsed_ms"].as_u64().is_some());
         assert!(failed["reject_reason"].is_null());
         let _ = std::fs::remove_file(&path);
+    }
+
+    // ===== 004 FR-403 CP=1 dispatch / decode / trace tests =====
+
+    fn active_request_with_execution(request_id: u64, execution: ExecutionMode) -> ActiveRequest {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        ActiveRequest {
+            request_id,
+            prompt: format!("prompt-{request_id}"),
+            max_tokens: 4,
+            temperature: 0.0,
+            top_p: 1.0,
+            prompt_ids: vec![1],
+            prompt_tokens: 1,
+            chunk_boundaries: vec![0, 1],
+            generated_ids: vec![10],
+            next_token: 10,
+            next_position: 1,
+            next_starter: 0,
+            finish_reason: None,
+            execution,
+            result_tx: tx,
+            stream_tx: None,
+        }
+    }
+
+    #[test]
+    fn execution_release_domains_ring_broadcasts_cp1_releases_only_owner() {
+        assert_eq!(execution_release_domains(ExecutionMode::Ring, 3), vec![0, 1, 2]);
+        assert_eq!(
+            execution_release_domains(ExecutionMode::Cp1 { domain: 1 }, 3),
+            vec![1]
+        );
+        assert!(execution_release_domains(ExecutionMode::Cp1 { domain: 5 }, 3).is_empty());
+    }
+
+    #[test]
+    fn cp1_ledger_vector_charges_only_target_domain_and_releases_once() {
+        let mut ledger = ActiveKvReservation::new(vec![1024, 1024]);
+        let mut reserve_vec = vec![0u64; 2];
+        reserve_vec[1] = 320;
+        ledger.try_reserve(7, &reserve_vec).unwrap();
+        // Only the owning domain's used bytes change.
+        assert_eq!(ledger.used_bytes(), &[0u64, 320][..]);
+        assert_eq!(ledger.reserved_bytes(7), Some(&[0u64, 320][..]));
+        ledger.release(7);
+        assert_eq!(ledger.used_bytes(), &[0u64, 0][..]);
+        // Release is exactly-once / idempotent.
+        ledger.release(7);
+        assert_eq!(ledger.used_bytes(), &[0u64, 0][..]);
+    }
+
+    #[test]
+    fn domain_occupancy_collects_cp1_owners_and_ring_activity() {
+        let mut scheduler = BatchScheduler::new(4);
+        scheduler.add_active(active_request_with_execution(
+            5,
+            ExecutionMode::Cp1 { domain: 1 },
+        ));
+        scheduler.add_active(active_request_with_execution(
+            6,
+            ExecutionMode::Cp1 { domain: 0 },
+        ));
+        let occupancy = domain_occupancy(&scheduler, 2);
+        assert_eq!(occupancy.cp1_owner, vec![Some(6), Some(5)]);
+        assert_eq!(occupancy.ring_active, 0);
+        assert_eq!(occupancy.cp1_domains(), vec![0, 1]);
+        assert!(!occupancy.ring_allowed());
+        assert!(!occupancy.free_for_cp1(0));
+
+        let mut scheduler = BatchScheduler::new(4);
+        scheduler.add_active(active_request_with_execution(9, ExecutionMode::Ring));
+        let occupancy = domain_occupancy(&scheduler, 2);
+        assert_eq!(occupancy.cp1_owner, vec![None, None]);
+        assert_eq!(occupancy.ring_active, 1);
+        assert!(occupancy.ring_allowed());
+        assert!(!occupancy.free_for_cp1(0));
+        assert!(!occupancy.free_for_cp1(1));
+    }
+
+    #[test]
+    fn trace_sink_cp1_cp_degree_zeroes_hops_and_ring_is_unchanged() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("hcp_trace_cp1_test_{}.jsonl", std::process::id()));
+        let mut sink = TraceSink::new(Some(path.to_string_lossy().to_string()), 24, 2);
+
+        // CP=1 request: 1 domain, so prefill/decode hops are zero.
+        sink.enqueue(21);
+        sink.set_request_cp_degree(21, 1);
+        sink.group_active(21, 5);
+        sink.prefill_accepted(21, vec![0, 36864], 4, 3);
+        sink.decode_step(&[21]);
+        sink.decode_step(&[21]);
+        sink.group_released(21);
+        sink.complete(21, Some("length".to_string()), vec![0, 36864]);
+
+        // Ring request in the same sink keeps layers * (domains - 1).
+        sink.enqueue(22);
+        sink.group_active(22, 6);
+        sink.prefill_accepted(22, vec![36864, 36864], 4, 3);
+        sink.decode_step(&[22]);
+        sink.group_released(22);
+        sink.complete(22, Some("length".to_string()), vec![36864, 36864]);
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        let records: Vec<serde_json::Value> = content
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["request_id"], 21);
+        assert_eq!(records[0]["cp_degree"], 1);
+        assert_eq!(records[0]["prefill_hops"], 0);
+        assert_eq!(records[0]["decode_hops"], 0);
+        assert_eq!(records[1]["request_id"], 22);
+        assert_eq!(records[1]["cp_degree"], 2);
+        assert_eq!(records[1]["prefill_hops"], 24);
+        assert_eq!(records[1]["decode_hops"], 24);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn probe_pending_dispatch_returns_cp1_kinds_and_ring_fallback() {
+        let config = test_model_config();
+        let raw = [1u64, 1];
+        let ledger_used = [0u64, 0];
+        let worker_caps = [1u64, 1];
+        let empty = DomainOccupancy::for_domains(2);
+        let job = job_for_test(1);
+        let profile = RequestProfile::for_job(&job, 8);
+        let entry = PendingJob { job, profile };
+
+        // CP=1 mode with an empty ledger: admissible on the lowest free domain.
+        let (probe, kind) = probe_pending_dispatch(
+            DispatchMode::Cp1,
+            &entry,
+            &ledger_used,
+            &empty,
+            &config,
+            &worker_caps,
+            &raw,
+            0,
+            &None,
+            false,
+            0,
+            2,
+        );
+        assert_eq!(probe, PendingProbe::Admissible);
+        assert_eq!(kind, Some(DispatchDecision::Cp1 { domain: 0 }));
+
+        // An occupied domain 0 is skipped for CP=1.
+        let occupied = DomainOccupancy {
+            cp1_owner: vec![Some(3), None],
+            ring_active: 0,
+        };
+        let (probe, kind) = probe_pending_dispatch(
+            DispatchMode::Cp1,
+            &entry,
+            &[0, 0],
+            &occupied,
+            &config,
+            &worker_caps,
+            &raw,
+            0,
+            &None,
+            false,
+            0,
+            2,
+        );
+        assert_eq!(probe, PendingProbe::Admissible);
+        assert_eq!(kind, Some(DispatchDecision::Cp1 { domain: 1 }));
+
+        // Workspace reserve alone exceeds capacity: CP=1 mode rejects with a
+        // `capacity:` reason and no dispatch kind.
+        let (probe, kind) = probe_pending_dispatch(
+            DispatchMode::Cp1,
+            &entry,
+            &[0, 0],
+            &empty,
+            &config,
+            &worker_caps,
+            &raw,
+            1,
+            &None,
+            false,
+            0,
+            2,
+        );
+        match probe {
+            PendingProbe::Reject(reason) => assert!(reason.starts_with("capacity:")),
+            other => panic!("expected capacity reject, got {other:?}"),
+        }
+        assert_eq!(kind, None);
+
+        // Adaptive with both paths impossible: ring reason wins.
+        let (probe, kind) = probe_pending_dispatch(
+            DispatchMode::Adaptive,
+            &entry,
+            &[0, 0],
+            &empty,
+            &config,
+            &worker_caps,
+            &raw,
+            1,
+            &None,
+            false,
+            0,
+            2,
+        );
+        match probe {
+            PendingProbe::Reject(reason) => assert!(reason.starts_with("capacity:")),
+            other => panic!("expected capacity reject, got {other:?}"),
+        }
+        assert_eq!(kind, None);
+
+        // keep_kv is rejected under every non-ring mode before any probe.
+        let mut keep_job = job_for_test(2);
+        keep_job.keep_kv = true;
+        let keep_profile = RequestProfile::for_job(&keep_job, 8);
+        let keep_entry = PendingJob {
+            job: keep_job,
+            profile: keep_profile,
+        };
+        for mode in [DispatchMode::Cp1, DispatchMode::Adaptive] {
+            let (probe, kind) = probe_pending_dispatch(
+                mode,
+                &keep_entry,
+                &[0, 0],
+                &empty,
+                &config,
+                &worker_caps,
+                &raw,
+                0,
+                &None,
+                false,
+                0,
+                2,
+            );
+            assert_eq!(
+                probe,
+                PendingProbe::Reject("keep_kv_requires_ring".to_string())
+            );
+            assert_eq!(kind, None);
+        }
     }
 }
