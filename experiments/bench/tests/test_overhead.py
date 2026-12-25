@@ -263,6 +263,30 @@ class SummarizeRingBlocksTest(unittest.TestCase):
         self.assertIsNone(out[0]["recv_compute_ratio_total"])
         self.assertEqual(out[0]["compute_share"], 0.0)
 
+    def test_layer_distribution_fields(self):
+        receipts = parse_ring_worker_log(_two_block_log())
+        blocks = group_ring_blocks(receipts)
+        out = summarize_ring_blocks(blocks, _trace_records(), 4)
+        first = out[0]
+        self.assertEqual(first["recv_ms_layer_min"], 10.0)
+        self.assertEqual(first["recv_ms_layer_median"], 11.5)
+        self.assertEqual(first["recv_ms_layer_max"], 13.0)
+        self.assertEqual(first["peak_recv_layer"], 3)
+        self.assertEqual(first["compute_ms_layer_min"], 1.0)
+        self.assertEqual(first["compute_ms_layer_median"], 1.0)
+        self.assertEqual(first["compute_ms_layer_max"], 1.0)
+        self.assertEqual(len(first["layer_events"]), 4)
+        self.assertEqual(
+            first["layer_events"][1],
+            {
+                "layer": 1,
+                "micro_blocks": 1,
+                "bytes": 1001,
+                "recv_ms": 11.0,
+                "compute_ms": 1.0,
+            },
+        )
+
 
 class BuildAndRenderTest(unittest.TestCase):
     def test_build_overhead_report_structure(self):
@@ -289,6 +313,10 @@ class BuildAndRenderTest(unittest.TestCase):
         self.assertIn("| 1 | 105 | 1529 | 1531 | 35026 | 38673 | 2 | 33495 | 3647 | 37144 |", md)
         self.assertIn("| 2 | 200000 | n/a | n/a | n/a | 5 | n/a | n/a | n/a | n/a |", md)
         self.assertIn("| worker0 | 1 | 4 | 4006 | 46.0 | 4.0 | 11.5 | 0.08 |", md)
+        self.assertIn("Per-layer recv/compute distribution", md)
+        self.assertIn(
+            "| worker0 | 1 | 4 | 10.0 | 11.5 | 13.0 | 3 | 1.0 | 1.0 | 1.0 |", md
+        )
 
 
 class CliOverheadTest(unittest.TestCase):

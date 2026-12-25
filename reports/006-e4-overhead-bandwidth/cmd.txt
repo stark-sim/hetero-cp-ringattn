@@ -1,0 +1,41 @@
+# 006 e4-overhead-bandwidth / S6-3 — E4 开销分解 + GQA wire + 带宽敏感 复跑命令
+# 运行时间: 2026-12-25T08:21:58Z (UTC；本地 CST 16:21)
+# 代码基线: 16505ed (S6-2 graph evidence；S6-2 实现 2b513eb wire.py/overhead.py/cli.py，
+#   S6-3 同提交新增 scripts/run_e4_overhead_analysis.sh + reports/006 与 overhead 逐层分布字段)
+# 无 Rust 改动：git diff 3f2b5cd..HEAD -- rust/ 为空；
+#   未做物理限速注入（dnctl/pfctl/tc 需 root，未实施；带宽扫描为标定后的线性模型）。
+# 原始产物写入 reports/006-e4-overhead-bandwidth/raw/ (已由 .gitignore 的 reports/**/raw/ 忽略)。
+
+## 0. 输入（复用 005 S5-4 ring 实跑 raw，不重跑服务）
+#   reports/005-e2-dispatch-comparison/raw/ring_trace.jsonl
+#   reports/005-e2-dispatch-comparison/raw/ring_worker0.log
+#   reports/005-e2-dispatch-comparison/raw/ring_worker1.log
+#   reports/005-e2-dispatch-comparison/raw/cp1_trace.jsonl  (crossover baseline，可选)
+
+## 1. 静态检查
+cd /Users/stark_sim/workspace/hetero_projects/hetero-cp-ringattn
+bash -n scripts/run_e4_overhead_analysis.sh
+python3 -m py_compile experiments/bench/*.py experiments/bench/tests/*.py
+python3 -m unittest discover -s experiments/bench/tests -p 'test_*.py'
+# 结果：bash -n OK；py_compile OK；Ran 115 tests OK
+
+## 2. 分析（复用 005 raw）
+SKIP_RING=1 PHASE=analyze bash scripts/run_e4_overhead_analysis.sh
+# 等价单命令（脚本 analyze 阶段内部调用）：
+python3 -m experiments.bench.cli overhead \
+  --coord-trace reports/005-e2-dispatch-comparison/raw/ring_trace.jsonl \
+  --worker-log worker0=reports/005-e2-dispatch-comparison/raw/ring_worker0.log \
+  --worker-log worker1=reports/005-e2-dispatch-comparison/raw/ring_worker1.log \
+  --cp1-trace reports/005-e2-dispatch-comparison/raw/cp1_trace.jsonl \
+  --out-json reports/006-e4-overhead-bandwidth/raw/e4_overhead_report.json \
+  --out-md reports/006-e4-overhead-bandwidth/raw/e4_overhead_report.md
+# 结果：exit 0；wire check expanded_matches=True two_worker_chunk_sum_matches=True gqa_expansion=7
+#   bandwidth calibration: kbytes_per_s=145.438 n=186 excluded_non_positive=6
+#   crossover_expanded=2789.805/4875.811/1187.574/2294.249 kB/s
+#   crossover_compact=398.544/696.544/169.653/327.75 kB/s
+#   failed 0 -> 生成 raw/e4_overhead_report.{json,md} + reports/006-e4-overhead-bandwidth/summary.md
+
+## 3. 重跑 ring 臂（可选；本次报告直接复用 005 S5-4 raw，未重跑服务）
+# PHASE=all bash scripts/run_e4_overhead_analysis.sh
+# PHASE=ring bash scripts/run_e4_overhead_analysis.sh   # 委托给 005 脚本 PHASE=ring（两域 Mac+laptop）
+# SKIP_RING=1 PHASE=all bash scripts/run_e4_overhead_analysis.sh  # 跳过 ring，仅 analyze

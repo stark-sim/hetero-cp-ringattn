@@ -243,6 +243,14 @@ def _completed_requests(trace_records: List[Dict[str, Any]]) -> List[Dict[str, A
     return eligible
 
 
+def _median(values: List[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2 == 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
 def summarize_ring_blocks(
     blocks: List[List[Dict[str, Any]]],
     trace_records: List[Dict[str, Any]],
@@ -267,16 +275,34 @@ def summarize_ring_blocks(
         bytes_total = 0
         recv_total = 0.0
         compute_total = 0.0
+        recv_layers: List[float] = []
+        compute_layers: List[float] = []
+        layer_events: List[Dict[str, Any]] = []
         for receipt in block:
             micro = int(receipt["micro_blocks"])
-            bytes_total += int(receipt["bytes"]) * micro
-            recv_total += float(receipt["recv_ms"]) * micro
-            compute_total += float(receipt["compute_ms"]) * micro
+            layer_bytes = int(receipt["bytes"])
+            layer_recv = float(receipt["recv_ms"])
+            layer_compute = float(receipt["compute_ms"])
+            bytes_total += layer_bytes * micro
+            recv_total += layer_recv * micro
+            compute_total += layer_compute * micro
+            recv_layers.append(layer_recv)
+            compute_layers.append(layer_compute)
+            layer_events.append(
+                {
+                    "layer": receipt["layer"],
+                    "micro_blocks": micro,
+                    "bytes": layer_bytes,
+                    "recv_ms": layer_recv,
+                    "compute_ms": layer_compute,
+                }
+            )
         ratio_total = (
             recv_total / compute_total if compute_total > 0.0 else None
         )
         denom = recv_total + compute_total
         compute_share = compute_total / denom if denom > 0.0 else None
+        peak_layer = max(block, key=lambda r: float(r["recv_ms"]))
         summaries.append(
             {
                 "request_id": rid,
@@ -292,6 +318,14 @@ def summarize_ring_blocks(
                 "compute_share": (
                     round(compute_share, 6) if compute_share is not None else None
                 ),
+                "recv_ms_layer_min": round(min(recv_layers), 3),
+                "recv_ms_layer_median": round(_median(recv_layers), 3),
+                "recv_ms_layer_max": round(max(recv_layers), 3),
+                "peak_recv_layer": peak_layer["layer"],
+                "compute_ms_layer_min": round(min(compute_layers), 3),
+                "compute_ms_layer_median": round(_median(compute_layers), 3),
+                "compute_ms_layer_max": round(max(compute_layers), 3),
+                "layer_events": layer_events,
             }
         )
     return summaries
@@ -566,6 +600,32 @@ def render_overhead_markdown(report: Dict[str, Any]) -> str:
                         compute=fmt2(block.get("compute_ms_total")),
                         ratio=fmt2(block.get("recv_compute_ratio_total")),
                         share=fmt2(block.get("compute_share")),
+                    )
+                )
+        lines.append("")
+        lines.append("## Per-layer recv/compute distribution (worker receipts)")
+        lines.append("")
+        lines.append(
+            "| worker | request_id | layers | recv_ms_min | recv_ms_median | "
+            "recv_ms_max | peak_recv_layer | compute_ms_min | "
+            "compute_ms_median | compute_ms_max |"
+        )
+        lines.append("|---|---|---|---|---|---|---|---|---|---|")
+        for name in sorted(workers):
+            for block in workers[name].get("blocks", []):
+                lines.append(
+                    "| {name} | {rid} | {layers} | {rmin} | {rmed} | {rmax} | "
+                    "{peak} | {cmin} | {cmed} | {cmax} |".format(
+                        name=name,
+                        rid=_cell(block.get("request_id")),
+                        layers=_cell(block.get("layers")),
+                        rmin=_cell(block.get("recv_ms_layer_min")),
+                        rmed=_cell(block.get("recv_ms_layer_median")),
+                        rmax=_cell(block.get("recv_ms_layer_max")),
+                        peak=_cell(block.get("peak_recv_layer")),
+                        cmin=_cell(block.get("compute_ms_layer_min")),
+                        cmed=_cell(block.get("compute_ms_layer_median")),
+                        cmax=_cell(block.get("compute_ms_layer_max")),
                     )
                 )
     wire_check = report.get("wire_check")
