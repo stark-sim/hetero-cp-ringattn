@@ -1,4 +1,4 @@
-"""Unit tests for E3 capacity boundary model + scan (008, FR-801)."""
+"""Unit tests for E3 capacity boundary model + scan (008, FR-801/FR-802)."""
 
 from __future__ import annotations
 
@@ -24,10 +24,12 @@ from experiments.bench.capacity import (
     assignee_for,
     capacity_geometry,
     capacity_scan,
+    check_admission_log,
     evaluate_demand,
     evaluate_standalone_demand,
     frozen_assignee_sequence,
     kv_budgets_bytes,
+    parse_coordinator_capacity_log,
     plan_chunk_sizes,
     raw_capacity_bytes,
     render_capacity_markdown,
@@ -45,6 +47,60 @@ QWEN_GEOM = {
     "head_dim": 64,
     "elem_bytes": 2,
 }
+
+SAMPLE_CAPACITIES = (
+    "[coordinator] worker capacities after 1536 MiB activation reserve: "
+    "[6656, 4969] MiB"
+)
+SAMPLE_REJECTION = (
+    "[coordinator] request 3 rejected: capacity: no single domain fits request: "
+    "KV admission domain 0: active=0 + required_kv=2457612288 + "
+    "workspace=6291456000 > capacity=8589934592 bytes"
+)
+
+
+def _fmt_list(values):
+    return ", ".join(str(v) for v in values)
+
+
+def _standalone_line(est, rid=1, domain=0, active=None, status="accepted"):
+    active_list = [0, 0] if active is None else list(active)
+    return (
+        f"[coordinator] standalone request {rid} domain {domain} "
+        f"KV byte admission: p_kv=[{_fmt_list(est['p_kv_bytes_per_domain'])}] "
+        f"d_kv=[{_fmt_list(est['d_kv_bytes_per_domain'])}] "
+        f"workspace=[{_fmt_list(est['workspace_bytes_per_domain'])}] "
+        f"active=[{_fmt_list(active_list)}] "
+        f"total_kv=[{_fmt_list(est['total_kv_bytes_per_domain'])}] "
+        f"bytes_per_token_per_layer={est['bytes_per_token_per_layer']} "
+        f"status={status}"
+    )
+
+
+def _service_line(est, rid=1, active=None, status="accepted"):
+    active_list = [0, 0] if active is None else list(active)
+    return (
+        f"[coordinator] service request {rid} KV byte admission: "
+        f"p_kv=[{_fmt_list(est['p_kv_bytes_per_domain'])}] "
+        f"d_kv=[{_fmt_list(est['d_kv_bytes_per_domain'])}] "
+        f"workspace=[{_fmt_list(est['workspace_bytes_per_domain'])}] "
+        f"active=[{_fmt_list(active_list)}] "
+        f"total_kv=[{_fmt_list(est['total_kv_bytes_per_domain'])}] "
+        f"bytes_per_token_per_layer={est['bytes_per_token_per_layer']} "
+        f"status={status}"
+    )
+
+
+def _service_est(raw, tickets, prompt, request_id=1, max_tokens=2, aware=False):
+    chunks = plan_chunk_sizes(
+        prompt, len(tickets), capacity_aware=aware, tickets=tickets
+    )
+    caps = service_layer_capacities_sd(
+        tickets, request_id, chunks, max_tokens, 24, None
+    )
+    return evaluate_demand(
+        raw, [0] * len(tickets), chunks, caps, QWEN_GEOM, 1536
+    )
 
 
 class GeometryBudgetTest(unittest.TestCase):
@@ -574,6 +630,564 @@ class CliCapacityScanTest(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("capacity-scan:", proc.stderr)
+
+
+class AdmissionLogParseTest(unittest.TestCase):
+    def test_parse_three_line_families(self):
+        sa = evaluate_standalone_demand(
+            [8192, 6505], [0, 0], 0, 64, 2, 24, QWEN_GEOM, 1536
+        )
+        sv = _service_est([8192, 6505], [6656, 4969], 105, request_id=1)
+        log = "\n".join(
+            [
+                SAMPLE_CAPACITIES,
+                _standalone_line(sa, rid=1, domain=0),
+                _service_line(sv, rid=1),
+                SAMPLE_REJECTION,
+                "[coordinator] KV byte admission: malformed line",
+                "[coordinator] some unrelated line",
+                "",
+            ]
+        )
+        parsed = parse_coordinator_capacity_log(log)
+        self.assertEqual(
+            parsed["capacities"],
+            {"reserve_mb": 1536, "tickets_mib": [6656, 4969]},
+        )
+        self.assertEqual(len(parsed["admissions"]), 2)
+        first, second = parsed["admissions"]
+        self.assertEqual(first["kind"], "standalone")
+        self.assertEqual(first["request_id"], 1)
+        self.assertEqual(first["domain"], 0)
+        self.assertEqual(first["p_kv"], [786432])
+        self.assertEqual(first["d_kv"], [24576])
+        self.assertEqual(first["workspace"], [1610612736])
+        self.assertEqual(first["active"], [0, 0])
+        self.assertEqual(first["total_kv"], [811008])
+        self.assertEqual(first["bytes_per_token_per_layer"], 512)
+        self.assertEqual(first["status"], "accepted")
+        self.assertEqual(second["kind"], "service")
+        self.assertIsNone(second["domain"])
+        self.assertEqual(second["p_kv"], [651264, 638976])
+        self.assertEqual(second["d_kv"], [13824, 10752])
+        self.assertEqual(
+            parsed["rejections"],
+            [
+                {
+                    "request_id": 3,
+                    "domain": 0,
+                    "active": 0,
+                    "required_kv": 2457612288,
+                    "workspace": 6291456000,
+                    "capacity": 8589934592,
+                }
+            ],
+        )
+        self.assertEqual(parsed["unparsed_admission_lines"], 1)
+
+    def test_parse_non_numeric_field_counts_unparsed(self):
+        log = (
+            "[coordinator] standalone request 9 domain 0 KV byte admission: "
+            "p_kv=[oops] d_kv=[1] workspace=[2] active=[0, 0] "
+            "total_kv=[3] bytes_per_token_per_layer=512 status=accepted"
+        )
+        parsed = parse_coordinator_capacity_log(log)
+        self.assertEqual(parsed["admissions"], [])
+        self.assertEqual(parsed["unparsed_admission_lines"], 1)
+
+    def test_parse_empty_and_no_capacity_line(self):
+        parsed = parse_coordinator_capacity_log("")
+        self.assertIsNone(parsed["capacities"])
+        self.assertEqual(parsed["admissions"], [])
+        self.assertEqual(parsed["rejections"], [])
+        self.assertEqual(parsed["unparsed_admission_lines"], 0)
+
+
+class AdmissionLogCheckTest(unittest.TestCase):
+    RAW = [8192, 6505]
+    RESERVE = 1536
+    TICKETS = [6656, 4969]
+
+    def _check(self, log, **kwargs):
+        defaults = {
+            "raw_capacities_mib": self.RAW,
+            "reserve_mb": self.RESERVE,
+            "geometry": QWEN_GEOM,
+        }
+        defaults.update(kwargs)
+        return check_admission_log(log, **defaults)
+
+    def test_ok_log_standalone_even_and_aware(self):
+        sa = evaluate_standalone_demand(
+            self.RAW, [0, 0], 0, 64, 2, 24, QWEN_GEOM, self.RESERVE
+        )
+        even_est = _service_est(
+            self.RAW, self.TICKETS, 105, request_id=1, max_tokens=2, aware=False
+        )
+        aware_est = _service_est(
+            self.RAW, self.TICKETS, 105, request_id=2, max_tokens=2, aware=True
+        )
+        log = "\n".join(
+            [
+                SAMPLE_CAPACITIES,
+                _standalone_line(sa, rid=1, domain=0),
+                _service_line(even_est, rid=1),
+                _service_line(aware_est, rid=2),
+                "",
+            ]
+        )
+        res = self._check(log, max_tokens=2, prompts=[64, 105, 105])
+        self.assertEqual(res["checked"], 4)
+        self.assertEqual(res["mismatches"], 0, msg=res["details"])
+        self.assertEqual(res["skipped"], 0)
+        self.assertEqual(res["unparsed_admission_lines"], 0)
+        self.assertEqual(
+            [d["kind"] for d in res["details"]],
+            ["capacities", "admission", "admission", "admission"],
+        )
+        self.assertEqual(res["details"][1]["computed"]["prompt_tokens"], 64)
+        self.assertEqual(res["details"][1]["computed"]["max_tokens"], 2)
+        self.assertEqual(res["details"][2]["computed"]["chunk_mode"], "even")
+        self.assertEqual(res["details"][2]["computed"]["chunks"], [53, 52])
+        self.assertEqual(res["details"][2]["computed"]["decode_counts"], [27, 21])
+        self.assertEqual(
+            res["details"][3]["computed"]["chunk_mode"], "capacity_aware"
+        )
+        self.assertEqual(res["details"][3]["computed"]["chunks"], [60, 45])
+
+    def test_capacities_line_mismatch(self):
+        log = (
+            "[coordinator] worker capacities after 1536 MiB activation reserve: "
+            "[6656, 1234] MiB\n"
+        )
+        res = self._check(log)
+        self.assertEqual(res["checked"], 1)
+        self.assertEqual(res["mismatches"], 1)
+        self.assertFalse(res["details"][0]["ok"])
+        self.assertIn(
+            "tickets[1] log=1234 expected=4969",
+            res["details"][0]["mismatches"][0],
+        )
+        res2 = self._check(
+            "[coordinator] worker capacities after 1024 MiB activation reserve: "
+            "[6656, 4969] MiB\n"
+        )
+        self.assertTrue(
+            any(
+                "reserve_mb log=1024 expected=1536" in m
+                for m in res2["details"][0]["mismatches"]
+            )
+        )
+
+    def test_standalone_tamper_detected(self):
+        sa = evaluate_standalone_demand(
+            self.RAW, [0, 0], 0, 64, 2, 24, QWEN_GEOM, self.RESERVE
+        )
+        line = _standalone_line(sa)
+        d_kv0 = sa["d_kv_bytes_per_domain"][0]
+        total0 = sa["total_kv_bytes_per_domain"][0]
+        ws0 = sa["workspace_bytes_per_domain"][0]
+        res = self._check(
+            line.replace(
+                "bytes_per_token_per_layer=512",
+                "bytes_per_token_per_layer=256",
+            )
+        )
+        self.assertTrue(
+            any(
+                "bytes_per_token_per_layer" in m
+                for m in res["details"][0]["mismatches"]
+            )
+        )
+        res = self._check(
+            line.replace(f"total_kv=[{total0}]", f"total_kv=[{total0 + 1}]")
+        )
+        self.assertTrue(
+            any("total_kv[0]" in m for m in res["details"][0]["mismatches"])
+        )
+        res = self._check(
+            line.replace(f"workspace=[{ws0}]", f"workspace=[{ws0 + 1}]")
+        )
+        self.assertTrue(
+            any("workspace[0]" in m for m in res["details"][0]["mismatches"])
+        )
+        res = self._check(line, prompts=[65])
+        self.assertTrue(
+            any(
+                "prompt log=64 expected=65" in m
+                for m in res["details"][0]["mismatches"]
+            )
+        )
+        res = self._check(line, max_tokens=3)
+        self.assertTrue(
+            any(
+                "max_tokens log=2 expected=3" in m
+                for m in res["details"][0]["mismatches"]
+            )
+        )
+        res = self._check(
+            line.replace(
+                "active=[0, 0]",
+                f"active=[{self.RAW[0] * BYTES_PER_MIB}, 0]",
+            )
+        )
+        self.assertTrue(
+            any("exceeds capacity" in m for m in res["details"][0]["mismatches"])
+        )
+        res = self._check(
+            line.replace(f"d_kv=[{d_kv0}]", f"d_kv=[{d_kv0 + 1}]")
+        )
+        self.assertTrue(
+            any("d_kv[0]" in m for m in res["details"][0]["mismatches"])
+        )
+
+    def test_service_tamper_detected(self):
+        est = _service_est(
+            self.RAW, self.TICKETS, 105, request_id=1, max_tokens=2, aware=False
+        )
+        line = _service_line(est, rid=1)
+        bad = line.replace("total_kv=[665088, 649728]", "total_kv=[665088]")
+        res = self._check(bad)
+        self.assertIn(
+            "array length mismatch", res["details"][0]["mismatches"][0]
+        )
+        res = self._check(
+            line.replace("service request 1 KV", "service request 1 domain 0 KV")
+        )
+        self.assertTrue(
+            any(
+                "unexpectedly has domain" in m
+                for m in res["details"][0]["mismatches"]
+            )
+        )
+        bad_chunks = [70, 35]
+        bad_p = [c * 24 * 512 for c in bad_chunks]
+        bad_d = est["d_kv_bytes_per_domain"]
+        bad_total = [bad_p[i] + bad_d[i] for i in range(2)]
+        bad_line = (
+            "[coordinator] service request 1 KV byte admission: "
+            f"p_kv=[{_fmt_list(bad_p)}] d_kv=[{_fmt_list(bad_d)}] "
+            "workspace=[1610612736, 1610612736] active=[0, 0] "
+            f"total_kv=[{_fmt_list(bad_total)}] "
+            "bytes_per_token_per_layer=512 status=accepted"
+        )
+        res = self._check(bad_line)
+        self.assertTrue(
+            any("match neither" in m for m in res["details"][0]["mismatches"])
+        )
+        swapped = line.replace("d_kv=[13824, 10752]", "d_kv=[10752, 13824]")
+        res = self._check(swapped, max_tokens=2)
+        self.assertTrue(
+            any(
+                "d_kv[0] log=10752 expected=13824" in m
+                for m in res["details"][0]["mismatches"]
+            )
+        )
+        res = self._check(line, max_tokens=None)
+        self.assertEqual(res["mismatches"], 0)
+        self.assertTrue(
+            any("SD check skipped" in s for s in res["skipped_details"])
+        )
+
+    def test_missing_capacities_line_skipped(self):
+        est = _service_est(
+            self.RAW, self.TICKETS, 105, request_id=1, max_tokens=2, aware=False
+        )
+        log = _service_line(est, rid=1) + "\n"
+        res = self._check(log, max_tokens=2)
+        self.assertEqual(res["checked"], 1)
+        self.assertEqual(res["mismatches"], 0)
+        self.assertGreaterEqual(res["skipped"], 1)
+        self.assertTrue(
+            any(
+                "no worker capacities line" in s for s in res["skipped_details"]
+            )
+        )
+
+    def test_prompts_consumed_in_order(self):
+        sa1 = evaluate_standalone_demand(
+            self.RAW, [0, 0], 0, 64, 2, 24, QWEN_GEOM, self.RESERVE
+        )
+        sa2 = evaluate_standalone_demand(
+            self.RAW, [0, 0], 0, 102, 2, 24, QWEN_GEOM, self.RESERVE
+        )
+        log = (
+            _standalone_line(sa1, rid=1, domain=0)
+            + "\n"
+            + _standalone_line(sa2, rid=2, domain=0)
+            + "\n"
+        )
+        res = self._check(log, max_tokens=2, prompts=[64, 102])
+        self.assertEqual(res["mismatches"], 0)
+        res = self._check(log, max_tokens=2, prompts=[102, 64])
+        self.assertEqual(res["mismatches"], 2)
+        self.assertTrue(
+            any(
+                "prompt log=64 expected=102" in m
+                for m in res["details"][0]["mismatches"]
+            )
+        )
+        self.assertTrue(
+            any(
+                "prompt log=102 expected=64" in m
+                for m in res["details"][1]["mismatches"]
+            )
+        )
+
+    def test_rejection_checks(self):
+        cap_line = (
+            "[coordinator] worker capacities after 6000 MiB activation reserve: "
+            "[2192, 125] MiB"
+        )
+        log = cap_line + "\n" + SAMPLE_REJECTION + "\n"
+        res = check_admission_log(
+            log,
+            [8192, 6125],
+            6000,
+            geometry=QWEN_GEOM,
+            rejected_prompts=[200000],
+        )
+        self.assertEqual(res["checked"], 2)
+        self.assertEqual(res["mismatches"], 0)
+        self.assertEqual(res["skipped"], 0)
+        detail = res["details"][1]
+        self.assertEqual(detail["kind"], "rejection")
+        self.assertEqual(
+            detail["computed"]["expected_required_kv"], 2457612288
+        )
+        self.assertEqual(detail["computed"]["required_token_units"], 200001)
+        res = check_admission_log(
+            log, [8192, 6125], 6000, geometry=QWEN_GEOM
+        )
+        self.assertEqual(res["mismatches"], 0)
+        self.assertEqual(res["skipped"], 1)
+        self.assertTrue(
+            any("required_kv not derived" in s for s in res["skipped_details"])
+        )
+        res = check_admission_log(
+            log.replace(
+                "capacity=8589934592", "capacity=8589934591"
+            ),
+            [8192, 6125],
+            6000,
+            geometry=QWEN_GEOM,
+            rejected_prompts=[200000],
+        )
+        self.assertTrue(
+            any(
+                "capacity log=8589934591 expected=8589934592" in m
+                for m in res["details"][1]["mismatches"]
+            )
+        )
+        res = check_admission_log(
+            log.replace("domain 0:", "domain 5:"),
+            [8192, 6125],
+            6000,
+            geometry=QWEN_GEOM,
+            rejected_prompts=[200000],
+        )
+        self.assertTrue(
+            any(
+                "out of range" in m
+                for m in res["details"][1]["mismatches"]
+            )
+        )
+        tiny = (
+            "[coordinator] request 3 rejected: capacity: no single domain "
+            "fits request: KV admission domain 0: active=0 + required_kv=1 + "
+            "workspace=6291456000 > capacity=8589934592 bytes"
+        )
+        res = check_admission_log(tiny, [8192, 6125], 6000, geometry=QWEN_GEOM)
+        self.assertTrue(
+            any(
+                "not justified" in m for m in res["details"][0]["mismatches"]
+            )
+        )
+
+    def test_unparsed_lines_counted_and_invalid_inputs(self):
+        log = "[coordinator] KV byte admission: malformed\n"
+        res = self._check(log)
+        self.assertEqual(res["checked"], 0)
+        self.assertEqual(res["unparsed_admission_lines"], 1)
+        self.assertGreaterEqual(res["skipped"], 1)
+        with self.assertRaises(ValueError):
+            check_admission_log("", [], 1536, geometry=QWEN_GEOM)
+        with self.assertRaises(ValueError):
+            check_admission_log("", [8192, 6505], -1, geometry=QWEN_GEOM)
+
+
+class RealRawAdmissionLogTest(unittest.TestCase):
+    def _check(
+        self,
+        rel_path,
+        raw,
+        reserve,
+        max_tokens,
+        prompts,
+        rejected_prompts=None,
+    ):
+        path = REPO_ROOT / rel_path
+        if not path.exists():
+            self.skipTest(f"missing raw log: {rel_path}")
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            text = handle.read()
+        return check_admission_log(
+            text,
+            raw,
+            reserve,
+            geometry=QWEN_GEOM,
+            max_tokens=max_tokens,
+            prompts=prompts,
+            rejected_prompts=rejected_prompts,
+        )
+
+    def test_004_cp1_raw_log(self):
+        res = self._check(
+            "reports/004-cp1-smoke/raw/cp1_coordinator.log",
+            [8192, 6125],
+            6000,
+            3,
+            [64, 128],
+            [200000],
+        )
+        self.assertEqual(res["checked"], 4)
+        self.assertEqual(res["mismatches"], 0, msg=res["details"])
+        self.assertEqual(res["skipped"], 0)
+        self.assertEqual(res["unparsed_admission_lines"], 0)
+
+    def test_005_cp1_raw_log(self):
+        res = self._check(
+            "reports/005-e2-dispatch-comparison/raw/cp1_coordinator.log",
+            [8192, 6485],
+            1536,
+            2,
+            [105, 102, 38, 39],
+        )
+        self.assertEqual(res["checked"], 5)
+        self.assertEqual(res["mismatches"], 0, msg=res["details"])
+        self.assertEqual(res["skipped"], 0)
+
+    def test_005_ring_raw_log(self):
+        res = self._check(
+            "reports/005-e2-dispatch-comparison/raw/ring_coordinator.log",
+            [8192, 6505],
+            1536,
+            2,
+            [105, 102, 38, 39],
+        )
+        self.assertEqual(res["checked"], 5)
+        self.assertEqual(res["mismatches"], 0, msg=res["details"])
+        services = [
+            d
+            for d in res["details"]
+            if d.get("log_kind") == "service"
+        ]
+        self.assertEqual(len(services), 4)
+        for detail in services:
+            self.assertEqual(detail["computed"]["chunk_mode"], "even")
+            self.assertEqual(detail["computed"]["decode_counts"], [27, 21])
+
+    def test_005_adaptive_raw_log(self):
+        res = self._check(
+            "reports/005-e2-dispatch-comparison/raw/adaptive_coordinator.log",
+            [8192, 6325],
+            1536,
+            2,
+            [105, 102, 38, 39],
+        )
+        self.assertEqual(res["checked"], 5)
+        self.assertEqual(res["mismatches"], 0, msg=res["details"])
+        self.assertEqual(res["skipped"], 0)
+
+
+class CliCapacityCheckTest(unittest.TestCase):
+    def _write_log(self, tmp, raw, reserve, prompt=64, max_tokens=2):
+        est = evaluate_standalone_demand(
+            raw, [0, 0], 0, prompt, max_tokens, 24, QWEN_GEOM, reserve
+        )
+        tickets = [mb - reserve for mb in raw]
+        cap_line = (
+            f"[coordinator] worker capacities after {reserve} MiB activation "
+            f"reserve: [{_fmt_list(tickets)}] MiB"
+        )
+        log = cap_line + "\n" + _standalone_line(est, rid=1, domain=0) + "\n"
+        path = os.path.join(tmp, "coord.log")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(log)
+        return path
+
+    def _run(self, args):
+        return subprocess.run(
+            [sys.executable, "-m", "experiments.bench.cli", "capacity-check"]
+            + args,
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+
+    def test_cli_capacity_check_ok(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = self._write_log(tmp, [8192, 6505], 1536)
+            out_json = os.path.join(tmp, "cc.json")
+            proc = self._run(
+                [
+                    "--coordinator-log",
+                    log_path,
+                    "--raw-capacity-mb",
+                    "8192,6505",
+                    "--reserve-mb",
+                    "1536",
+                    "--max-tokens",
+                    "2",
+                    "--prompts",
+                    "64",
+                    "--out-json",
+                    out_json,
+                ]
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            self.assertIn(
+                "capacity-check: checked=2 mismatches=0 skipped=0 unparsed=0",
+                proc.stdout,
+            )
+            with open(out_json, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            self.assertEqual(data["mismatches"], 0)
+            self.assertEqual(data["meta"]["inputs"]["max_tokens"], 2)
+            self.assertIn("commit", data["meta"])
+
+    def test_cli_capacity_check_nonzero_on_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = self._write_log(tmp, [8192, 6485], 1536)
+            proc = self._run(
+                [
+                    "--coordinator-log",
+                    log_path,
+                    "--raw-capacity-mb",
+                    "8192,6505",
+                    "--reserve-mb",
+                    "1536",
+                    "--max-tokens",
+                    "2",
+                ]
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("mismatches=", proc.stdout)
+            self.assertIn("MISMATCH", proc.stdout)
+
+    def test_cli_capacity_check_bad_prompt_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = self._write_log(tmp, [8192, 6505], 1536)
+            proc = self._run(
+                [
+                    "--coordinator-log",
+                    log_path,
+                    "--prompts",
+                    "abc",
+                ]
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("--prompts", proc.stderr)
 
 
 if __name__ == "__main__":

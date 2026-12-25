@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from experiments.bench.wire import DEFAULT_WIRE_GEOMETRY, geometry_derived
@@ -905,6 +906,443 @@ def capacity_scan(
             "rows": concurrency_rows,
         },
         "verdict_summary": verdict_summary,
+    }
+
+
+_RX_CAPACITIES = re.compile(
+    r"\[coordinator\] worker capacities after (\d+) MiB activation reserve: "
+    r"\[([^\]]*)\] MiB"
+)
+_RX_ADMISSION = re.compile(
+    r"\[coordinator\] (standalone|service) request (\d+)(?: domain (\d+))? "
+    r"KV byte admission: p_kv=\[([^\]]*)\] d_kv=\[([^\]]*)\] "
+    r"workspace=\[([^\]]*)\] active=\[([^\]]*)\] total_kv=\[([^\]]*)\] "
+    r"bytes_per_token_per_layer=(\d+) status=(accepted|rejected)"
+)
+_RX_REJECTION = re.compile(
+    r"\[coordinator\] request (\d+) rejected: capacity: no single domain fits "
+    r"request: KV admission domain (\d+): active=(\d+) \+ required_kv=(\d+) \+ "
+    r"workspace=(\d+) > capacity=(\d+) bytes"
+)
+
+
+def _parse_ints_field(text: str) -> List[int]:
+    items = [part.strip() for part in text.split(",") if part.strip()]
+    values: List[int] = []
+    for item in items:
+        values.append(int(item))
+    return values
+
+
+def parse_coordinator_capacity_log(text: str) -> Dict[str, Any]:
+    """Parse coordinator KV byte admission lines (FR-802).
+
+    Recognises three line families:
+
+    * ``worker capacities after N MiB activation reserve: [..] MiB``
+    * ``(standalone|service) request R ... KV byte admission: p_kv=... status=...``
+    * ``request R rejected: capacity: no single domain fits request: ...``
+
+    Lines that look like admission output but do not match are counted in
+    ``unparsed_admission_lines`` instead of raising.
+    """
+    capacities: Optional[Dict[str, Any]] = None
+    admissions: List[Dict[str, Any]] = []
+    rejections: List[Dict[str, Any]] = []
+    unparsed = 0
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = _RX_CAPACITIES.search(line)
+        if match:
+            try:
+                tickets = _parse_ints_field(match.group(2))
+            except ValueError:
+                unparsed += 1
+                continue
+            capacities = {
+                "reserve_mb": int(match.group(1)),
+                "tickets_mib": tickets,
+            }
+            continue
+        match = _RX_ADMISSION.search(line)
+        if match:
+            try:
+                p_kv = _parse_ints_field(match.group(4))
+                d_kv = _parse_ints_field(match.group(5))
+                workspace = _parse_ints_field(match.group(6))
+                active = _parse_ints_field(match.group(7))
+                total_kv = _parse_ints_field(match.group(8))
+            except ValueError:
+                unparsed += 1
+                continue
+            admissions.append(
+                {
+                    "kind": match.group(1),
+                    "request_id": int(match.group(2)),
+                    "domain": int(match.group(3)) if match.group(3) is not None else None,
+                    "p_kv": p_kv,
+                    "d_kv": d_kv,
+                    "workspace": workspace,
+                    "active": active,
+                    "total_kv": total_kv,
+                    "bytes_per_token_per_layer": int(match.group(9)),
+                    "status": match.group(10),
+                }
+            )
+            continue
+        match = _RX_REJECTION.search(line)
+        if match:
+            rejections.append(
+                {
+                    "request_id": int(match.group(1)),
+                    "domain": int(match.group(2)),
+                    "active": int(match.group(3)),
+                    "required_kv": int(match.group(4)),
+                    "workspace": int(match.group(5)),
+                    "capacity": int(match.group(6)),
+                }
+            )
+            continue
+        if "[coordinator]" in line and (
+            "KV byte admission" in line or "capacity:" in line
+        ):
+            unparsed += 1
+    return {
+        "capacities": capacities,
+        "admissions": admissions,
+        "rejections": rejections,
+        "unparsed_admission_lines": unparsed,
+    }
+
+
+def check_admission_log(
+    text: str,
+    raw_capacities_mib: Sequence[int],
+    reserve_mb: int,
+    geometry: Optional[Dict[str, int]] = None,
+    max_tokens: Optional[int] = None,
+    prompts: Optional[Sequence[int]] = None,
+    rejected_prompts: Optional[Sequence[int]] = None,
+) -> Dict[str, Any]:
+    """Recompute coordinator admission lines with the Rust-isomorphic model.
+
+    ``prompts`` (if given) is consumed in admission order and compared to the
+    prompt inferred from ``p_kv``.  ``rejected_prompts`` (if given) is
+    consumed in rejection order and compared to ``required_kv`` assuming the
+    rejection used ``layers * prompt * bptpl + layers * 1 * bptpl``.
+    """
+    parsed = parse_coordinator_capacity_log(text)
+    raw = [
+        _pos_int(mb, f"raw_capacities_mib[{i}]")
+        for i, mb in enumerate(raw_capacities_mib)
+    ]
+    if not raw:
+        raise ValueError("raw_capacities_mib must not be empty")
+    reserve = _nonneg_int(reserve_mb, "reserve_mb")
+    geo = capacity_geometry(geometry)
+    layers = geo["layers"]
+    bptpl = geo["bytes_per_token_per_layer"]
+    layer_rate = layers * bptpl
+    domains = len(raw)
+    workspace = workspace_bytes(reserve)
+    capacities = [raw_capacity_bytes(mb) for mb in raw]
+
+    details: List[Dict[str, Any]] = []
+    skipped_details: List[str] = []
+    mismatch_total = 0
+    checked = 0
+
+    cap_log = parsed["capacities"]
+    if cap_log is not None:
+        checked += 1
+        mismatches: List[str] = []
+        if cap_log["reserve_mb"] != reserve:
+            mismatches.append(
+                f"capacities reserve_mb log={cap_log['reserve_mb']} expected={reserve}"
+            )
+        tickets_log = cap_log["tickets_mib"]
+        expected_tickets = [worker_tickets_mib(mb, reserve) for mb in raw]
+        if len(tickets_log) != domains:
+            mismatches.append(
+                f"capacities tickets len log={len(tickets_log)} expected={domains}"
+            )
+        else:
+            for d in range(domains):
+                if tickets_log[d] != expected_tickets[d]:
+                    mismatches.append(
+                        f"tickets[{d}] log={tickets_log[d]} expected={expected_tickets[d]}"
+                    )
+        details.append(
+            {
+                "kind": "capacities",
+                "ok": not mismatches,
+                "mismatches": mismatches,
+                "computed": {"tickets_mib": expected_tickets},
+            }
+        )
+        mismatch_total += len(mismatches)
+    else:
+        skipped_details.append(
+            "no worker capacities line in log; tickets derived from raw - reserve"
+        )
+
+    if cap_log is not None and len(cap_log["tickets_mib"]) == domains:
+        sd_tickets = list(cap_log["tickets_mib"])
+    else:
+        sd_tickets = [worker_tickets_mib(mb, reserve) for mb in raw]
+
+    prompt_list = list(prompts) if prompts is not None else None
+
+    for adm_idx, adm in enumerate(parsed["admissions"]):
+        checked += 1
+        mismatches = []
+        computed: Dict[str, Any] = {}
+        kind = adm["kind"]
+        rid = adm["request_id"]
+        p_kv = adm["p_kv"]
+        d_kv = adm["d_kv"]
+        ws = adm["workspace"]
+        active = adm["active"]
+        total = adm["total_kv"]
+        if adm["bytes_per_token_per_layer"] != bptpl:
+            mismatches.append(
+                f"bytes_per_token_per_layer log={adm['bytes_per_token_per_layer']} "
+                f"expected={bptpl}"
+            )
+        if len(p_kv) != len(d_kv) or len(p_kv) != len(ws) or len(p_kv) != len(total):
+            mismatches.append(
+                "array length mismatch p_kv={} d_kv={} workspace={} total_kv={}".format(
+                    len(p_kv), len(d_kv), len(ws), len(total)
+                )
+            )
+            details.append(
+                {
+                    "kind": "admission",
+                    "log_kind": kind,
+                    "request_id": rid,
+                    "domain": adm["domain"],
+                    "status": adm["status"],
+                    "ok": False,
+                    "mismatches": mismatches,
+                    "computed": computed,
+                }
+            )
+            mismatch_total += len(mismatches)
+            continue
+        if len(active) != domains:
+            mismatches.append(
+                f"active array len log={len(active)} expected={domains}"
+            )
+        for d in range(len(p_kv)):
+            if ws[d] != workspace:
+                mismatches.append(f"workspace[{d}] log={ws[d]} expected={workspace}")
+            if total[d] != p_kv[d] + d_kv[d]:
+                mismatches.append(
+                    f"total_kv[{d}] log={total[d]} expected={p_kv[d] + d_kv[d]}"
+                )
+        if kind == "standalone":
+            if len(p_kv) != 1:
+                mismatches.append(f"standalone p_kv len={len(p_kv)} expected=1")
+            else:
+                dom = adm["domain"]
+                if dom is None:
+                    mismatches.append("standalone admission missing domain")
+                elif dom < 0 or dom >= domains:
+                    mismatches.append(f"domain {dom} out of range for {domains} domains")
+                if p_kv[0] % layer_rate != 0:
+                    mismatches.append(
+                        f"p_kv[0]={p_kv[0]} not divisible by layers*bptpl={layer_rate}"
+                    )
+                else:
+                    prompt = p_kv[0] // layer_rate
+                    computed["prompt_tokens"] = prompt
+                    if prompt_list is not None and adm_idx < len(prompt_list):
+                        if prompt != prompt_list[adm_idx]:
+                            mismatches.append(
+                                f"prompt log={prompt} expected={prompt_list[adm_idx]}"
+                            )
+                if d_kv[0] % layer_rate != 0:
+                    mismatches.append(
+                        f"d_kv[0]={d_kv[0]} not divisible by layers*bptpl={layer_rate}"
+                    )
+                else:
+                    max_tokens_log = d_kv[0] // layer_rate
+                    computed["max_tokens"] = max_tokens_log
+                    if max_tokens is not None and max_tokens_log != max_tokens:
+                        mismatches.append(
+                            f"max_tokens log={max_tokens_log} expected={max_tokens}"
+                        )
+                if dom is not None and 0 <= dom < domains and len(active) == domains:
+                    used = active[dom] + total[0] + workspace
+                    computed["required_with_overhead"] = used
+                    computed["capacity_bytes"] = capacities[dom]
+                    if adm["status"] == "accepted" and used > capacities[dom]:
+                        mismatches.append(
+                            f"accepted row exceeds capacity: {used} > {capacities[dom]}"
+                        )
+        else:
+            if adm["domain"] is not None:
+                mismatches.append(
+                    f"service admission unexpectedly has domain={adm['domain']}"
+                )
+            chunks: List[int] = []
+            div_ok = True
+            for d, val in enumerate(p_kv):
+                if val % layer_rate != 0:
+                    mismatches.append(
+                        f"p_kv[{d}]={val} not divisible by layers*bptpl={layer_rate}"
+                    )
+                    div_ok = False
+                else:
+                    chunks.append(val // layer_rate)
+            if div_ok:
+                computed["chunks"] = chunks
+                prompt_total = sum(chunks)
+                computed["prompt_tokens"] = prompt_total
+                try:
+                    even = plan_chunk_sizes(prompt_total, len(p_kv), capacity_aware=False)
+                except ValueError:
+                    even = None
+                mode = None
+                if even == chunks:
+                    mode = "even"
+                else:
+                    try:
+                        aware = plan_chunk_sizes(
+                            prompt_total,
+                            len(p_kv),
+                            capacity_aware=True,
+                            tickets=sd_tickets,
+                        )
+                    except ValueError:
+                        aware = None
+                    if aware == chunks:
+                        mode = "capacity_aware"
+                computed["chunk_mode"] = mode
+                if mode is None:
+                    mismatches.append(
+                        f"chunks {chunks} match neither even nor capacity_aware plan "
+                        f"(prompt={prompt_total})"
+                    )
+                if prompt_list is not None and adm_idx < len(prompt_list):
+                    if prompt_total != prompt_list[adm_idx]:
+                        mismatches.append(
+                            f"prompt log={prompt_total} expected={prompt_list[adm_idx]}"
+                        )
+            if max_tokens is None:
+                skipped_details.append(
+                    f"service request {rid}: d_kv SD check skipped (max_tokens not provided)"
+                )
+            else:
+                try:
+                    counts: Optional[List[int]] = frozen_assignee_sequence(
+                        sd_tickets, rid, max_tokens * layers
+                    )["counts"]
+                except ValueError as exc:
+                    counts = None
+                    mismatches.append(f"SD schedule error: {exc}")
+                if counts is not None:
+                    computed["decode_counts"] = counts
+                    expected_d = [c * bptpl for c in counts]
+                    computed["expected_d_kv"] = expected_d
+                    if len(counts) == len(d_kv):
+                        for d in range(len(d_kv)):
+                            if d_kv[d] != expected_d[d]:
+                                mismatches.append(
+                                    f"d_kv[{d}] log={d_kv[d]} expected={expected_d[d]}"
+                                )
+                    else:
+                        mismatches.append(
+                            f"decode counts len={len(counts)} vs d_kv len={len(d_kv)}"
+                        )
+            if len(active) == domains:
+                for d in range(min(len(p_kv), domains)):
+                    used = active[d] + total[d] + workspace
+                    if adm["status"] == "accepted" and used > capacities[d]:
+                        mismatches.append(
+                            f"domain {d} accepted row exceeds capacity: "
+                            f"{used} > {capacities[d]}"
+                        )
+        details.append(
+            {
+                "kind": "admission",
+                "log_kind": kind,
+                "request_id": rid,
+                "domain": adm["domain"],
+                "status": adm["status"],
+                "ok": not mismatches,
+                "mismatches": mismatches,
+                "computed": computed,
+            }
+        )
+        mismatch_total += len(mismatches)
+
+    rejected_prompt_list = (
+        list(rejected_prompts) if rejected_prompts is not None else None
+    )
+    for rej_idx, rej in enumerate(parsed["rejections"]):
+        checked += 1
+        mismatches = []
+        computed = {}
+        dom = rej["domain"]
+        if dom < 0 or dom >= domains:
+            mismatches.append(f"rejection domain {dom} out of range for {domains} domains")
+        else:
+            computed["capacity_bytes"] = capacities[dom]
+            if rej["capacity"] != capacities[dom]:
+                mismatches.append(
+                    f"capacity log={rej['capacity']} expected={capacities[dom]}"
+                )
+        if rej["workspace"] != workspace:
+            mismatches.append(
+                f"workspace log={rej['workspace']} expected={workspace}"
+            )
+        required = rej["required_kv"]
+        if required % layer_rate != 0:
+            mismatches.append(
+                f"required_kv={required} not divisible by layers*bptpl={layer_rate}"
+            )
+        else:
+            computed["required_token_units"] = required // layer_rate
+        if rej["active"] + required + rej["workspace"] <= rej["capacity"]:
+            mismatches.append(
+                "rejection not justified: active + required_kv + workspace <= capacity"
+            )
+        if rejected_prompt_list is not None and rej_idx < len(rejected_prompt_list):
+            prompt = rejected_prompt_list[rej_idx]
+            expected_required = layer_rate * prompt + layer_rate * 1
+            computed["expected_required_kv"] = expected_required
+            if required != expected_required:
+                mismatches.append(
+                    f"required_kv log={required} expected={expected_required} "
+                    f"(prompt={prompt}, +1 token)"
+                )
+        else:
+            skipped_details.append(
+                f"rejection request {rej['request_id']}: required_kv not derived "
+                "(prompt not provided); checked domain/workspace/capacity/justification"
+            )
+        details.append(
+            {
+                "kind": "rejection",
+                "request_id": rej["request_id"],
+                "domain": dom,
+                "ok": not mismatches,
+                "mismatches": mismatches,
+                "computed": computed,
+            }
+        )
+        mismatch_total += len(mismatches)
+
+    return {
+        "checked": checked,
+        "mismatches": mismatch_total,
+        "skipped": len(skipped_details),
+        "details": details,
+        "skipped_details": skipped_details,
+        "unparsed_admission_lines": parsed["unparsed_admission_lines"],
     }
 
 

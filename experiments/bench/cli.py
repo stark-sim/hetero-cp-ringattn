@@ -9,6 +9,7 @@ Subcommands::
     python3 -m experiments.bench.cli compare-arms --out-json cmp.json --out-md cmp.md ARM=report.json ...
     python3 -m experiments.bench.cli overhead --coord-trace coord.jsonl [--worker-log NAME=PATH ...] [--cp1-trace cp1.jsonl] [--out-json ov.json] [--out-md ov.md]
     python3 -m experiments.bench.cli capacity-scan [--raw-capacity-mb A,B] [--reserve-mb N] [--contexts ...] [--max-tokens N] [--out-json cs.json] [--out-md cs.md]
+    python3 -m experiments.bench.cli capacity-check --coordinator-log LOG --raw-capacity-mb A,B --reserve-mb N [--max-tokens N] [--prompts ...] [--rejected-prompts ...] [--out-json cc.json]
     python3 -m experiments.bench.cli demo --out-dir DIR [--seed N] [--num-requests N]
 
 ``demo`` writes a synthetic fixture tagged ``data_source=synthetic-fixture``;
@@ -18,6 +19,7 @@ it exercises the pipeline and is NOT a runtime measurement.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -28,6 +30,7 @@ from experiments.bench.capacity import (
     DEFAULT_RAW_CAPACITIES_MIB,
     DEFAULT_RESERVE_MB,
     capacity_scan,
+    check_admission_log,
     write_capacity_report,
 )
 from experiments.bench.compare import (
@@ -401,6 +404,79 @@ def _cmd_capacity_scan(args: argparse.Namespace, command: str) -> int:
     return 0
 
 
+def _cmd_capacity_check(args: argparse.Namespace, command: str) -> int:
+    try:
+        with open(
+            args.coordinator_log, "r", encoding="utf-8", errors="replace"
+        ) as handle:
+            text = handle.read()
+    except OSError as exc:
+        raise SystemExit(
+            f"capacity-check: cannot read {args.coordinator_log}: {exc}"
+        )
+    raw_caps = _parse_int_list_csv(args.raw_capacity_mb, "--raw-capacity-mb")
+    geometry = {
+        "layers": args.layers,
+        "heads": args.heads,
+        "kv_heads": args.kv_heads,
+        "head_dim": args.head_dim,
+        "elem_bytes": args.elem_bytes,
+    }
+    kwargs: Dict[str, Any] = {
+        "raw_capacities_mib": raw_caps,
+        "reserve_mb": args.reserve_mb,
+        "geometry": geometry,
+    }
+    if args.max_tokens is not None:
+        kwargs["max_tokens"] = args.max_tokens
+    if args.prompts:
+        kwargs["prompts"] = _parse_int_list_csv(args.prompts, "--prompts")
+    if args.rejected_prompts:
+        kwargs["rejected_prompts"] = _parse_int_list_csv(
+            args.rejected_prompts, "--rejected-prompts"
+        )
+    try:
+        result = check_admission_log(text, **kwargs)
+    except ValueError as exc:
+        raise SystemExit(f"capacity-check: {exc}")
+    result["meta"] = _base_meta(command)
+    result["meta"]["inputs"] = {
+        "coordinator_log": args.coordinator_log,
+        "raw_capacities_mib": raw_caps,
+        "reserve_mb": args.reserve_mb,
+        "max_tokens": args.max_tokens,
+        "prompts": kwargs.get("prompts"),
+        "rejected_prompts": kwargs.get("rejected_prompts"),
+    }
+    if args.out_json:
+        _ensure_parent(args.out_json)
+        with open(args.out_json, "w", encoding="utf-8") as handle:
+            json.dump(result, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+    print(
+        "capacity-check: checked={c} mismatches={m} skipped={s} unparsed={u}".format(
+            c=result["checked"],
+            m=result["mismatches"],
+            s=result["skipped"],
+            u=result["unparsed_admission_lines"],
+        )
+    )
+    for detail in result["details"]:
+        label = detail.get("log_kind", detail["kind"])
+        rid = detail.get("request_id")
+        suffix = f" request {rid}" if rid is not None else ""
+        if detail["ok"]:
+            print(f"ok {label}{suffix}")
+        else:
+            for msg in detail.get("mismatches", []):
+                print(f"MISMATCH {label}{suffix}: {msg}")
+    for note in result["skipped_details"]:
+        print(f"skipped: {note}")
+    if args.out_json:
+        print(f"wrote capacity-check json: {args.out_json}")
+    return 1 if result["mismatches"] > 0 else 0
+
+
 def _cmd_demo(args: argparse.Namespace, command: str) -> int:
     os.makedirs(args.out_dir, exist_ok=True)
     trace_path = os.path.join(args.out_dir, "trace.jsonl")
@@ -627,6 +703,46 @@ def build_parser() -> argparse.ArgumentParser:
     cs.add_argument("--head-dim", type=int, default=64)
     cs.add_argument("--elem-bytes", type=int, default=2)
     cs.set_defaults(func=_cmd_capacity_scan)
+
+    cc = sub.add_parser(
+        "capacity-check",
+        help=(
+            "recompute coordinator KV byte admission log lines with the E3 "
+            "capacity model (FR-802)"
+        ),
+    )
+    cc.add_argument(
+        "--coordinator-log", required=True, help="coordinator log path"
+    )
+    cc.add_argument(
+        "--raw-capacity-mb",
+        default=",".join(str(v) for v in DEFAULT_RAW_CAPACITIES_MIB),
+        help="comma-separated raw per-domain capacities in MiB",
+    )
+    cc.add_argument("--reserve-mb", type=int, default=DEFAULT_RESERVE_MB)
+    cc.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="expected max_tokens for the service SD d_kv check",
+    )
+    cc.add_argument(
+        "--prompts",
+        default=None,
+        help="comma-separated expected prompt tokens in admission order",
+    )
+    cc.add_argument(
+        "--rejected-prompts",
+        default=None,
+        help="comma-separated expected prompt tokens in rejection order",
+    )
+    cc.add_argument("--out-json", default=None)
+    cc.add_argument("--layers", type=int, default=24)
+    cc.add_argument("--heads", type=int, default=14)
+    cc.add_argument("--kv-heads", type=int, default=2)
+    cc.add_argument("--head-dim", type=int, default=64)
+    cc.add_argument("--elem-bytes", type=int, default=2)
+    cc.set_defaults(func=_cmd_capacity_check)
 
     demo = sub.add_parser(
         "demo",
