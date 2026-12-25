@@ -196,7 +196,7 @@ goodput_per_s = slo_met / (window_ms / 1000.0)
 | **E3 容量边界** | 成功率、峰值显存 vs 模型 | `counts.completed_rate`、`counts.long_completion_rate`、`counts.error`、`counts.rejected`、`resources.peak_mem_mb`；扫描维度（域数/上下文长度/模型）写入 `meta.params` |
 | **E4 开销分解** | 传输字节、阶段耗时、CP 阈值曲线 | `resources.bytes_in/bytes_out`、`resources.inject_count`、`latency.tpot_ms.*`；阶段耗时由事件时间戳差计算（`prefill_end.ts_ms - prefill_start.ts_ms` 等），在分析脚本按事件枚举抽取 |
 | **E5 同构基线** | 最强单域 / 同构多卡 TP 同负载对照 | 与 E2 相同字段；`meta.hardware`/`meta.model`/`meta.params` 标注臂别；不可得时以归档证据边界说明 |
-| **E6 RL 调度** | samples/s、learner 利用率、staleness 分布、reward–steps | v0 仅通用字段：`counts`、`throughput`、`resources.inject_count`；`samples/s` 可由 `counts.finished / (window_ms/1000)` 近似；staleness/reward 属非目标（随 `005-rl-scheduling` 扩展 schema，版本号递增） |
+| **E6 RL 调度** | samples/s、learner 利用率、staleness 分布、reward–steps | v0 仅通用字段：`counts`、`throughput`、`resources.inject_count`；`samples/s` 可由 `counts.finished / (window_ms/1000)` 近似；staleness/reward 属非目标（随 `006-rl-scheduling` 扩展 schema，版本号递增） |
 | **E7 仿真 sweep** | 策略空间全景 + 与 2 节点实测误差 | 复用全部字段；仿真器输出同为 `bench-event-v1` JSONL，报告 `meta.data_source` 填 `simulator:<name>`，实测与仿真分别出报告再对比 |
 
 ## 6. 报告模板（`FR-204`）
@@ -261,5 +261,5 @@ prefill_start/prefill_end/first_token/decode_start/decode_end/finished/error`）
 
 - 不做分窗时序/时间序列聚合（v0 为整窗单一聚合；E2/E5 曲线与 E7 sweep 后续扩展）。
 - 不做端到端 vLLM / worker 自动埋点（003）。
-- 不做 RL 专属指标（staleness、reward；005）。
+- 不做 RL 专属指标（staleness、reward；006）。
 - 不做显著性检验与置信区间（分析脚本按论文需要另做，原始数据仍在 JSONL/JSON）。

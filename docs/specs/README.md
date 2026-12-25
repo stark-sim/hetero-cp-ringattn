@@ -39,3 +39,4 @@ docs/specs/<NNN>-<feature>/
 | 002 | bench-harness-v0 | closed | 000, 001 |
 | 003 | scheduler-v1 | closed | 000, 001, 002 |
 | 004 | cp1-dataplane | closed | 000, 003 |
+| 005 | e2-dispatch-comparison | active | 000, 002, 003, 004 |
