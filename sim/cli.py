@@ -3,24 +3,40 @@
 Subcommands::
 
     python3 -m sim.cli calibrate [--repo-root DIR] [--out PATH]
+    python3 -m sim.cli run --trace TRACE [--calibration PATH] [--workers SPECS] ...
 
 ``calibrate`` reads local measured raw (005/006/008/009, git-ignored under
 ``reports/*/raw/``) and writes ``raw/sim_calibration.json`` (schema
 ``e7-calibration-v0``).  Missing raw files are recorded under ``skipped`` and
 never fail the run.
 
-Later tasks add ``run`` (FR-1002), ``validate`` (FR-1003), ``sweep``
-(FR-1004) and ``report`` (FR-1005).
+``run`` executes the discrete-event engine on a bench trace and writes
+``bench-event-v1`` events + a bench report tagged
+``data_source=simulator:e7-discrete-event`` (FR-1002).
+
+Later tasks add ``validate`` (FR-1003), ``sweep`` (FR-1004) and ``report``
+(FR-1005).
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import subprocess
 import sys
-from typing import List, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
 
+from experiments.bench.report import build_artifacts, write_report
+from experiments.bench.schema import write_events
+from experiments.bench.trace_gen import load_trace
+from sim import SIM_DATA_SOURCE
 from sim.calibrate import calibrate, write_calibration
+from sim.config import SimConfig, parse_worker_specs
+from sim.engine import simulate_with_metrics
+
+DEFAULT_RUN_WORKERS = "mac-mps:8192,laptop-4060:6485"
 
 
 def _repo_root_default() -> str:
@@ -87,6 +103,129 @@ def _cmd_calibrate(args: argparse.Namespace, command: str) -> int:
     return 0
 
 
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _git_commit(repo_root: str) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return proc.stdout.strip() or "unknown"
+
+
+def _display_path(path: str, repo_root: str) -> str:
+    abs_path = os.path.abspath(path)
+    rel = os.path.relpath(abs_path, repo_root)
+    if rel.startswith(".."):
+        return abs_path
+    return rel
+
+
+def _cmd_run(args: argparse.Namespace, command: str) -> int:
+    repo_root = os.path.abspath(args.repo_root or _repo_root_default())
+    calibration_path = args.calibration or os.path.join(
+        repo_root, "reports/010-e7-simulator/raw/sim_calibration.json"
+    )
+    if not os.path.isfile(calibration_path):
+        print(
+            "run: calibration not found: %s (run `python3 -m sim.cli calibrate` first)"
+            % calibration_path,
+            file=sys.stderr,
+        )
+        return 1
+    trace_path = os.path.abspath(args.trace)
+    if not os.path.isfile(trace_path):
+        print("run: trace not found: %s" % trace_path, file=sys.stderr)
+        return 1
+    try:
+        with open(calibration_path, "r", encoding="utf-8") as fh:
+            calibration = json.load(fh)
+        trace = load_trace(trace_path)
+        workers = parse_worker_specs(args.workers or DEFAULT_RUN_WORKERS)
+        config = SimConfig(
+            workers=workers,
+            dispatch_mode=args.dispatch,
+            policy=args.policy,
+            slots_per_worker=args.slots_per_worker,
+            ring_k=args.ring_k,
+            bandwidth_kbytes_per_s=args.bandwidth_kbytes_per_s,
+        )
+        config.validate()
+        result = simulate_with_metrics(trace, config, calibration)
+    except ValueError as exc:
+        print("run: error: %s" % exc, file=sys.stderr)
+        return 2
+
+    out_dir = args.out_dir or os.path.join(repo_root, "reports/010-e7-simulator/raw")
+    out_events = args.out_events or os.path.join(out_dir, "sim_run_events.jsonl")
+    out_report = args.out_report or os.path.join(out_dir, "sim_run_report.json")
+    for path in (out_events, out_report):
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+    write_events(out_events, result["events"])
+
+    meta: Dict[str, Any] = {
+        "generated_at": _utc_now(),
+        "commit": _git_commit(repo_root),
+        "command": command,
+        "data_source": SIM_DATA_SOURCE,
+        "sim_config": config.to_dict(),
+    }
+    artifacts = build_artifacts([trace_path, calibration_path])
+    for art, raw_path in zip(artifacts, (trace_path, calibration_path)):
+        art["path"] = _display_path(raw_path, repo_root)
+    write_report(
+        result["metrics"],
+        meta=meta,
+        artifacts=artifacts,
+        out_json=out_report,
+    )
+
+    metrics = result["metrics"]
+    summary = result["summary"]
+    print(
+        "run: dispatch=%s policy=%s slots=%d requests=%d finished=%d rejected=%d "
+        "cp1=%d ring=%d"
+        % (
+            config.dispatch_mode,
+            config.policy,
+            config.slots_per_worker,
+            summary["total"],
+            summary["finished"],
+            summary["rejected"],
+            summary["cp1_admitted"],
+            summary["ring_admitted"],
+        )
+    )
+    print(
+        "  metrics: window_ms=%s goodput_per_s=%s slo_met=%s slo_violated=%s "
+        "ttft_p50=%s ttft_p99=%s tpot_p50=%s"
+        % (
+            metrics["window_ms"],
+            metrics["throughput"]["goodput_per_s"],
+            metrics["throughput"]["slo_met"],
+            metrics["throughput"]["slo_violated"],
+            metrics["latency"]["ttft_ms"]["p50"],
+            metrics["latency"]["ttft_ms"]["p99"],
+            metrics["latency"]["tpot_ms"]["p50"],
+        )
+    )
+    for warning in result["warnings"]:
+        print("  warning: %s" % warning)
+    print("wrote %s" % out_events)
+    print("wrote %s" % out_report)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python3 -m sim.cli",
@@ -115,6 +254,88 @@ def build_parser() -> argparse.ArgumentParser:
         help="output JSON path (default: <repo>/reports/010-e7-simulator/raw/sim_calibration.json)",
     )
     cal.set_defaults(func=_cmd_calibrate)
+
+    run = sub.add_parser(
+        "run",
+        help=(
+            "run the discrete-event engine on a bench trace (FR-1002) -> "
+            "bench-event-v1 events + bench report"
+        ),
+    )
+    run.add_argument("--trace", required=True, help="bench trace JSONL path")
+    run.add_argument(
+        "--repo-root",
+        default=None,
+        help="repository root (default: parent of sim/)",
+    )
+    run.add_argument(
+        "--calibration",
+        default=None,
+        help=(
+            "calibration JSON path (default: "
+            "<repo>/reports/010-e7-simulator/raw/sim_calibration.json)"
+        ),
+    )
+    run.add_argument(
+        "--workers",
+        default=None,
+        help=(
+            "worker specs profile:capacity_mb[:reserve_mb[:speed_scale]],... "
+            "(default: %s)" % DEFAULT_RUN_WORKERS
+        ),
+    )
+    run.add_argument(
+        "--dispatch",
+        choices=("cp1", "ring", "adaptive"),
+        default="adaptive",
+        help="dispatch mode (default: adaptive)",
+    )
+    run.add_argument(
+        "--policy",
+        choices=("fcfs", "capacity-greedy", "slo-aware"),
+        default="fcfs",
+        help="scheduling policy (default: fcfs)",
+    )
+    run.add_argument(
+        "--slots-per-worker",
+        type=int,
+        default=1,
+        help="concurrent request slots per worker (default: 1)",
+    )
+    run.add_argument(
+        "--ring-k",
+        type=int,
+        default=None,
+        help="ring fan-out in domains (default: all workers)",
+    )
+    run.add_argument(
+        "--bandwidth-kbytes-per-s",
+        type=float,
+        default=None,
+        help=(
+            "ring bandwidth in kB/s = 10^3 B/s (default: calibration "
+            "ring.effective_bandwidth_kbytes_per_s)"
+        ),
+    )
+    run.add_argument(
+        "--out-dir",
+        default=None,
+        help=(
+            "output directory (default: "
+            "<repo>/reports/010-e7-simulator/raw)"
+        ),
+    )
+    run.add_argument(
+        "--out-events",
+        default=None,
+        help="events JSONL path (default: <out-dir>/sim_run_events.jsonl)",
+    )
+    run.add_argument(
+        "--out-report",
+        default=None,
+        help="report JSON path (default: <out-dir>/sim_run_report.json)",
+    )
+    run.set_defaults(func=_cmd_run)
 
     return parser
 

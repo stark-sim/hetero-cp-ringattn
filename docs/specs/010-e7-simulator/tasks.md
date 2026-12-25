@@ -8,7 +8,7 @@
   - DoD：spec/plan/tasks 落盘且互相一致；README 加 010 active 行；000 M2.5 注记 010；子图 task 节点（DEPENDS_ON 005/006/008/009）、decision（PART_OF + preference GOVERNS）、evidence（SUPPORTS）；主仓 commit + 子图 graph commit 均 push。
 - [x] **S10-1 校准模块（FR-1001）**：`sim/__init__.py`、`sim/calibrate.py`、`sim/cli.py calibrate`、`scripts/run_e7_simulator.sh`（`PHASE=calibrate` 部分）→ `raw/sim_calibration.json`（e7-calibration-v0）+ `sim/tests/test_calibrate.py`。
   - DoD：`bash -n` OK；`PHASE=calibrate` exit 0；3 个 profile（mac-mps / laptop-4060 / white-4090）拟合（含 n、残差、fit 类型）、ring 参数（bw 145.438、wire 3584、layers 24、compute median）、capacity（12288 B/token、reserve 1536）、sources + sha256、skipped 逻辑；缺 raw 时 exit 0 不崩；单测全绿。
-- [ ] **S10-2 离散事件引擎与策略（FR-1002）**：`sim/config.py`、`sim/model.py`、`sim/policy.py`、`sim/engine.py`、`sim/cli.py run` + `sim/tests/test_engine.py`。
+- [x] **S10-2 离散事件引擎与策略（FR-1002）**：`sim/config.py`、`sim/model.py`、`sim/policy.py`、`sim/engine.py`、`sim/cli.py run` + `sim/tests/test_engine.py`。
   - DoD：trace → `bench-event-v1` events（validate_event 通过）+ `aggregate` 报表；cp1 / ring / adaptive 三 dispatch 与 fcfs / capacity-greedy / slo-aware 三策略语义与 policy.rs 同构；容量 reject（capacity_exceeded）、slots 配额、ring chunk capacity-aware；确定性（同输入逐字节一致）；单测覆盖（策略排序、ring 时间公式、容量拒绝、slot 阻塞）。
 - [ ] **S10-3 2 节点验证误差（FR-1003）**：`sim/validate.py`、`sim/cli.py validate`、`scripts/run_e7_simulator.sh`（`PHASE=validate`）→ `raw/sim_validation.json`（e7-validation-v0）+ `sim/tests/test_validate.py`。
   - DoD：`PHASE=validate` exit 0；3 臂（ring/cp1/adaptive）sim vs 005 measured 字段误差（abs/rel）+ per-request TTFT/TPOT；009 single 自洽验证；trace sha 校验（61c6a6cc）；误差如实（不调参）；缺 raw 写 skipped。
