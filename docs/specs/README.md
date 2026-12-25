@@ -45,3 +45,4 @@ docs/specs/<NNN>-<feature>/
 | 008 | e3-capacity-scan | closed | 000, 002, 003, 004, 005, 006 |
 | 009 | e5-homogeneous-baseline | closed | 000, 002, 003, 004, 005 |
 | 010 | e7-simulator | closed | 000, 002, 005, 006, 008, 009 |
+| 011 | thesis-repro | active | 000, 002, 003, 004, 005, 006, 007, 008, 009, 010 |
