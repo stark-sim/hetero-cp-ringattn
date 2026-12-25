@@ -422,3 +422,45 @@ prefill_start/prefill_end/first_token/decode_start/decode_end/finished/error`）
 - 报告生成（FR-1005）：`sim/report.py`（`python3 -m sim.cli report [--out-dir DIR]` 或 `PHASE=analyze` / `SKIP_*=1 PHASE=analyze`）读 3 个 raw → `summary.md` 6 节（输入与校准 / 2 节点验证误差 / 五维 sweep 表 + 关键阈值 / 策略对照 / 诚实边界 / 复现命令）+ `cmd.txt`；派生观察由 raw 现算；缺 raw 的节写 `skipped：未找到 raw ...`（fail-closed，不伪造数值）。
 - 诚实边界：模型级输出（非实测）；单一确定性种子（seed 101，无置信区间/显著性/重复）；未建模 coordinator 协作循环串行、冷启动、容量抖动、网络抖动，`slots_per_worker>1` 为纯并发配额无争用减速；ring decode compute 按 0（TPOT 偏低）、ring 不乘 speed_scale、`ring_k=1` 为零域间通信退化边界；验证误差如实未调参，`single_4090` 为同源自洽非样本外；**容量墙不生效不等于「CP 必须」**（Qwen2-0.5B 真实绑定约束是模型上下文 131072；超容量场景仅模型级探索）；策略对照 6 行相同仅因基准负载轻（不代表压力下不可区分）。
 - 非目标（spec 010 §4）：不做 RL（E6/007）；零 Rust 改动；不改 005/006/008/009 已有产物与 raw 定义。
+
+## 13. E6 RL 调度口径（007-rl-scheduling）
+
+`scripts/run_e6_rl_scheduling.sh`（`PHASE=audit|e6|analyze|all`，`SKIP_AUDIT=1` / `SKIP_E6=1` / `SKIP_ANALYZE=1` 复用已有 raw；底层 `python3 -m rl.cli {audit,e6,report}`）定义 E6 RL 调度三组对照口径（schema `rl-audit-v0` / `rl-run-v0` / `rl-event-v0`；`data_source=measured:e6-rl`）；首份报告 `reports/007-rl-scheduling/summary.md`；零 Rust 改动（纯 Python 3.9 stdlib `rl/` + ssh 远端脚本），`raw/` 被 `.gitignore`（`reports/**/raw/`）忽略，入库产物为 `summary.md` + `cmd.txt`。全部数值为三设备真实运行**实测**（white RTX 4090 / laptop RTX 4060 / local-mac Apple Silicon MLX），但为**小规模单 seed**（Qwen2-0.5B、16 步、samples_per_step=64、单 learner GPU），n=1 无显著性。
+
+### 13.1 环境、任务与三臂定义（FR-701，`rl-audit-v0`）
+
+- 审计对象：4 主机（white cuda / laptop cuda / local-mac mps·mlx / pearl hip）依赖 + 模型 + ssh smoke；命中 4/4 restored（`hosts_blocked={}`），restored_backends `cuda,hip,mps`；`Qwen2.5-1.5B-Instruct` 全部主机 `not_available`（`model_1_5b="not_available"`），本轮只用 `Qwen2-0.5B`。
+- 落点环境：learner 仅 white `/home/stark/miniconda3/envs/comfyenv/bin/python`（torch 2.14.0+cu130 / transformers 5.16.1 / peft 0.20.0）；laptop rollout `/home/stark/miniconda3/envs/vllm-v1/bin/python`（torch 2.13.0+cu130 / transformers 5.14.1，**无 peft** → 手写 LoRA 注入，语义不变）；local-mac rollout `~/.venv-rl-mlx/bin/python`（无 torch/peft，`mlx_lm 0.32.2`，`rl/rollout_mlx.py`）；pearl 为 HIP/ROCm 候选（torch 2.13.0a0+rocm7.13.0a20260416 / peft 0.19.1），未用于本轮三臂。
+- base task：prompt `Compute {a} + {b}. Reply with the integer only.`；解析 `last_integer_in_completion`；reward `1.0 if last integer in completion == a + b else 0.0`；train_n=64 / eval_n=32 / seed=7；变体探针（white cuda，eval_n=32）：`two_digit_add` 0.0 / `small_add` 0.21875 / `single_digit_add` 0.4375 → 选 `small_add`（首个 `0 < pass_rate < 1`，signal=true）。
+- 三臂（`decisions.arms`；同构 = same backend family (CUDA)，异构 = cross backend family）：
+  - A `A_co_located_homo`：white learner + white rollout（`co_located_serial`，`shares_gpu_with_learner=true`），max_staleness=0；
+  - B `B_decoupled_homo`：white learner + laptop CUDA rollout（单 lane，max_staleness=2）；
+  - C `C_decoupled_hetero`：white learner + rollout 池 `{laptop CUDA/transformers, local-mac MPS/MLX}`（2 lanes 动态 pull，max_staleness=2，backlog_limit_samples=128）。
+
+### 13.2 调度原语与 staleness 口径（FR-702，`rl-event-v0`）
+
+- 8 类事件：`lease_grant` / `lease_release` / `rollout_start` / `rollout_finish` / `sample_discard_stale` / `learner_step_start` / `learner_step_finish` / `version_publish`；`seq` 从 0 严格递增、`ts_ms` 非降（`rl.events.validate_stream`）。
+- 版本/租约：learner 每步发布新 adapter 版本并递增 `current_version`；rollout 批以 lease 下发（绑定 `version` 与 `prompt_ids`，`ttl_ms` 过期回收），样本带 `policy_version`；**staleness** `lag = current_version − policy_version`（learner 取样本时）；`lag ≤ max_staleness` 接受并计入 `staleness.histogram`，否则丢弃记 `sample_discard_stale`（`discarded_histogram` 按 lag 计数）。
+- 背压（仅 C）：`backlog_limit_samples = 2 × samples_per_step = 128`（pool + in-flight leases 超限即暂停下发新 lease）；rollout lanes 动态领取租约（快 worker 领更多）。
+- 统一训练超参：LoRA `rl-lora-v0`（手写 torch，无 peft）r=8 alpha=16 targets q/k/v/o；lr=1e-4；steps=16；prompts_per_step=16；group_size=4；samples_per_step=64；max_new_tokens=8；temperature=0.8；top_p=0.95；eval_every=4；GRPO-lite 组内归一化优势。
+
+### 13.3 指标口径与 2026-12-25 三臂基线（FR-703，`rl-run-v0`）
+
+- `samples_per_s = accepted / (window_ms/1000)`（window 为首末事件时间差）。
+- `learner.busy_ms` / `utilization = busy_ms / window_ms`：A 仅计 learner update（`step_busy_ms` 来自 co-located 串行步骤，事件流由重放构造）；B/C 为 `learner_step_start → learner_step_finish` 累计，**含 ssh 往返与 adapter base64 传输**（remote_calls：B/C `learner_elapsed_ms_mean` ≈ 1.60 s vs `learner_train_ms_mean` ≈ 0.52 s）。口径不同，跨臂只作描述性并列。
+- 三臂实测基线（raw `rl_e6_{a,b,c}.json`；事件流 2128/2224/2272 行，kind 计数与 run json 一致）：
+
+| arm | max_staleness | window_ms | finished / accepted / discarded | samples_per_s | busy_ms | util | staleness mean/p50/p90/max | hist | eval initial→final |
+|---|---|---|---|---|---|---|---|---|---|
+| A co-located 同构 | 0 | 74260 | 1024 / 1024 / 0 | 13.7894 | 1010 | 0.0136 | 0 / 0 / 0 / 0 | {0:1024} | 0.21875→0.8125 |
+| B 解耦同构 | 2 | 1346904 | 1024 / 1024 / 0 | 0.7603 | 584309 | 0.4338 | 0.4688 / 0 / 1 / 1 | {0:544, 1:480} | 0.21875→0.8125 |
+| C 解耦异构 | 2 | 550465 | 1024 / 976 / 48 | 1.773 | 538905 | 0.979 | 1.6721 / 2 / 2 / 2 | {0:64, 1:192, 2:720}（丢弃 lag 3 × 48） | 0.21875→0.8125 |
+
+- 派生（`rl/report.py` 由 raw 现算）：samples_per_s 排序 A > C > B（a/b=18.14、a/c=7.78、c/b=2.33）；利用率排序 C > B > A；三臂 eval final 全等 0.8125（26/32，Δ +0.59375）、initial 全等 0.21875（7/32）；accepted + discarded == finished 全臂成立；C 的 48 条丢弃全部 lag=3、来自较慢 laptop lane 旧版本 lease 在按完成顺序入池的 FIFO 队列中排在较新样本之后（并使 step 16 short_step 16/64）；rollout 池负载分担 C：rollout-mac-mlx 47 calls/752 samples（mean 2563.19 ms）vs rollout-laptop 17 calls/272 samples（mean 2864.18 ms）。
+- C 背压前过程记录：无背压首跑 rollout 产出远超 learner、约半数样本 lag>2 被丢弃（S7-3 开发期记录，raw 未保留）；引入 backlog 128 后重跑得当前 raw（48 丢弃）。
+
+### 13.4 报告与诚实边界（FR-704）
+
+- 报告生成：`rl/report.py`（`python3 -m rl.cli report [--out-dir DIR]` 或 `PHASE=analyze` / `SKIP_AUDIT=1 SKIP_E6=1 PHASE=analyze`）读 raw（audit + 三臂 run json + 三臂 events jsonl）→ `summary.md` 6 节（环境与后端审计 / 调度原语与事件时间线 / 三组对照表 + 派生观察 / reward–steps 曲线 / 诚实边界 / 复现命令）+ `cmd.txt`；全部数值由 raw 现算并记录 raw sha256；缺 raw 的节写 `skipped：...`（fail-closed，不伪造数值）。
+- 诚实边界：小规模单 seed（n=1、单 learner GPU、0.5B、16 步）无重复/置信区间/显著性；不宣称 RL 算法创新（手写 torch LoRA + GRPO-lite）；三臂同时变动多个因素，只作描述性并列非因果；busy_ms 口径 A vs B/C 不同；1.5B LoRA 未覆盖（模型缺失）；rollout 不走 HCP 数据面/ring、adapter base64 经 ssh、零 Rust；pearl HIP 未参跑。
+- 非目标（spec 007 §4）：不做 1.5B/7B 物理训练、不改 HCP 数据面与 rust/、不做显著性重复或多 seed、不替代 E7 仿真器模型级结论。

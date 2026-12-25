@@ -1,0 +1,33 @@
+# 007 rl-scheduling / S7-4 — E6 RL 调度三组对照 复跑命令（FR-701..FR-704）
+# 运行时间: 2026-12-25T13:06:49Z（脚本 PHASE=analyze）
+# 代码基线: 9bc0387508aa256ba5730c0b7311e6612f3d8ca2（零 Rust 改动：仅 rl/、scripts/、docs/、reports/；rust/ 未修改）
+# 原始产物写入 reports/007-rl-scheduling/raw/ (已由 .gitignore 的 reports/**/raw/ 忽略)。
+# 全部数值为三设备真实运行实测（data_source=measured:e6-rl；小规模单 seed：0.5B、16 步、1 learner GPU）。
+
+## 0. 输入（只读本地 raw，不触网）
+#   audit <- 4 主机 ssh/本地探针 + base-task 可学习性 probe（缺失 -> skipped）
+#   a/b/c <- raw/rl_e6_{a,b,c}.json (rl-run-v0) + raw/rl_{a,b,c}_events.jsonl (rl-event-v0)（缺失 -> skipped）
+
+## 1. 静态检查
+cd /Users/stark_sim/workspace/hetero_projects/hetero-cp-ringattn
+bash -n scripts/run_e6_rl_scheduling.sh
+python3 -m py_compile rl/*.py rl/tests/*.py
+python3 -m unittest discover -s rl/tests -p 'test_*.py'
+python3 -m unittest discover -s experiments/bench/tests -p 'test_*.py'
+python3 -m unittest discover -s sim/tests -p 'test_*.py'
+
+## 2. 分阶段
+PHASE=audit bash scripts/run_e6_rl_scheduling.sh   # -> raw/rl_backend_audit.json
+PHASE=e6 bash scripts/run_e6_rl_scheduling.sh      # -> raw/rl_e6_{a,b,c}.json + raw/rl_{a,b,c}_events.jsonl
+PHASE=analyze bash scripts/run_e6_rl_scheduling.sh # -> reports/007-rl-scheduling/{summary.md,cmd.txt}
+
+## 3. 报告生成（FR-704，复用已有 raw）
+SKIP_AUDIT=1 SKIP_E6=1 PHASE=analyze bash scripts/run_e6_rl_scheduling.sh
+# 或整链：PHASE=all bash scripts/run_e6_rl_scheduling.sh  （audit -> e6 -> analyze；SKIP_AUDIT=1 / SKIP_E6=1 复用已有 raw）
+# 产物：reports/007-rl-scheduling/{summary.md,cmd.txt}
+
+## 4. 本次关键结果（摘要，详见 summary.md）
+#   audit: schema=rl-audit-v0 hosts=4 restored=4 blocked=0 variant=small_add pass_rate=0.21875 signal=true arms A_co_located_homo=restored B_decoupled_homo=restored C_decoupled_hetero=restored
+#   arm a: window_ms=74260 steps=16 accepted=1024 discarded=0 staleness max=0 mean=0 samples_per_s=13.7894 util=0.0136 eval 0.21875->0.8125
+#   arm b: window_ms=1346904 steps=16 accepted=1024 discarded=0 staleness max=1 mean=0.4688 samples_per_s=0.7603 util=0.4338 eval 0.21875->0.8125
+#   arm c: window_ms=550465 steps=16 accepted=976 discarded=48 staleness max=2 mean=1.6721 samples_per_s=1.773 util=0.979 eval 0.21875->0.8125

@@ -7,7 +7,7 @@
 #   PHASE=e6       three-arm A/B/C run -> raw/rl_e6_{a,b,c}.json (rl-run-v0) +
 #                  raw/rl_{a,b,c}_events.jsonl (rl-event-v0)   [added in S7-3]
 #   PHASE=analyze  raw -> reports/007-rl-scheduling/{summary.md,cmd.txt} [S7-4]
-#   PHASE=all      audit -> e6 -> analyze (SKIP_AUDIT=1 / SKIP_E6=1 reuse raw)
+#   PHASE=all      audit -> e6 -> analyze (SKIP_AUDIT=1 / SKIP_E6=1 / SKIP_ANALYZE=1 reuse raw)
 #
 # Zero Rust changes; the local orchestrator is pure Python stdlib (rl/ package);
 # remote learner/rollout scripts run on GPU hosts over ssh (BatchMode,
@@ -55,6 +55,13 @@ run_e6() {
         $([ "${SKIP_E6:-0}" = 1 ] && echo --skip-existing || true) )
 }
 
+run_analyze() {
+    echo "=== E6 report: raw -> reports/007-rl-scheduling/{summary.md,cmd.txt} (FR-704) ==="
+    ( cd "${REPO_ROOT}" && "${PYTHON_BIN}" -m rl.cli report \
+        --repo-root "${REPO_ROOT}" \
+        --out-dir "${REPORT_DIR}" )
+}
+
 snapshot_env
 
 case "${PHASE}" in
@@ -64,12 +71,18 @@ case "${PHASE}" in
     e6)
         run_e6
         ;;
+    analyze)
+        run_analyze
+        ;;
     all)
         if [ "${SKIP_AUDIT:-0}" != 1 ]; then
             run_audit
         fi
         if [ "${SKIP_E6:-0}" != 1 ]; then
             run_e6
+        fi
+        if [ "${SKIP_ANALYZE:-0}" != 1 ]; then
+            run_analyze
         fi
         ;;
     *)

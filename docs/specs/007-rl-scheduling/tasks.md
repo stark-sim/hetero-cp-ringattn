@@ -12,7 +12,7 @@
   - DoD：`py_compile` OK；`unittest discover -s rl/tests` 全绿；`rl-event-v0` 校验器拒绝非法事件；lease 生命周期 / staleness 过滤与丢弃 / 版本发布 / 配额状态机单测覆盖；确定性；零外部依赖。
 - [x] **S7-3 E6 三组对照（FR-703）**：`rl/{learner,rollout,e6}.py`（+ `rl/rollout_mlx.py`/`rl/adapter_convert.py` 若 MPS restored）+ `PHASE=e6` 实跑 A/B/C → `raw/rl_e6_{a,b,c}.json` + `raw/rl_{a,b,c}_events.jsonl` + `rl/tests/test_e6.py`。
   - DoD：三臂 run json + 事件流齐备；A staleness=0；B/C 有 staleness 分布（discard 或如实说明未触发）；samples_per_s / learner 利用率 / reward 曲线可核对；blocked/降级如实写入 meta 与 audit。
-- [ ] **S7-4 报告与文档（FR-704）**：`rl/report.py` + `PHASE=analyze` → `reports/007-rl-scheduling/{summary.md（6 节）,cmd.txt}`；`docs/METRICS.md` §13；000 M3.1/M3.2 注记；`rl/tests/test_report.py`。
+- [x] **S7-4 报告与文档（FR-704）**：`rl/report.py` + `PHASE=analyze` → `reports/007-rl-scheduling/{summary.md（6 节）,cmd.txt}`；`docs/METRICS.md` §13；000 M3.1/M3.2 注记；`rl/tests/test_report.py`。
   - DoD：`SKIP_AUDIT=1 SKIP_E6=1 PHASE=analyze` exit 0；报告 6 节数值与 raw 可核对、相对路径、缺 raw 写 skipped、诚实边界；METRICS §13 写入；unittest（rl + bench ≥166 + sim 168）不回归；零 Rust 改动。
 - [ ] **S7-Z 收尾**：000 `tasks.md` M3.1/M3.2 勾选/注记、`plan.md` M3 注记、`docs/specs/README.md`（007 closed）、spec 007 标 closed、tasks 汇总表、子图 + 根图 graph-memory evidence。（2026-12-25 开启）
   - DoD：007 closed；主仓/子图 commit push；根图 evidence 落盘。

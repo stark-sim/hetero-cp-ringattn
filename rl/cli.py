@@ -1,9 +1,11 @@
-"""CLI: python3 -m rl.cli {audit,selftest,e6}.
+"""CLI: python3 -m rl.cli {audit,selftest,e6,report}.
 
 audit    --repo-root DIR --out FILE  (FR-701, S7-1)
 selftest [--json]                    (FR-702, S7-2)
 e6       --repo-root DIR --raw-dir DIR [--arms a,b,c] [--skip-existing]
-                                     (FR-703, S7-3; report phase added by S7-4)
+                                     (FR-703, S7-3)
+report   --repo-root DIR [--out-dir DIR]
+                                     (FR-704, S7-4)
 """
 
 from __future__ import annotations
@@ -28,6 +30,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_e6.add_argument("--raw-dir", default="")
     p_e6.add_argument("--arms", default="a,b,c", help="comma-separated arms from a,b,c")
     p_e6.add_argument("--skip-existing", action="store_true", help="reuse raw/rl_e6_<arm>.json + events when present")
+    p_rep = sub.add_parser("report", help="FR-704 render summary.md (6 sections) + cmd.txt from raw")
+    p_rep.add_argument("--repo-root", default=os.getcwd())
+    p_rep.add_argument("--out-dir", default="")
     args = ap.parse_args(argv)
     if args.cmd == "selftest":
         from rl.events import EVENT_KINDS
@@ -87,6 +92,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
             )
         print("wrote " + raw_dir)
+        return 0
+    if args.cmd == "report":
+        from rl.report import ARM_ORDER, write_report
+
+        repo_root = os.path.abspath(args.repo_root)
+        res = write_report(repo_root, out_dir=(args.out_dir or None))
+        present = res.get("present") or {}
+        flags = ["audit=yes" if present.get("audit") else "audit=skipped"]
+        for arm in ARM_ORDER:
+            flags.append("arm%s=%s" % (arm, "yes" if present.get(arm) else "skipped"))
+        print("report: %s" % " ".join(flags))
+        print("wrote %s" % res["summary"])
+        print("wrote %s" % res["cmd"])
         return 0
     if args.cmd != "audit":
         ap.print_help(sys.stderr)
