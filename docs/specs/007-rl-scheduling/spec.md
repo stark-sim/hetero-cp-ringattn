@@ -1,6 +1,6 @@
 # 007 rl-scheduling — 解耦 rollout/learner 调度原型与 E6 三组对照（RL 第三类负载）
 
-状态：active（2026-12-25 开启）
+状态：closed（2026-12-25 开启并完成；S7-Z 汇总见 tasks.md，图记忆 evidence-rl-scheduling-s7-4-20261225 / evidence-rl-scheduling-s7-z-20261225）
 来源：`docs/specs/000-thesis-program/tasks.md` M3.1（解耦 rollout/learner 调度原型：adapter 版本/租约、staleness 上限）+ M3.2（小规模 RL 三组对照（E6）：0.5B/1.5B LoRA）+ 000 plan §1/§2 RL 扩展（不修改 HCP 核心协议；rollout 用现有推理路径；learner 独立训练进程（PyTorch + LoRA）；中间样本队列 + 版本化 adapter 文件；调度器只管角色配额与版本租约、staleness 上限）+ 000 plan 实验矩阵 E6 行（co-located 同构 / 解耦同构 / 解耦+异构 rollout；samples/s、learner 利用率、staleness 分布、reward–steps）+ `docs/METRICS.md` §5 E6 行（v0 仅通用字段；staleness/reward 随 007-rl-scheduling 扩展 schema，版本号递增）+ 000 spec FR-8 / 场景 S4 / 验收「RL（若做）」。
 
 ## 1. 问题
