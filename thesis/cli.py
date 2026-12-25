@@ -3,6 +3,7 @@
 Usage::
 
     python3 -m thesis.cli check [--json] [--root PATH]
+    python3 -m thesis.cli manifest --write|--check [--root PATH]
 
 Exit codes: 0 = all checks pass; 1 = at least one fail-closed rule failed;
 2 = usage error (argparse).
@@ -17,6 +18,12 @@ from pathlib import Path
 from typing import List, Optional
 
 from thesis.consistency import check_thesis, format_human
+from thesis.manifest import (
+    check_manifest,
+    format_manifest_human,
+    format_manifest_write_human,
+    write_manifest,
+)
 
 
 def default_repo_root() -> Path:
@@ -36,6 +43,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="repository root (default: parent directory of the thesis package)",
     )
+    p_manifest = sub.add_parser(
+        "manifest", help="write or verify the repro manifest (FR-1105)"
+    )
+    mode = p_manifest.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--write", action="store_true", help="regenerate reports/repro_manifest.json + REPRO_MANIFEST.md"
+    )
+    mode.add_argument(
+        "--check", action="store_true", help="recompute SHA-256 and fail on drift (default)"
+    )
+    p_manifest.add_argument(
+        "--root",
+        default=None,
+        help="repository root (default: parent directory of the thesis package)",
+    )
     return parser
 
 
@@ -48,6 +70,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
             print(format_human(result))
+        return 0 if result["ok"] else 1
+    if args.command == "manifest":
+        root = Path(args.root).resolve() if args.root else default_repo_root()
+        if args.write:
+            manifest = write_manifest(root)
+            print(format_manifest_write_human(root, manifest))
+            return 0
+        result = check_manifest(root)
+        print(format_manifest_human(result))
         return 0 if result["ok"] else 1
     return 2
 

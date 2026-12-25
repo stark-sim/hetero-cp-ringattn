@@ -15,3 +15,7 @@ rust/reports/
 config/test_weights.json
 models/
 third_party_libs/
+!reports/REPRO_MANIFEST.md
+!reports/repro_manifest.json
+tmp/repro_run.json
+tmp/repro/
