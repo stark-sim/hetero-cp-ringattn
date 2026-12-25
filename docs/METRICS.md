@@ -347,3 +347,32 @@ prefill_start/prefill_end/first_token/decode_start/decode_end/finished/error`）
 - 动态握手：`GET /workers` 的 raw capacity 写入 `raw/e3_probe_workers.json` 并用于 `--source measured_handshake` 重算对照（domain1 随 GPU 空闲显存波动；不替代默认口径）。
 - 2026-12-25 实测基线（S8-3x 扩展 ladder，raw=[8192,6587]，reserve 1536，timeout 420s）：7/7 成功（512…32,768，单次 CP=1 / max_tokens=1，服务每档后存活）；prefill 5,183 → 8,745 → 17,444 → 34,898 → 71,465 → 160,591 → 358,898 ms（近似逐档翻倍）；最高档 32,768：prefill 358.9s / decode 0.87s / wall 359.8s，admission accepted d0（p_kv=402,653,184 B = 24×32768×512）。
 - 诚实边界（详见 spec 008 §4 与报告 §5.3）：零 Rust 改动；超过探针最高档不写物理成功率（模型口径；S8-3x 实测至 32,768 单请求，不外推批量/并发/ring）；仅 Qwen2-0.5B 两域 CP=1 探针（不跑 7B/3B、不跑 CP=2 ring 物理）；单次扫描无统计显著性/无限速注入/无抢占驱逐分页；历史 phase3 归档仅作边界引用不当 E3 实测；`beyond_model_context=true` 仅为准入账本结果（不代表模型可处理）。
+
+## 11. E5 同构基线口径（009-e5-homogeneous-baseline）
+
+`scripts/run_e5_homogeneous_baseline.sh`（`PHASE=audit|smoke|single|homog|analyze|all`，`SKIP_AUDIT=1` / `SKIP_SINGLE=1` / `SKIP_HOMOG=1` 复用已有 raw）定义 E5 口径（schema `e5-audit-v0` / `e5-single-meta-v0` / `e5-single-blocked-v0` / `e5-homog-meta-v0` / `e5-homog-blocked-v0`）；首份报告 `reports/009-e5-homogeneous-baseline/summary.md`；零 Rust 改动（复用 005 `experiments.bench.cli` 的 `gen-trace / drive / runtime-events / aggregate`）。
+
+### 11.1 字段口径与三约束
+
+- 字段与 E2 完全相同（§8）：`counts / throughput.goodput_per_s / throughput.slo_met / latency.ttft_ms{p50,p99,…} / latency.tpot_ms / window_ms / notes{unmatched_events,ttft_excluded,tpot_excluded}`；`meta.hardware/model/params` 标注臂别（`arm=single|homog`、`param.dispatch_mode`、`param.num_domains`、`param.seed`、`param.reserve_mb`、`param.precision=bf16`、`host`、`device`）。
+- 三约束：**同负载**（005 E2 默认 trace 原样复用：`TRACE_SEED=7, NUM_REQUESTS=4, LONG_RATIO=0.34, SHORT_PROMPT 32-48 / LONG_PROMPT 96-128, SHORT/LONG_OUTPUT 2, ARRIVAL_RATE_PER_S=1.0, START_MS=0, fcfs, reserve 1536 MiB`；`raw/e5_trace.jsonl` sha256 `61c6a6cc…` 与 005 `e2_trace.jsonl` 一致，`e5_single_meta.json` 记 `matches_005_default_trace`）、**同模型**（`Qwen2-0.5B`；不跑 7B/3B 物理）、**同精度**（bf16，`ModelWeights::from_dir` keep_original_dtype=true）。
+- 端口 `29910–29912/18192`（与 005/008 不冲突）；`raw/` 被 `.gitignore:10`（`reports/**/raw/`）忽略，入库产物为 `summary.md` + `cmd.txt`。
+
+### 11.2 后端可达性口径（FR-901）
+
+- 审计 JSON（`e5-audit-v0`）：`hosts[]`（name/backend/host/status/device/model_present/model_0_5b/binary_present/git_head/error/smoke）、`archived_evidence`、`summary{by_backend, restored_backends, three_of_four}`。
+- `status ∈ {restored, blocked:<reason>, archived}`；`restored` ⇔ ssh 可达（`BatchMode=yes ConnectTimeout=6`，仅只读命令）且设备存在 且 `config.json` 存在 且 release 二进制存在；`blocked:<reason>` ∈ `ssh_timeout / ssh_auth / ssh_unreachable / no_device / model_missing / binary_missing / model_mismatch / smoke_failed`；无主机（NPU）→ `archived`（归档路径只作边界引用，不当 E5 实测）。
+- `PHASE=smoke`：对 restored 的 ssh CUDA/HIP 主机跑 `--infer-model-dir <model> --infer-prompt Hello --infer-max-tokens 2`（timeout 180s）；失败改 `blocked:smoke_failed` 且不重试。
+- 3/4 后端口径：`three_of_four = |restored_backends ∩ {mps, cuda, hip}| ≥ 3`。2026-12-25 基线：restored = cuda（white 4090 / laptop 4060）+ hip（pearl gfx1200）+ mps（local-mac）；npu archived；sd-1/sd-2 `blocked:ssh_timeout`、a100-4x `blocked:ssh_auth`（且仅 7B → `model_0_5b=false`）；smoke 三主机 ok（white 4439 ms / laptop 3908 ms / pearl 6963 ms）。
+
+### 11.3 最强单域基线（FR-902）与同构多卡边界（FR-903）
+
+- `PHASE=single`：按序尝试 white（git remote origin 同步源码 → `cargo build --release --features tch-backend` → 同机 coordinator + 1 worker，`--num-domains 1 --dispatch-mode cp1 --scheduling-policy fcfs`）→ 回退 laptop（005-era snapshot worker `/tmp/hcp-m0.3-src` + 本地 Mac coordinator 单域）；全败写 `e5-single-blocked-v0`（attempts + checked_at，不伪造）。回退路径已在开发期实测验证（详见 graph evidence），正式报告只列主路径结果。
+- 2026-12-25 基线（white RTX 4090，n=1）：goodput 1.9259/s，TTFT p50 24.50 / p99 186.14 ms，TPOT p50 13.00 / p99 20.76 ms，completed 4/4，slo_met 4/4，window_ms 2077；capacity 22406 / effective 20870 MiB（reserve 1536）；同脚本改前另一次 run goodput 1.9831（run-to-run 波动已记录，正文只引用单次观测值）。
+- `PHASE=homog`：从 audit 依次检查 sd-1/sd-2/a100-4x（非 restored → `blocked:<reason>`；`model_0_5b=false` → `model_mismatch`）；可达时同机 coordinator + 2 worker（cuda:0/cuda:1，`--num-domains 2 --dispatch-mode ring`）同 trace 驱动；全败写 `e5-homog-blocked-v0`（hosts_checked/attempts/archived_reference/archived_note，不重试刷结果）。2026-12-25：blocked（sd-1/sd-2 ssh_timeout、a100-4x ssh_auth + 7B）；归档引用 `docs/A100_VALIDATION_REPORT.md`（2026-06-13 4×A100 7B 仅证明同构多卡可行，不当 E5 性能实测）。
+
+### 11.4 诚实边界与对照规则
+
+- 不同硬件只作同负载**描述性并列**，不写因果：E5 single 为单卡 RTX 4090（white，24564 MiB，同机 coordinator+worker）vs E2 两域 Mac MPS + laptop RTX 4060 Laptop 8 GB（经 Tailscale）——硬件/拓扑/显存/网络均不同；n=1 无显著性/无置信区间。
+- 005 E2 对照臂（同 trace，读 `reports/005-e2-dispatch-comparison/raw/<arm>_bench_report.json`，hardware `mac-mps:0+laptop-cuda:0`）：cp1 goodput 0.5549/s（TTFT p50 1570.00 ms，slo_met 3）、ring 0.0199/s（39460.00 ms，2）、adaptive 0.8755/s（934.00 ms，4）；4/4 finished。
+- 非目标（spec 009 §4）：不跑 7B/3B 物理、不尝试 NPU 硬件恢复、不改 `harness/infra.yaml`、不做显著性重复、不做 E7 仿真器/RL 调度。

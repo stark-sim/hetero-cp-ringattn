@@ -1,0 +1,44 @@
+# 009 e5-homogeneous-baseline / S9-4 — E5 同构基线 复跑命令（FR-901..FR-904）
+# 运行时间: 2026-12-25T10:35:47Z（脚本 PHASE=analyze）
+# 代码基线: 797a108（零 Rust 改动：仅 scripts/、reports/、docs/）
+# 原始产物写入 reports/009-e5-homogeneous-baseline/raw/ (已由 .gitignore 的 reports/**/raw/ 忽略)。
+
+## 0. 输入与拓扑
+#   模型: Qwen2-0.5B (bf16; MODEL_DIR=/Users/stark_sim/models/qwen2-0.5b)
+#   负载: 005 E2 默认 trace (seed=7, n=4, long_ratio=0.34, fcfs, reserve=1536 MiB)
+#   端口: coordinator=29910 worker0=29911 worker1=29912 http=18192
+#   主机: white stark@100.118.253.68 (RTX 4090 24GB), laptop stark@100.96.154.1 (RTX 4060), pearl stark@100.111.242.55 (HIP)
+#         sd-1 user@100.64.0.93, sd-2 user@100.64.0.94, a100-4x root@223.109.239.30:25412
+
+## 1. 静态检查
+cd /Users/stark_sim/workspace/hetero_projects/hetero-cp-ringattn
+bash -n scripts/run_e5_homogeneous_baseline.sh
+python3 -m py_compile experiments/bench/*.py experiments/bench/tests/*.py
+python3 -m unittest discover -s experiments/bench/tests -p 'test_*.py'
+# 结果：bash -n OK；py_compile OK；unittest 166 tests OK（008 基线）
+
+## 2. 后端可达性审计（FR-901，只读）
+PHASE=audit bash scripts/run_e5_homogeneous_baseline.sh
+# 可选最小推理 smoke（white/laptop/pearl）：PHASE=smoke bash scripts/run_e5_homogeneous_baseline.sh
+# 产物：raw/e5_backend_audit.json（schema e5-audit-v0；本次 3/4 后端 restored: cuda+hip+mps）
+
+## 3. 最强单域基线（FR-902）
+PHASE=single bash scripts/run_e5_homogeneous_baseline.sh
+# 首选 white RTX 4090：git sync origin main -> cargo build --release --features tch-backend
+#   -> coordinator+1 worker (num-domains 1, cp1, fcfs, reserve 1536) -> drive 同 trace
+#   -> /metrics -> runtime-events -> aggregate -> bench report；失败回退 laptop RTX 4060（snapshot /tmp/hcp-m0.3-src）
+# 产物：raw/e5_single_{meta,bench_report,drive,events,coord_trace,metrics,workers,health_before}.* + logs
+
+## 4. 同构多卡 TP（FR-903）
+PHASE=homog bash scripts/run_e5_homogeneous_baseline.sh
+# 本次: blocked（raw/e5_homog_blocked.json；sd-1/sd-2 ssh_timeout、a100-4x ssh_auth+7B）
+# 归档引用: docs/A100_VALIDATION_REPORT.md（4×A100 7B 仅归档边界，不当 E5 性能）
+
+## 5. 报告生成（FR-904）
+SKIP_AUDIT=1 SKIP_SINGLE=1 SKIP_HOMOG=1 PHASE=analyze bash scripts/run_e5_homogeneous_baseline.sh
+# 或整链：PHASE=all bash scripts/run_e5_homogeneous_baseline.sh  （audit -> single -> homog -> analyze；SKIP_*=1 复用已有 raw）
+# 产物：reports/009-e5-homogeneous-baseline/{summary.md,cmd.txt}
+
+## 6. 本次关键结果（摘要，详见 summary.md）
+#   E5 single (white): goodput=1.9259/s TTFT p50=24.50 ms p99=186.14 ms TPOT p50=13.00 ms completed=4/4 slo_met=4
+#   E5 homog: blocked attempts=3（sd-1, sd-2, a100-4x）

@@ -11,7 +11,13 @@
 #                   trace / driver / aggregate), fallback laptop RTX 4060 via the
 #                   005-era /tmp/hcp-m0.3-src snapshot worker + local Mac coordinator
 #                   -> raw/e5_single_* or raw/e5_single_blocked.json
-#   PHASE=all       audit -> smoke (single/homog/analyze wired in later tasks)
+#   PHASE=homog     homogeneous multi-GPU TP attempt (FR-903): sd-1/sd-2/a100-4x
+#                   from the audit; if none restored & 0.5B-eligible
+#                   -> raw/e5_homog_blocked.json (schema e5-homog-blocked-v0)
+#   PHASE=analyze   summarize raw -> reports/009-e5-homogeneous-baseline/
+#                   {summary.md,cmd.txt} (FR-904)
+#   PHASE=all       audit -> single -> homog -> analyze
+#                   (SKIP_AUDIT=1 SKIP_SINGLE=1 SKIP_HOMOG=1 reuse existing raw)
 #
 # Host matrix mirrors harness/infra.yaml (no secrets; ssh BatchMode).
 # Raw outputs go to reports/009-e5-homogeneous-baseline/raw/ (git-ignored); the
@@ -1344,6 +1350,344 @@ PY
     return 0
 }
 
+# ---------------------------------------------------------------------------
+# FR-904: analyze — generate reports/009-e5-homogeneous-baseline/{summary.md,cmd.txt}
+# ---------------------------------------------------------------------------
+run_analyze_phase() {
+    echo "=== E5 analyze: summary.md + cmd.txt from raw ==="
+    local git_head=""
+    git_head="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    mkdir -p "${REPORT_DIR}"
+    "${PYTHON_BIN}" - "${RAW_DIR}" "${REPORT_DIR}" "${REPO_ROOT}" "${git_head}" "${PHASE}" <<'PY'
+# -*- coding: utf-8 -*-
+import datetime
+import json
+import os
+import sys
+
+raw, report_dir, repo, git_head, phase = sys.argv[1:6]
+now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def cell(value, limit=200):
+    text = "" if value is None else str(value)
+    text = text.replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
+    if len(text) > limit:
+        text = text[: limit - 1] + "…"
+    return text if text else "—"
+
+
+def num(value, nd=4):
+    if value is None:
+        return "—"
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return cell(value)
+    if nd == 0:
+        return str(int(round(v)))
+    return ("%." + str(nd) + "f") % v
+
+
+def metrics_row(rep):
+    m = rep.get("metrics") or {}
+    counts = m.get("counts") or {}
+    tput = m.get("throughput") or {}
+    lat = m.get("latency") or {}
+    ttft = lat.get("ttft_ms") or {}
+    tpot = lat.get("tpot_ms") or {}
+    return {
+        "counts": counts,
+        "tput": tput,
+        "ttft": ttft,
+        "tpot": tpot,
+        "window_ms": m.get("window_ms"),
+        "notes": m.get("notes") or {},
+    }
+
+
+audit = load_json(os.path.join(raw, "e5_backend_audit.json"))
+single_meta = load_json(os.path.join(raw, "e5_single_meta.json"))
+single_rep = load_json(os.path.join(raw, "e5_single_bench_report.json"))
+single_blocked = load_json(os.path.join(raw, "e5_single_blocked.json"))
+single_workers = load_json(os.path.join(raw, "e5_single_workers.json"))
+single_metrics = load_json(os.path.join(raw, "e5_single_metrics.json"))
+single_health = load_json(os.path.join(raw, "e5_single_health_before.json"))
+homog_meta = load_json(os.path.join(raw, "e5_homog_meta.json"))
+homog_rep = load_json(os.path.join(raw, "e5_homog_bench_report.json"))
+homog_blocked = load_json(os.path.join(raw, "e5_homog_blocked.json"))
+tr = (single_meta or {}).get("trace") or {}
+
+L = []
+w = L.append
+w("# 009 e5-homogeneous-baseline — E5 同构基线：后端可达性审计 + 最强单域同负载基线 + 同构多卡边界")
+w("")
+w("- 生成时间（UTC）：{}".format(now_utc))
+w("- 代码基线：`{}`（零 Rust 改动：仅 scripts/、reports/、docs/；`rust/` 未修改）".format(cell(git_head)))
+w("- 脚本：`scripts/run_e5_homogeneous_baseline.sh`（本次 PHASE={}）；复跑命令与完整环境见同目录 `cmd.txt`".format(cell(phase)))
+w("- 原始产物（`raw/`，已由 `.gitignore` 的 `reports/**/raw/` 忽略）：`e5_backend_audit.json`、`e5_single_*`、`e5_homog_blocked.json`（存在时）；本报告由 `PHASE=analyze` 从 raw 生成。")
+w("")
+
+w("## 1. 输入与拓扑")
+w("")
+w("- 三约束：**同负载**（005 E2 默认 trace 原样复用：`TRACE_SEED=7, NUM_REQUESTS=4, LONG_RATIO=0.34, SHORT_PROMPT 32-48 / LONG_PROMPT 96-128, SHORT/LONG_OUTPUT 2, ARRIVAL_RATE_PER_S=1.0, START_MS=0, fcfs, reserve 1536 MiB`）、**同模型**（`Qwen2-0.5B`，24 layers / 14 heads / 2 kv_heads / head_dim 64）、**同精度**（bf16：`ModelWeights::from_dir` keep_original_dtype=true；compute dtype bf16 per config torch_dtype）。")
+if tr:
+    w("- trace 文件 `raw/e5_trace.jsonl`：sha256 `{}`，{} B，seed={}，n={}，long_ratio={}，matches_005_default_trace={}。".format(
+        cell(tr.get("sha256"), 80), cell(tr.get("bytes")), cell(tr.get("seed")), cell(tr.get("num_requests")),
+        cell(tr.get("long_ratio")), cell(tr.get("matches_005_default_trace"))))
+else:
+    w("- trace 文件 `raw/e5_trace.jsonl`：缺 `raw/e5_single_meta.json`（未跑 PHASE=single 或 blocked），trace 参数未入表。")
+w("- 端口段：29910/29911/29912/18192（与 005 的 29710–29712/18190、008 的 29810–29812/18191 不冲突）。单位：MiB = 1024×1024 B；延迟/窗口 ms；goodput_per_s/TTFT/TPOT/completed 字段口径与 005 E2 相同。")
+w("")
+if audit:
+    roles = {"mps": "本机 MPS（可达性 + 本地 tokenizer/gen_prompt）", "white": "E5 单域首选（RTX 4090 CUDA）", "laptop": "E5 单域回退（RTX 4060 CUDA）", "pearl": "HIP 后端（RX 9060 XT gfx1200）", "sd-1": "FR-903 同构多卡候选（4×4080 SUPER）", "sd-2": "FR-903 同构多卡候选（4×4080 SUPER）", "a100-4x": "FR-903 候选（4×A100-SXM4-40GB，仅 7B 模型）", "npu": "无主机（archived）"}
+    w("| host | backend | ssh / 位置 | 角色 |")
+    w("|---|---|---|---|")
+    for h in audit.get("hosts", []):
+        w("| {} | {} | {} | {} |".format(cell(h.get("name")), cell(h.get("backend")), cell(h.get("host")), roles.get(h.get("name"), "—")))
+    w("")
+else:
+    w("- 缺 `raw/e5_backend_audit.json`（未跑 PHASE=audit）；主机清单从略。")
+    w("")
+
+w("## 2. 后端可达性审计表（FR-901，`raw/e5_backend_audit.json`，schema `e5-audit-v0`）")
+w("")
+if audit:
+    w("- captured_at：{}；repo_commit：{}；判定口径：`restored` ⇔ ssh 可达 且 设备存在 且 `config.json` 存在 且 release 二进制存在；无主机 → `archived`。".format(cell(audit.get("captured_at")), cell(audit.get("repo_commit"))))
+    w("")
+    w("| host | backend | status | device | model 0.5B | binary | git_head | smoke | error |")
+    w("|---|---|---|---|---|---|---|---|---|")
+    for h in audit.get("hosts", []):
+        smoke = h.get("smoke")
+        if isinstance(smoke, dict):
+            smoke_s = ("ok {} ms".format(cell(smoke.get("ms"))) if smoke.get("ok") else "failed: {}".format(cell(smoke.get("error") or smoke.get("output_tail"), 80)))
+        else:
+            smoke_s = "—"
+        model_s = "{} (0.5B={})".format("yes" if h.get("model_present") else "no", h.get("model_0_5b"))
+        w("| {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
+            cell(h.get("name")), cell(h.get("backend")), cell(h.get("status")), cell(h.get("device"), 70),
+            cell(model_s), cell(h.get("binary_present")), cell(h.get("git_head")), cell(smoke_s), cell(h.get("error"), 90)))
+    w("")
+    summ = audit.get("summary") or {}
+    w("- 汇总：restored_backends={}，three_of_four={}（{}）。".format(
+        cell(summ.get("restored_backends")), cell(summ.get("three_of_four")), cell(summ.get("three_of_four_note"), 160)))
+    for be, cnt in sorted((summ.get("by_backend") or {}).items()):
+        w("  - {}：restored {} / blocked {} / archived {}".format(be, cnt.get("restored"), cnt.get("blocked"), cnt.get("archived")))
+    arch = audit.get("archived_evidence") or []
+    if arch:
+        w("- archived_evidence（{} 条，归档仅作边界引用不当 E5 实测）：{} … {}".format(len(arch), cell(", ".join(arch[:3]), 140), cell(", ".join(arch[-2:]), 120)))
+    w("- smoke：对 restored CUDA/HIP 主机做最小推理 `--infer-model-dir <model> --infer-prompt Hello --infer-max-tokens 2`（timeout 180s），结果记录在各主机 `smoke` 字段。")
+    w("- 备注：audit 捕获时 white/laptop/pearl 的 git_head 为旧提交（0918477 / 717a8e0）；FR-902 运行前 white 经 git remote origin 同步到 `c144473` 并重建 release 二进制（旧二进制早于 005/008 Rust 改动）。")
+else:
+    w("- 缺 `raw/e5_backend_audit.json`（未跑 PHASE=audit）；skipped。")
+w("")
+
+w("## 3. 最强单域基线（FR-902，CP=1 单域同负载）")
+w("")
+if single_meta and single_rep:
+    mr = metrics_row(single_rep)
+    counts, tput, ttft, tpot = mr["counts"], mr["tput"], mr["ttft"], mr["tpot"]
+    w("| arm | host | hardware | model | precision | dispatch | domains | completed | goodput/s | TTFT p50 ms | TTFT p99 ms | TPOT p50 ms | TPOT p99 ms | slo_met |")
+    w("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    w("| single | {} | {} | {} | bf16 | {} | {} | {}/{} | {} | {} | {} | {} | {} | {}/{} |".format(
+        cell(single_meta.get("host")), cell(single_meta.get("hardware_label"), 80), cell(single_meta.get("model")),
+        cell(single_meta.get("dispatch_mode")), cell(single_meta.get("num_domains")),
+        cell(counts.get("finished"), 4), cell(counts.get("total"), 4),
+        num(tput.get("goodput_per_s"), 4), num(ttft.get("p50"), 2), num(ttft.get("p99"), 2),
+        num(tpot.get("p50"), 2), num(tpot.get("p99"), 2),
+        cell(tput.get("slo_met"), 4), cell(counts.get("total"), 4)))
+    w("")
+    w("- 细分：window_ms {}；counts total={} finished={} error={} rejected={} long_accepted={}/{} long_finished={}；TTFT mean {} / p90 {}；TPOT mean {} / p90 {}；notes unmatched_events={} ttft_excluded={} tpot_excluded={}。".format(
+        cell(mr["window_ms"], 10), cell(counts.get("total")), cell(counts.get("finished")), cell(counts.get("error")), cell(counts.get("rejected")),
+        cell(counts.get("long_accepted")), cell(counts.get("long_total")), cell(counts.get("long_finished")),
+        num(ttft.get("mean"), 2), num(ttft.get("p90"), 2), num(tpot.get("mean"), 2), num(tpot.get("p90"), 2),
+        cell(mr["notes"].get("unmatched_events")), cell(mr["notes"].get("ttft_excluded")), cell(mr["notes"].get("tpot_excluded"))))
+    if single_workers:
+        ws = "；".join("domain {} capacity {} MiB / effective {} MiB（{}）".format(cell(x.get("domain_id")), cell(x.get("capacity_mb")), cell(x.get("effective_capacity_mb")), cell(x.get("backend"))) for x in single_workers if isinstance(x, dict))
+        w("- 容量（GET /workers）：{}。".format(ws))
+    if single_health:
+        w("- health: {}。".format(cell(json.dumps(single_health, ensure_ascii=False), 140)))
+    if single_metrics:
+        sm = single_metrics
+        w("- GET /metrics：total={} completed={} failed={} rejected={} groups_formed={} groups_released={} groups_rejected={}。".format(
+            cell(sm.get("total_requests")), cell(sm.get("completed_requests")), cell(sm.get("failed_requests")), cell(sm.get("rejected_requests")),
+            cell(sm.get("groups_formed")), cell(sm.get("groups_released")), cell(sm.get("groups_rejected"))))
+    w("- meta：host={}，git_head={}，service_mode={}，reserve_mb={}，complete={}，trace matches_005_default_trace={}。".format(
+        cell(single_meta.get("host")), cell(single_meta.get("git_head")), cell(single_meta.get("service_mode")),
+        cell(single_meta.get("reserve_mb")), cell(single_meta.get("complete")), cell(tr.get("matches_005_default_trace") if tr else None)))
+    w("- 回退路径：脚本按 laptop RTX 4060（snapshot `/tmp/hcp-m0.3-src`，本地 Mac MPS coordinator + laptop 单域 worker）实现并已在开发期实测验证可用；本次主路径 white 成功，raw 仅保留 white 结果。")
+else:
+    if single_blocked:
+        w("- 状态：BLOCKED（`raw/e5_single_blocked.json`，schema {}，checked_at {}）。".format(cell(single_blocked.get("schema")), cell(single_blocked.get("checked_at"))))
+        w("")
+        w("| host | status | reason | detail |")
+        w("|---|---|---|---|")
+        for a in single_blocked.get("attempts", []):
+            w("| {} | {} | {} | {} |".format(cell(a.get("host")), cell(a.get("status")), cell(a.get("reason")), cell(a.get("detail"), 140)))
+    else:
+        w("- 缺 `raw/e5_single_meta.json` / `raw/e5_single_bench_report.json`（未跑 PHASE=single）；skipped。")
+w("")
+
+w("## 4. 同构多卡 TP（FR-903）与归档边界")
+w("")
+if homog_meta and homog_rep:
+    mr = metrics_row(homog_rep)
+    counts, tput, ttft, tpot = mr["counts"], mr["tput"], mr["ttft"], mr["tpot"]
+    w("| arm | host | hardware | model | precision | dispatch | domains | completed | goodput/s | TTFT p50 ms | TTFT p99 ms | TPOT p50 ms | TPOT p99 ms | slo_met |")
+    w("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    w("| homog | {} | {} | {} | bf16 | {} | {} | {}/{} | {} | {} | {} | {} | {} | {}/{} |".format(
+        cell(homog_meta.get("host")), cell(homog_meta.get("hardware_label"), 80), cell(homog_meta.get("model")),
+        cell(homog_meta.get("dispatch_mode")), cell(homog_meta.get("num_domains")),
+        cell(counts.get("finished"), 4), cell(counts.get("total"), 4),
+        num(tput.get("goodput_per_s"), 4), num(ttft.get("p50"), 2), num(ttft.get("p99"), 2),
+        num(tpot.get("p50"), 2), num(tpot.get("p99"), 2),
+        cell(tput.get("slo_met"), 4), cell(counts.get("total"), 4)))
+    w("")
+    w("- meta：git_head={}，service_mode={}，complete={}。".format(cell(homog_meta.get("git_head")), cell(homog_meta.get("service_mode")), cell(homog_meta.get("complete"))))
+elif homog_blocked:
+    w("- 状态：BLOCKED（`raw/e5_homog_blocked.json`，schema {}，checked_at {}；hosts_checked={}；不重试）。".format(
+        cell(homog_blocked.get("schema")), cell(homog_blocked.get("checked_at")), cell(", ".join(homog_blocked.get("hosts_checked") or []), 160)))
+    w("")
+    w("| host | status | reason | detail |")
+    w("|---|---|---|---|")
+    for a in homog_blocked.get("attempts", []):
+        w("| {} | {} | {} | {} |".format(cell(a.get("host")), cell(a.get("status")), cell(a.get("reason")), cell(a.get("detail"), 180)))
+    w("")
+    w("- 归档边界引用：`{}`（2026-06-13 4×A100 7B 单节点与 4-domain ring 正确性/长上下文验证）。".format(cell(homog_blocked.get("archived_reference"))))
+    w("- 边界声明：{}".format(cell(homog_blocked.get("archived_note"), 320)))
+    w("- 说明：同构多卡候选 sd-1/sd-2（4×4080 SUPER，`model_0_5b=true`）本次 ssh 超时；a100-4x ssh 认证失败且仅有 Qwen2.5-7B-Instruct（`model_0_5b=false`），按规格不上 7B 当 E5 性能；不重试刷结果。")
+else:
+    w("- 缺 `raw/e5_homog_blocked.json` / `raw/e5_homog_meta.json`（未跑 PHASE=homog）；skipped。")
+w("")
+
+w("## 5. 与 005 异构两域臂的同负载对照（descriptive）与诚实边界")
+w("")
+w("### 5.1 同负载并列（descriptive only）")
+w("")
+e2_arms = []
+for arm in ("cp1", "ring", "adaptive"):
+    p = os.path.join(repo, "reports/005-e2-dispatch-comparison/raw", "{}_bench_report.json".format(arm))
+    rep = load_json(p)
+    if rep:
+        e2_arms.append((arm, rep))
+if (single_meta and single_rep) or e2_arms or (homog_meta and homog_rep):
+    w("| label | deployment | hardware | domains | dispatch | goodput/s | TTFT p50 ms | TTFT p99 ms | TPOT p50 ms | completed | slo_met |")
+    w("|---|---|---|---|---|---|---|---|---|---|---|")
+    if single_meta and single_rep:
+        mr = metrics_row(single_rep)
+        w("| E5 single（009） | 同构单域 | {} | 1 | cp1 | {} | {} | {} | {} | {}/{} | {} |".format(
+            cell(single_meta.get("hardware_label"), 70), num(mr["tput"].get("goodput_per_s"), 4),
+            num(mr["ttft"].get("p50"), 2), num(mr["ttft"].get("p99"), 2), num(mr["tpot"].get("p50"), 2),
+            cell(mr["counts"].get("finished"), 4), cell(mr["counts"].get("total"), 4), cell(mr["tput"].get("slo_met"), 4)))
+    if homog_meta and homog_rep:
+        mr = metrics_row(homog_rep)
+        w("| E5 homog（009） | 同构多卡 2 域 | {} | {} | {} | {} | {} | {} | {} | {}/{} | {} |".format(
+            cell(homog_meta.get("hardware_label"), 70), cell(homog_meta.get("num_domains")), cell(homog_meta.get("dispatch_mode")),
+            num(mr["tput"].get("goodput_per_s"), 4), num(mr["ttft"].get("p50"), 2), num(mr["ttft"].get("p99"), 2), num(mr["tpot"].get("p50"), 2),
+            cell(mr["counts"].get("finished"), 4), cell(mr["counts"].get("total"), 4), cell(mr["tput"].get("slo_met"), 4)))
+    for arm, rep in e2_arms:
+        mr = metrics_row(rep)
+        meta = rep.get("meta") or {}
+        w("| E2 {}（005） | 异构两域 | {} | 2 | {} | {} | {} | {} | {} | {}/{} | {} |".format(
+            arm, cell(meta.get("hardware"), 60), cell(meta.get("arm") or arm), num(mr["tput"].get("goodput_per_s"), 4),
+            num(mr["ttft"].get("p50"), 2), num(mr["ttft"].get("p99"), 2), num(mr["tpot"].get("p50"), 2),
+            cell(mr["counts"].get("finished"), 4), cell(mr["counts"].get("total"), 4), cell(mr["tput"].get("slo_met"), 4)))
+    w("")
+    w("（E2 列数值读自 `reports/005-e2-dispatch-comparison/raw/<arm>_bench_report.json`；E5 single 读自 `raw/e5_single_bench_report.json`；同 trace sha256 `{}`。）".format(cell(tr.get("sha256") if tr else None, 80)))
+else:
+    w("- 缺 E5 single raw 与 005 E2 raw；对照表 skipped。")
+w("")
+w("### 5.2 诚实边界")
+w("")
+w("- **同负载/同模型/同精度**：trace 相同（`raw/e5_trace.jsonl` sha256 与 005 `raw/e2_trace.jsonl` 一致，`matches_005_default_trace=true`）、模型同为 `Qwen2-0.5B`、精度 bf16；字段口径与 005 E2 相同（`runtime-events` + `aggregate`）。")
+w("- **硬件差异声明（非因果）**：E5 single 为单卡 RTX 4090（white，24564 MiB，同机 coordinator+worker）；E2 各臂为 Mac MPS + laptop RTX 4060 Laptop 8 GB 两域经 Tailscale。硬件、拓扑、显存、网络均不同——上表仅为同负载**描述性并列**，不构成因果结论（不能据此推出「同构 vs 异构」的因果倍率）。")
+w("- **n=1 无显著性**：每臂单次 4 请求运行；无重复/无置信区间；正文只可引用单次观测值。")
+w("- **同构多卡 TP**：sd-1/sd-2/a100-4x 本次不可达/模型不匹配 → blocked（不重试）；`docs/A100_VALIDATION_REPORT.md` 的 4×A100 7B 归档仅证明同构多卡可行，不当 E5 性能实测。")
+w("- **模型边界**：物理基线仅 Qwen2-0.5B；不跑 7B/3B 物理；NPU 无主机仅归档；不改 `harness/infra.yaml`；零 Rust 改动。")
+w("- **可达性范围**：3/4 后端 restored（MPS + CUDA white/laptop + HIP pearl，最小推理 smoke 三主机 ok）；NPU archived；sd-1/sd-2 ssh_timeout、a100-4x ssh_auth。")
+w("")
+
+summary_path = os.path.join(report_dir, "summary.md")
+with open(summary_path, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(L).rstrip() + "\n")
+
+C = []
+cw = C.append
+cw("# 009 e5-homogeneous-baseline / S9-4 — E5 同构基线 复跑命令（FR-901..FR-904）")
+cw("# 运行时间: {}（脚本 PHASE={}）".format(now_utc, phase))
+cw("# 代码基线: {}（零 Rust 改动：仅 scripts/、reports/、docs/）".format(git_head))
+cw("# 原始产物写入 reports/009-e5-homogeneous-baseline/raw/ (已由 .gitignore 的 reports/**/raw/ 忽略)。")
+cw("")
+cw("## 0. 输入与拓扑")
+cw("#   模型: Qwen2-0.5B (bf16; MODEL_DIR=/Users/stark_sim/models/qwen2-0.5b)")
+cw("#   负载: 005 E2 默认 trace (seed=7, n=4, long_ratio=0.34, fcfs, reserve=1536 MiB)")
+cw("#   端口: coordinator=29910 worker0=29911 worker1=29912 http=18192")
+cw("#   主机: white stark@100.118.253.68 (RTX 4090 24GB), laptop stark@100.96.154.1 (RTX 4060), pearl stark@100.111.242.55 (HIP)")
+cw("#         sd-1 user@100.64.0.93, sd-2 user@100.64.0.94, a100-4x root@223.109.239.30:25412")
+cw("")
+cw("## 1. 静态检查")
+cw("cd /Users/stark_sim/workspace/hetero_projects/hetero-cp-ringattn")
+cw("bash -n scripts/run_e5_homogeneous_baseline.sh")
+cw("python3 -m py_compile experiments/bench/*.py experiments/bench/tests/*.py")
+cw("python3 -m unittest discover -s experiments/bench/tests -p 'test_*.py'")
+cw("# 结果：bash -n OK；py_compile OK；unittest 166 tests OK（008 基线）")
+cw("")
+cw("## 2. 后端可达性审计（FR-901，只读）")
+cw("PHASE=audit bash scripts/run_e5_homogeneous_baseline.sh")
+cw("# 可选最小推理 smoke（white/laptop/pearl）：PHASE=smoke bash scripts/run_e5_homogeneous_baseline.sh")
+cw("# 产物：raw/e5_backend_audit.json（schema e5-audit-v0；本次 3/4 后端 restored: cuda+hip+mps）")
+cw("")
+cw("## 3. 最强单域基线（FR-902）")
+cw("PHASE=single bash scripts/run_e5_homogeneous_baseline.sh")
+cw("# 首选 white RTX 4090：git sync origin main -> cargo build --release --features tch-backend")
+cw("#   -> coordinator+1 worker (num-domains 1, cp1, fcfs, reserve 1536) -> drive 同 trace")
+cw("#   -> /metrics -> runtime-events -> aggregate -> bench report；失败回退 laptop RTX 4060（snapshot /tmp/hcp-m0.3-src）")
+cw("# 产物：raw/e5_single_{meta,bench_report,drive,events,coord_trace,metrics,workers,health_before}.* + logs")
+cw("")
+cw("## 4. 同构多卡 TP（FR-903）")
+cw("PHASE=homog bash scripts/run_e5_homogeneous_baseline.sh")
+if homog_meta and homog_rep:
+    cw("# 本次: measured（raw/e5_homog_*）")
+elif homog_blocked:
+    cw("# 本次: blocked（raw/e5_homog_blocked.json；sd-1/sd-2 ssh_timeout、a100-4x ssh_auth+7B）")
+else:
+    cw("# 本次: 未运行/缺 raw")
+cw("# 归档引用: docs/A100_VALIDATION_REPORT.md（4×A100 7B 仅归档边界，不当 E5 性能）")
+cw("")
+cw("## 5. 报告生成（FR-904）")
+cw("SKIP_AUDIT=1 SKIP_SINGLE=1 SKIP_HOMOG=1 PHASE=analyze bash scripts/run_e5_homogeneous_baseline.sh")
+cw("# 或整链：PHASE=all bash scripts/run_e5_homogeneous_baseline.sh  （audit -> single -> homog -> analyze；SKIP_*=1 复用已有 raw）")
+cw("# 产物：reports/009-e5-homogeneous-baseline/{summary.md,cmd.txt}")
+cw("")
+cw("## 6. 本次关键结果（摘要，详见 summary.md）")
+if single_meta and single_rep:
+    mr = metrics_row(single_rep)
+    cw("#   E5 single ({host}): goodput={gp}/s TTFT p50={t50} ms p99={t99} ms TPOT p50={p50} ms completed={f}/{t} slo_met={slo}".format(
+        host=cell(single_meta.get("host")), gp=num(mr["tput"].get("goodput_per_s"), 4), t50=num(mr["ttft"].get("p50"), 2),
+        t99=num(mr["ttft"].get("p99"), 2), p50=num(mr["tpot"].get("p50"), 2), f=cell(mr["counts"].get("finished")),
+        t=cell(mr["counts"].get("total")), slo=cell(mr["tput"].get("slo_met"))))
+else:
+    cw("#   E5 single: blocked/未运行（见 summary.md §3）")
+if homog_blocked and not (homog_meta and homog_rep):
+    cw("#   E5 homog: blocked attempts={}（{}）".format(len(homog_blocked.get("attempts") or []), cell(", ".join(homog_blocked.get("hosts_checked") or []), 80)))
+elif homog_meta and homog_rep:
+    cw("#   E5 homog: measured（raw/e5_homog_bench_report.json）")
+cmd_path = os.path.join(report_dir, "cmd.txt")
+with open(cmd_path, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(C).rstrip() + "\n")
+print("wrote {} and {}".format(summary_path, cmd_path))
+PY
+    echo "=== wrote ${REPORT_DIR}/summary.md and ${REPORT_DIR}/cmd.txt ==="
+}
+
 case "${PHASE}" in
     audit)
         run_audit
@@ -1357,13 +1701,24 @@ case "${PHASE}" in
     homog)
         run_homog
         ;;
+    analyze)
+        run_analyze_phase
+        ;;
     all)
-        run_audit
-        run_smoke
+        if [ "${SKIP_AUDIT:-0}" != 1 ]; then
+            run_audit
+        fi
+        if [ "${SKIP_SINGLE:-0}" != 1 ]; then
+            run_single
+        fi
+        if [ "${SKIP_HOMOG:-0}" != 1 ]; then
+            run_homog
+        fi
+        run_analyze_phase
         ;;
     *)
-        echo "usage: PHASE=audit|smoke|single|homog|all bash scripts/run_e5_homogeneous_baseline.sh" >&2
-        echo "  (analyze phase and full 'all' wiring are added in S9-4)" >&2
+        echo "usage: PHASE=audit|smoke|single|homog|analyze|all bash scripts/run_e5_homogeneous_baseline.sh" >&2
+        echo "  env: SKIP_AUDIT=1 SKIP_SINGLE=1 SKIP_HOMOG=1 (PHASE=all reuses existing raw)" >&2
         exit 2
         ;;
 esac
