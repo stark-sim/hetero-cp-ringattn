@@ -6,6 +6,7 @@ Subcommands::
     python3 -m experiments.bench.cli aggregate --trace trace.jsonl --events events.jsonl [options]
     python3 -m experiments.bench.cli runtime-events --trace trace.jsonl --coord-trace coord.jsonl --out events.jsonl [--map request_map.jsonl]
     python3 -m experiments.bench.cli drive --trace trace.jsonl --base-url URL --prompt-dir DIR --out-dir DIR [--timeout-s S] [--max-wall-s S] [--dry-run]
+    python3 -m experiments.bench.cli compare-arms --out-json cmp.json --out-md cmp.md ARM=report.json ...
     python3 -m experiments.bench.cli demo --out-dir DIR [--seed N] [--num-requests N]
 
 ``demo`` writes a synthetic fixture tagged ``data_source=synthetic-fixture``;
@@ -21,6 +22,12 @@ import sys
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from experiments.bench.compare import (
+    compare_reports,
+    load_report,
+    render_compare_markdown,
+    write_comparison,
+)
 from experiments.bench.driver import run_drive
 from experiments.bench.metrics import aggregate
 from experiments.bench.report import build_artifacts, render_markdown, write_report
@@ -174,6 +181,48 @@ def _cmd_drive(args: argparse.Namespace, command: str) -> int:
     return 0
 
 
+def _parse_arm_specs(specs: List[str]) -> List[Tuple[str, str]]:
+    arms: List[Tuple[str, str]] = []
+    seen = set()
+    for spec in specs:
+        if "=" not in spec:
+            raise SystemExit(
+                f"compare-arms expects ARM=REPORT_JSON, got {spec!r}"
+            )
+        name, path = spec.split("=", 1)
+        name = name.strip()
+        path = path.strip()
+        if not name or not path:
+            raise SystemExit(
+                f"compare-arms expects ARM=REPORT_JSON, got {spec!r}"
+            )
+        if name in seen:
+            raise SystemExit(f"duplicate arm name: {name!r}")
+        seen.add(name)
+        arms.append((name, path))
+    return arms
+
+
+def _cmd_compare_arms(args: argparse.Namespace, command: str) -> int:
+    del command
+    arms = {
+        name: load_report(path)
+        for name, path in _parse_arm_specs(args.arms)
+    }
+    comparison = compare_reports(arms)
+    if args.out_json or args.out_md:
+        write_comparison(
+            comparison, out_json=args.out_json, out_md=args.out_md
+        )
+        if args.out_json:
+            print(f"wrote comparison json: {args.out_json}")
+        if args.out_md:
+            print(f"wrote comparison markdown: {args.out_md}")
+    else:
+        print(render_compare_markdown(comparison))
+    return 0
+
+
 def _cmd_demo(args: argparse.Namespace, command: str) -> int:
     os.makedirs(args.out_dir, exist_ok=True)
     trace_path = os.path.join(args.out_dir, "trace.jsonl")
@@ -322,6 +371,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="only print/write the send plan; no prompt reads, no HTTP",
     )
     drv.set_defaults(func=_cmd_drive)
+
+    cmp_parser = sub.add_parser(
+        "compare-arms",
+        help="compare fixed metrics across bench report JSON files (FR-503)",
+    )
+    cmp_parser.add_argument(
+        "--out-json", default=None, help="output comparison JSON path"
+    )
+    cmp_parser.add_argument(
+        "--out-md", default=None, help="output comparison Markdown path"
+    )
+    cmp_parser.add_argument(
+        "arms",
+        nargs="+",
+        metavar="ARM=REPORT_JSON",
+        help="arm name and bench report JSON path (repeatable)",
+    )
+    cmp_parser.set_defaults(func=_cmd_compare_arms)
 
     demo = sub.add_parser(
         "demo",

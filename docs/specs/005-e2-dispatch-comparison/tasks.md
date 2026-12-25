@@ -8,7 +8,7 @@
   - DoD：单测覆盖成功/拒绝（不发 error）/解码错误/缺省与显式映射/时钟对齐/`output_tokens=decode_steps+1`/全事件通过 `validate_event`/与 `aggregate` 端到端；`unittest discover` 全绿（既有 31 tests 不回归）；`py_compile` OK。
 - [x] **S5-2 trace 驱动 HTTP 混合负载驱动器（FR-502）**：`experiments/bench/driver.py` + `cli.py` `drive` 子命令 + `tests/test_driver.py`。
   - DoD：`plan_schedule` / `load_prompts` fail-closed / `parse_coord_request_id` / `--dry-run` 单测全绿；stdlib only；不依赖真实服务。
-- [ ] **S5-3 对照渲染与 E2 脚本（FR-503）**：`experiments/bench/compare.py`（`compare-arms`）+ `tests/test_compare.py` + `scripts/run_e2_dispatch_compare.sh`。
+- [x] **S5-3 对照渲染与 E2 脚本（FR-503）**：`experiments/bench/compare.py`（`compare-arms`）+ `tests/test_compare.py` + `scripts/run_e2_dispatch_compare.sh`。
   - DoD：`compare_reports`/`render_compare_markdown` 单测（缺失 `n/a`、字段精确值）；`bash -n` OK；脚本 `PHASE=compare` 可用已有报告运行；无 Rust 改动。
 - [ ] **S5-4 两域三臂实跑与报告（FR-503 / FR-504）**：`PHASE=all` 两域实跑；产出 `reports/005-e2-dispatch-comparison/{cmd.txt,summary.md}`；`docs/METRICS.md` §8 更新。
   - DoD：实跑 exit 0（或诚实记录阻塞）；`summary.md` 含 commit / trace 参数 / 各臂指标表 / 三臂对比表 / 事件映射说明 / 诚实边界（2 域 ring ≡ 固定 CP=2、adaptive 预期 ≡ cp1、小样本无显著性、时钟对齐）；`raw/` 不入库；`unittest discover` + `py_compile` 全绿。
