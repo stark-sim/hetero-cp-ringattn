@@ -5,6 +5,7 @@ Subcommands::
     python3 -m experiments.bench.cli gen-trace --out trace.jsonl [options]
     python3 -m experiments.bench.cli aggregate --trace trace.jsonl --events events.jsonl [options]
     python3 -m experiments.bench.cli runtime-events --trace trace.jsonl --coord-trace coord.jsonl --out events.jsonl [--map request_map.jsonl]
+    python3 -m experiments.bench.cli drive --trace trace.jsonl --base-url URL --prompt-dir DIR --out-dir DIR [--timeout-s S] [--max-wall-s S] [--dry-run]
     python3 -m experiments.bench.cli demo --out-dir DIR [--seed N] [--num-requests N]
 
 ``demo`` writes a synthetic fixture tagged ``data_source=synthetic-fixture``;
@@ -20,6 +21,7 @@ import sys
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from experiments.bench.driver import run_drive
 from experiments.bench.metrics import aggregate
 from experiments.bench.report import build_artifacts, render_markdown, write_report
 from experiments.bench.runtime import (
@@ -157,6 +159,21 @@ def _cmd_runtime_events(args: argparse.Namespace, command: str) -> int:
     return 0
 
 
+def _cmd_drive(args: argparse.Namespace, command: str) -> int:
+    del command
+    trace = load_trace(args.trace)
+    run_drive(
+        trace,
+        args.base_url,
+        args.prompt_dir,
+        args.out_dir,
+        timeout_s=args.timeout_s,
+        max_wall_s=args.max_wall_s,
+        dry_run=args.dry_run,
+    )
+    return 0
+
+
 def _cmd_demo(args: argparse.Namespace, command: str) -> int:
     os.makedirs(args.out_dir, exist_ok=True)
     trace_path = os.path.join(args.out_dir, "trace.jsonl")
@@ -271,6 +288,40 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rt.add_argument("--out", required=True, help="output events JSONL path")
     rt.set_defaults(func=_cmd_runtime_events)
+
+    drv = sub.add_parser(
+        "drive",
+        help=(
+            "drive a trace against an HTTP coordinator /v1/completions "
+            "endpoint (FR-502)"
+        ),
+    )
+    drv.add_argument("--trace", required=True, help="bench trace JSONL path")
+    drv.add_argument("--base-url", required=True, help="e.g. http://127.0.0.1:29710")
+    drv.add_argument(
+        "--prompt-dir",
+        required=True,
+        help="directory containing prompt_<prompt_tokens>.txt",
+    )
+    drv.add_argument("--out-dir", required=True, help="output directory")
+    drv.add_argument(
+        "--timeout-s",
+        type=float,
+        default=600.0,
+        help="per-request socket timeout in seconds",
+    )
+    drv.add_argument(
+        "--max-wall-s",
+        type=float,
+        default=900.0,
+        help="stop dispatching new requests after this wall time",
+    )
+    drv.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="only print/write the send plan; no prompt reads, no HTTP",
+    )
+    drv.set_defaults(func=_cmd_drive)
 
     demo = sub.add_parser(
         "demo",
