@@ -22,6 +22,7 @@ PHASE=all      audit -> e6 -> analyze (SKIP_AUDIT=1 / SKIP_E6=1 重用已有 raw
 | `rl/scheduler.py` | 版本/租约/样本队列/staleness 过滤/角色配额（纯 stdlib 状态机，可单测） |
 | `rl/task.py` | 合成任务（prompt 生成、答案解析、reward 计算；确定性 seed） |
 | `rl/audit.py` | 主机/依赖/模型探测 + 可学习性抽样 → audit json |
+| `rl/probe_learnability.py` | 远程可学习性探测脚本（经 ssh base64 下发；greedy 32 eval × 3 变体） |
 | `rl/remote.py` | ssh/scp 封装（BatchMode、ConnectTimeout、超时重试一次、仓库/产物同步） |
 | `rl/learner.py` | 远程 learner 脚本（transformers+peft：LoRA GRPO-lite，一步/多步 + publish version） |
 | `rl/rollout.py` | 远程 rollout worker（CUDA：transformers+peft 加载 adapter 生成） |
@@ -29,7 +30,7 @@ PHASE=all      audit -> e6 -> analyze (SKIP_AUDIT=1 / SKIP_E6=1 重用已有 raw
 | `rl/e6.py` | 三臂编排：A co-located / B 解耦 / C 异构（+降级逻辑）；事件聚合 → `rl-run-v0` |
 | `rl/report.py` | 读 raw → `summary.md`（6 节）+ `cmd.txt` |
 | `rl/cli.py` | `python3 -m rl.cli audit|e6|report` |
-| `rl/tests/test_*.py` | 单测（事件校验、调度状态机 lease/staleness/quotas、任务 reward、aggregate、report 渲染、mock 编排） |
+| `rl/tests/test_*.py` | 单测（事件校验、调度状态机 lease/staleness/quotas、任务 reward、audit 选择逻辑、aggregate、report 渲染、mock 编排） |
 
 `scripts/run_e6_rl_scheduling.sh` 只做 phase 编排 + 环境快照（调 `python3 -m rl.cli ...`），bash 3.2 兼容，与 009/010 脚本风格一致。
 
@@ -37,8 +38,8 @@ PHASE=all      audit -> e6 -> analyze (SKIP_AUDIT=1 / SKIP_E6=1 重用已有 raw
 
 - prompt：`Compute {a} + {b}. Reply with the integer only.`，`a,b ∈ [10, 99]`，seed=7 固定；train 64 条（16 条/step × 4 轮）+ eval 32 条（固定）。
 - 生成：`max_new_tokens=8`；rollout `temperature=0.8, top_p=0.95, G=4/条`；eval greedy。
-- reward：取 completion 中第一个整数 `n`；`n == a + b` → 1.0，否则 0.0（含无法解析，记 `parse_ok=false`）。
-- 可学习性（FR-701）：audit 对 base 模型在 32 条 eval prompt 上 greedy 生成，pass rate 写 audit JSON；若 pass rate = 0 或 1.0（无梯度信号）→ 降难度（`a,b ∈ [0,20]`）或换题（如 "count letters"），最终选定任务与 seed 写入 audit JSON 与 `rl-run-v0.meta`。
+- reward：取 completion 中**最后一个**整数 `n`（base 模型会回显算式，如 ` 14 + 86 = 100`，首个整数是回显操作数 a；S7-1 实测修正）；`n == a + b` → 1.0，否则 0.0（无法解析记 `parse_ok=false`）。
+- 可学习性（FR-701）：audit 对 base 模型在 32 条 eval prompt 上 greedy 生成（`max_new_tokens=8`），变体依次 `two_digit_add [10,99]` → `small_add [0,20]` → `single_digit_add [0,9]`，选第一个 `0 < pass_rate < 1` 的变体；结果写入 audit JSON 与 `rl-run-v0.meta`。**2026-12-25 audit 实测**：two_digit_add 0.000（8 token 被算式回显截断）、small_add 0.219（7/32）、single_digit_add 0.438（14/32）→ 选定 `small_add`（signal=true）。
 - 1.5B：权重不存在 → `model_1_5b: not_available`，不阻塞（验收以 0.5B 为准）。
 
 ## 3. 调度原语（FR-702，`rl/scheduler.py`）
@@ -69,7 +70,7 @@ PHASE=all      audit -> e6 -> analyze (SKIP_AUDIT=1 / SKIP_E6=1 重用已有 raw
 - **C 解耦+异构 rollout**：
   - rollout 池 = 并发两个 rollout worker：laptop 4060（CUDA）+ 本机 MPS/MLX（若 audit restored）；两者消费同一版本序列、各分一半 prompt 批；learner 在 white 4090；`max_staleness=2`。
   - MPS 路径：`rl/rollout_mlx.py` 用 `mlx_lm`（或纯 `mlx.core` 最小 forward）加载 Qwen2-0.5B + 转换后 LoRA（`rl/adapter_convert.py`：去 `base_model.model.` 前缀、`lora_A/lora_B` → `lora_a/lora_b`、权重转置；转换后用数值 smoke 校验）。
-  - 若 S7-1 判定 MPS 环境 blocked 且无法修复（当前 `~/.venv-vllm-metal` 的 mlx_lm 被坏 torch 阻断）→ 按 FR-701 降级：C 臂 = CUDA 跨设备（laptop 4060 + white 4090 轮转承担 rollout，learner 让出窗口）并标「设备异构非后端异构」；若 pearl 可装 torch ROCm 则优先 HIP 异构。
+  - 若 S7-1 判定 MPS 环境 blocked 且无法修复 → 按 FR-701 降级：C 臂 = CUDA 跨设备（laptop 4060 + white 4090 轮转承担 rollout，learner 让出窗口）并标「设备异构非后端异构」；若 pearl HIP 可用则优先 HIP 异构。**S7-1 audit 实测**：干净 venv `~/.venv-rl-mlx`（uv，mlx_lm 0.32.2 + transformers 5.27.1）恢复 MPS/MLX（load+generate smoke 输出 `3 + 5 = 8`）→ C 臂按原计划 CUDA + MPS；pearl HIP 也 restored（ROCm torch 2.13 + peft 0.19.1 + `repo models/Qwen2-0.5B`）记录为备选/降级候选；三臂均 restored。
   - 输出 `raw/rl_c_events.jsonl` + `raw/rl_e6_c.json`。
 - 降级/blocked 决策一律写入 `rl-run-v0.meta.degrade_notes` 与 audit JSON，报告 §5 复述。
 
@@ -100,9 +101,9 @@ PHASE=all      audit -> e6 -> analyze (SKIP_AUDIT=1 / SKIP_E6=1 重用已有 raw
 
 ## 8. 风险与回退
 
-- **MLX rollout（C 臂）**：本机 `~/.venv-vllm-metal` 的 mlx_lm 被坏 torch 阻断 → S7-1 尝试干净 venv 或纯 `mlx.core`；仍 blocked → 降级 CUDA 跨设备或 pearl HIP（需 torch ROCm）；报告诚实边界写明。
+- **MLX rollout（C 臂）**：本机 `~/.venv-vllm-metal` 的 mlx_lm 被坏 torch 阻断 → S7-1 已用干净 venv `~/.venv-rl-mlx` 恢复（mlx_lm 0.32.2，load+generate smoke 通过）→ 不降级；若 S7-3 adapter 转换/加载失败再按 FR-701 降级 CUDA 跨设备或 pearl HIP（ROCm torch+peft 已 restored，模型在 repo `models/Qwen2-0.5B`）。
 - **transformers v5（5.16.1）+ peft 0.20 API 差异**：生成/LoRA 接口以该版本为准；S7-3 先做远程 smoke（单 prompt 生成 + 单步 LoRA 反向）再跑全臂。
-- **laptop 4060 8GB**：0.5B 推理 ~1–2GB 可容纳；无 peft 时 pip 安装或改用 base miniconda torch + 手写 LoRA 注入；均不可用则 B 臂 rollout 也落 white 同机分时并如实标注（不得静默改口径）。
+- **laptop 4060 8GB**：0.5B 推理 ~1–2GB 可容纳；S7-1 audit 记录 laptop 各 env 均无 peft（torch 2.13/2.11 + transformers 5.14.1 + cuda 可用，rollout_env=`vllm-v1`）→ S7-3 需 pip 安装 peft 或手写 LoRA 注入；均不可用则 B 臂 rollout 也落 white 同机分时并如实标注（不得静默改口径）。
 - **GRPO 无梯度（组内 reward 全同 std=0）** → 由可学习性 audit 选题目难度；仍全同则 advantage=0 步如实记录。
 - **样本/适配器跨主机搬运**：ssh/scp 轮询 + 增量 jsonl；超时/丢样本 → 编排器重试一次并记事件，不静默。
 - **时间预算**：单臂 16 step 预计分钟级（0.5B / 4090）；若慢则降到 8 step 并记录。

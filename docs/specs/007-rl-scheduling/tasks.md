@@ -6,7 +6,7 @@
 
 - [x] **S7-open 规格开启**：`docs/specs/007-rl-scheduling/{spec,plan,tasks}.md` + `docs/specs/README.md` 规格行 + 000 `tasks.md` M3 注记 + 子图 task/decision/evidence（动机剖析六问）。
   - DoD：spec/plan/tasks 落盘且互相一致；README 加 007 active 行；000 M3 注记 007；子图 task 节点（DEPENDS_ON 002）、decision（PART_OF + preference GOVERNS）、evidence（SUPPORTS）；主仓 commit + 子图 graph commit 均 push。
-- [ ] **S7-1 环境与后端可达性审计（FR-701）**：`scripts/run_e6_rl_scheduling.sh`（`PHASE=audit` 部分）+ `rl/{__init__,audit,remote,task}.py` + `rl/cli.py audit` → `raw/rl_backend_audit.json`（rl-audit-v0）。
+- [x] **S7-1 环境与后端可达性审计（FR-701）**：`scripts/run_e6_rl_scheduling.sh`（`PHASE=audit` 部分）+ `rl/{__init__,audit,remote,task}.py` + `rl/cli.py audit` → `raw/rl_backend_audit.json`（rl-audit-v0）。
   - DoD：`bash -n` OK；`PHASE=audit` exit 0（ssh 不可达/缺包写 `blocked:<reason>` 不崩）；white/laptop/local-mlx/pearl 依赖与模型核对；base 可学习性 pass rate 非 0 非全 1（否则降难度/换题并记录）；A/B/C 落点与降级结论写入 audit。
 - [ ] **S7-2 调度原语与事件 schema（FR-702）**：`rl/{events,scheduler}.py` + `rl/cli.py` 接入 + `rl/tests/test_events.py`、`rl/tests/test_scheduler.py`。
   - DoD：`py_compile` OK；`unittest discover -s rl/tests` 全绿；`rl-event-v0` 校验器拒绝非法事件；lease 生命周期 / staleness 过滤与丢弃 / 版本发布 / 配额状态机单测覆盖；确定性；零外部依赖。
