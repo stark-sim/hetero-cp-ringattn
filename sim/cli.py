@@ -6,6 +6,7 @@ Subcommands::
     python3 -m sim.cli run --trace TRACE [--calibration PATH] [--workers SPECS] ...
     python3 -m sim.cli validate [--repo-root DIR] [--out PATH]
     python3 -m sim.cli sweep [--repo-root DIR] [--out PATH]
+    python3 -m sim.cli report [--repo-root DIR] [--out-dir DIR]
 
 ``calibrate`` reads local measured raw (005/006/008/009, git-ignored under
 ``reports/*/raw/``) and writes ``raw/sim_calibration.json`` (schema
@@ -23,7 +24,9 @@ never fail the run.
 ``sweep`` runs the 5-axis policy-space grid + policy table and writes
 ``raw/sim_sweep.json`` (schema ``e7-sweep-v0``, FR-1004).
 
-A later task adds ``report`` (FR-1005).
+``report`` reads the three raw files and renders ``summary.md`` (6 sections)
+``cmd.txt`` under ``reports/010-e7-simulator/`` (FR-1005).  Missing raw
+files render as ``skipped`` and never fail the run.
 """
 
 from __future__ import annotations
@@ -43,6 +46,7 @@ from sim import SIM_DATA_SOURCE
 from sim.calibrate import calibrate, write_calibration
 from sim.config import SimConfig, parse_worker_specs
 from sim.engine import simulate_with_metrics
+from sim.report import write_report as write_sim_report
 from sim.sweep import AXES, sweep, write_sweep
 from sim.validate import validate, write_validation
 
@@ -394,6 +398,34 @@ def _cmd_sweep(args: argparse.Namespace, command: str) -> int:
     return 0
 
 
+def _cmd_report(args: argparse.Namespace, command: str) -> int:
+    del command
+    repo_root = os.path.abspath(args.repo_root or _repo_root_default())
+    out_dir = args.out_dir or os.path.join(
+        repo_root, "reports/010-e7-simulator"
+    )
+    result = write_sim_report(repo_root, out_dir=out_dir)
+
+    present = result.get("present") or {}
+    flags = []
+    missing = []
+    for key in ("calibration", "validation", "sweep"):
+        if present.get(key):
+            flags.append("%s=yes" % key)
+        else:
+            flags.append("%s=skipped" % key)
+            missing.append(key)
+    print(
+        "report: %s raw=%d/3"
+        % (" ".join(flags), 3 - len(missing))
+    )
+    for key in missing:
+        print("  skipped %s: raw not found" % key)
+    print("wrote %s" % result["summary"])
+    print("wrote %s" % result["cmd"])
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python3 -m sim.cli",
@@ -548,6 +580,28 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     sw.set_defaults(func=_cmd_sweep)
+
+    rep = sub.add_parser(
+        "report",
+        help=(
+            "render summary.md (6 sections) + cmd.txt from simulator raw "
+            "(FR-1005)"
+        ),
+    )
+    rep.add_argument(
+        "--repo-root",
+        default=None,
+        help="repository root (default: parent of sim/)",
+    )
+    rep.add_argument(
+        "--out-dir",
+        default=None,
+        help=(
+            "output directory (default: "
+            "<repo>/reports/010-e7-simulator)"
+        ),
+    )
+    rep.set_defaults(func=_cmd_report)
 
     return parser
 

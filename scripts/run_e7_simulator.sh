@@ -12,8 +12,7 @@
 #                    -> raw/sim_sweep.json (schema e7-sweep-v0)
 #                    (missing/invalid calibration -> skipped, exit 0)
 #   PHASE=all        calibrate -> validate -> sweep -> analyze (SKIP_*=1 reuse raw)
-#                    (S10-4 currently ships calibrate + validate + sweep;
-#                     analyze is added by task S10-5)
+#                    (SKIP_ANALYZE=1 skips the report step in phase all)
 #
 # Zero Rust changes; pure Python stdlib; reads only local git-ignored raw/
 # (never touches the network).  Simulator outputs are model-level only and are
@@ -65,6 +64,13 @@ run_sweep() {
         --out "${RAW_DIR}/sim_sweep.json" )
 }
 
+run_report() {
+    echo "=== E7 report: raw calibration/validation/sweep -> summary.md + cmd.txt (FR-1005) ==="
+    ( cd "${REPO_ROOT}" && "${PYTHON_BIN}" -m sim.cli report \
+        --repo-root "${REPO_ROOT}" \
+        --out-dir "${REPORT_DIR}" )
+}
+
 snapshot_env
 
 case "${PHASE}" in
@@ -77,6 +83,9 @@ case "${PHASE}" in
     sweep)
         run_sweep
         ;;
+    analyze)
+        run_report
+        ;;
     all)
         if [ "${SKIP_CALIBRATE:-0}" != 1 ]; then
             run_calibrate
@@ -87,10 +96,12 @@ case "${PHASE}" in
         if [ "${SKIP_SWEEP:-0}" != 1 ]; then
             run_sweep
         fi
+        if [ "${SKIP_ANALYZE:-0}" != 1 ]; then
+            run_report
+        fi
         ;;
     *)
-        echo "usage: PHASE=calibrate|validate|sweep|all bash scripts/run_e7_simulator.sh" >&2
-        echo "  (analyze phase is added by task S10-5)" >&2
+        echo "usage: PHASE=calibrate|validate|sweep|analyze|all bash scripts/run_e7_simulator.sh" >&2
         exit 2
         ;;
 esac

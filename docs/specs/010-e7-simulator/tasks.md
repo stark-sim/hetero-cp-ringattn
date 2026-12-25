@@ -14,7 +14,7 @@
   - DoD：`PHASE=validate` exit 0；3 臂（ring/cp1/adaptive）sim vs 005 measured 字段误差（abs/rel）+ per-request TTFT/TPOT；009 single 自洽验证；trace sha 校验（61c6a6cc）；误差如实（不调参）；缺 raw 写 skipped。
 - [x] **S10-4 策略空间 sweep（FR-1004）**：`sim/sweep.py`、`sim/cli.py sweep`、`scripts/run_e7_simulator.sh`（`PHASE=sweep`）→ `raw/sim_sweep.json`（e7-sweep-v0）+ `sim/tests/test_sweep.py`。
   - DoD：`PHASE=sweep` exit 0；5 维度（workers/hetero/bandwidth/long_ratio/quota）× 3 dispatch 臂 + policy 表（3 policy × 2 dispatch）；每点 metrics 子集完整（goodput/TTFT p50/p99/TPOT p50/slo_met/completed/window_ms/rejected）；确定性；单测覆盖网格与结构。
-- [ ] **S10-5 报告与文档（FR-1005）**：`sim/report.py`、`sim/cli.py report`、`scripts/run_e7_simulator.sh`（`PHASE=analyze`）→ `reports/010-e7-simulator/{summary.md,cmd.txt}`（6 节）；`docs/METRICS.md` §12；`sim/tests/test_report.py`。
+- [x] **S10-5 报告与文档（FR-1005）**：`sim/report.py`、`sim/cli.py report`、`scripts/run_e7_simulator.sh`（`PHASE=analyze`）→ `reports/010-e7-simulator/{summary.md,cmd.txt}`（6 节）；`docs/METRICS.md` §12；`sim/tests/test_report.py`。
   - DoD：`SKIP_*=1 PHASE=analyze` exit 0；summary.md 6 节（校准/验证误差/sweep 表/策略对照/诚实边界/复现）数值与 raw 可核对、相对路径、缺 raw 写 skipped；METRICS §12 写入；既有 166 tests 不回归；零 Rust 改动。
 - [ ] **S10-Z 收尾**：000 `tasks.md` M2.5 勾选/注记、`plan.md` M2 注记、`docs/specs/README.md`（010 closed）、spec 010 标 closed、tasks 汇总表、子图 + 根图 graph-memory evidence。（2026-12-25）
 

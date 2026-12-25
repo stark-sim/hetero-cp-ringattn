@@ -376,3 +376,49 @@ prefill_start/prefill_end/first_token/decode_start/decode_end/finished/error`）
 - 不同硬件只作同负载**描述性并列**，不写因果：E5 single 为单卡 RTX 4090（white，24564 MiB，同机 coordinator+worker）vs E2 两域 Mac MPS + laptop RTX 4060 Laptop 8 GB（经 Tailscale）——硬件/拓扑/显存/网络均不同；n=1 无显著性/无置信区间。
 - 005 E2 对照臂（同 trace，读 `reports/005-e2-dispatch-comparison/raw/<arm>_bench_report.json`，hardware `mac-mps:0+laptop-cuda:0`）：cp1 goodput 0.5549/s（TTFT p50 1570.00 ms，slo_met 3）、ring 0.0199/s（39460.00 ms，2）、adaptive 0.8755/s（934.00 ms，4）；4/4 finished。
 - 非目标（spec 009 §4）：不跑 7B/3B 物理、不尝试 NPU 硬件恢复、不改 `harness/infra.yaml`、不做显著性重复、不做 E7 仿真器/RL 调度。
+
+## 12. E7 仿真口径（010-e7-simulator）
+
+`scripts/run_e7_simulator.sh`（`PHASE=calibrate|validate|sweep|analyze|all`，`SKIP_CALIBRATE=1` / `SKIP_VALIDATE=1` / `SKIP_SWEEP=1` / `SKIP_ANALYZE=1` 复用已有 raw）定义 E7 离散事件调度仿真器口径（schema `e7-calibration-v0` / `e7-validation-v0` / `e7-sweep-v0`；`python3 -m sim.cli run` 另出 `e7-sim-v0`）；首份报告 `reports/010-e7-simulator/summary.md`；零 Rust 改动（纯 Python 3.9 stdlib，`sim/`），`raw/` 被 `.gitignore`（`reports/**/raw/`）忽略，入库产物为 `summary.md` + `cmd.txt`。全部仿真输出为**模型级**（`data_source=simulator:e7-discrete-event`），不是物理实测，不得写成实测结论。
+
+### 12.1 校准参数口径（FR-1001，`e7-calibration-v0`）
+
+- `profiles` = CP=1 per-request 实测拟合：`prefill_ms = intercept_ms + ms_per_token × prompt_tokens`（样本 <2 走 `origin_single_point`；intercept 允许为负，引擎 clamp 到 `MIN_PREFILL_MS=1.0`）；`decode_ms_per_step = median(decode_ms / max(1, output_tokens − 1))`。2026-12-25 基线（raw 6 个来源：005 cp1 ×3、009 single ×2、006 e4_overhead ×1，均记相对路径 + sha256）：
+
+| profile | backend | fit | n | intercept_ms | ms_per_token | decode_ms_per_step | capacity_mb | effective_capacity_mb | mean/max abs_err_ms |
+|---|---|---|---|---|---|---|---|---|---|
+| laptop-4060 | cuda | origin_single_point | 1 | 0.0 | 37.763158 | 972.0 | 6485 | 4949 | 0 / 0 |
+| mac-mps | mps | least_squares | 3 | 475.1447 | 8.274658 | 387.0 | 8192 | 6656 | 251.44 / 377.16 |
+| white-4090 | cuda | least_squares | 4 | -38.8612 | 1.455792 | 13.0 | 22406 | 20870 | 40.315 / 80.63 |
+
+- `ring`（006 标定 + GQA wire）：layers=24，`wire_bytes_per_token_per_layer=3584`（GQA 扩展 ×7），`effective_bandwidth_kbytes_per_s=145.438`（n=186），`prefill_compute_ms=57.515`（n=8），`decode_compute_ms=null`（006 未导出；引擎按 0）；`bytes_per_token_per_layer_kv=512`。
+- `capacity`（008）：`bytes_per_token=12288`、`bytes_per_token_per_layer=512`、`layers=24`、`reserve_mb=1536`、`demand_formula=(prompt_tokens + max_output_tokens) * bytes_per_token`。
+- 缺失 raw 记 `skipped`（`warnings` 同理），不抛异常、不伪造参数。
+
+### 12.2 2 节点验证误差口径（FR-1003，`e7-validation-v0`）
+
+- 4 臂：`cp1` / `ring` / `adaptive`（对 005 实测三臂；trace sha256 `61c6a6cc…` 必须一致，否则 skipped）+ `single_4090`（对 009 single 实测）。
+- 误差字段 9 项（dot 路径）：`window_ms`、`throughput.goodput_per_s`、`throughput.slo_met`、`latency.ttft_ms.p50`、`latency.ttft_ms.p99`、`latency.tpot_ms.p50`、`counts.finished`、`counts.rejected`、`counts.long_accepted`；每项 `{sim, measured, signed_err, abs_err, rel_err_pct}`（measured=0 时 `rel_err_pct=null`）；另有 `per_request[]`（TTFT/TPOT 逐请求误差）与 `self_consistency`。
+- 2026-12-25 基线相对误差（sim vs measured；如实，未调参）：
+
+| arm | window_ms | goodput/s | TTFT p50 | TTFT p99 | TPOT p50 | slo_met | finished | self_consistency |
+|---|---|---|---|---|---|---|---|---|
+| adaptive | 28.61% | 22.24% | 72.81% | 149.16% | 27.12% | 0.00%（4 vs 4） | 0.00%（4/4） | false |
+| cp1 | 8.69% | 22.67% | 2.80% | 19.41% | 43.05% | 33.33%（4 vs 3） | 0.00%（4/4） | false |
+| ring | 2.55% | 2.62% | 92.56% | 57.00% | 89.72% | 0.00%（2 vs 2） | 0.00%（4/4） | false |
+| single_4090 | 1.40% | 1.42% | 161.22% | 38.82% | 0.00% | 0.00%（4 vs 4） | 0.00%（4/4） | true |
+
+- `self_consistency=true` 仅 `single_4090`（white-4090 profile 与 009 single 同源同 trace 拟合）——只验引擎/模型自洽，不是样本外精度；`rejected` 全臂 0 vs 0（rel 为 null）。
+
+### 12.3 五维 sweep 与策略对照口径（FR-1004，`e7-sweep-v0`）
+
+- 网格（单轴变化、其余保持 base）：`workers {1,2,4,8}` × `hetero {1.0,2.0,4.0,8.0}`（4 worker 中最后一个 `speed_scale`）× `bandwidth {50,145.438,500,1500,5000,50000} kB/s` × `long_ratio {0.0,0.25,0.5,0.75,1.0}`（同 seed 重新生成 trace）× `quota {1,2,4}`（`slots_per_worker`），每点 dispatch ∈ `{cp1, adaptive, ring}` × policy `fcfs` → 66 点；`policy_table` = base 场景 × policy `{fcfs, capacity-greedy, slo-aware}` × dispatch `{cp1, adaptive}` = 6 行。
+- base：4 × white-4090（22406 MiB，reserve 1536）、bw 1500 kB/s、long_ratio 0.25、slots 1、policy fcfs、dispatch adaptive；trace 为 `experiments.bench.trace_gen` 合成（seed 101、64 请求、short prompt 32–64 / output 2–4、long prompt 2048–8192 / output 4–8、arrival 0.5/s、long SLO ttft 5000 ms / tpot 200 ms，`trace_sha256=5107820a…`）。
+- 每点 metrics 子集 9 字段：`window_ms`、`goodput_per_s`、`slo_met`、`ttft_p50_ms`、`ttft_p99_ms`、`tpot_p50_ms`、`completed`（=counts.finished）、`long_acceptance`（=counts.long_acceptance_rate，无 long 请求时 null）、`rejected`（=counts.rejected）。
+- 2026-12-25 基线派生观察（`sim/report.py` 由 raw 计算，不写死）：**adaptive ≡ cp1 22/22 对全等**（容量墙不生效：最长 long 请求 `(8192+8)×12288 B = 96.09 MiB`，单域预算 `(22406−1536) MiB = 20870 MiB` ≈ 1,780,906 tokens，217.2×，fits=true）；**workers**（cp1）TTFT p50 18740.5→485.0→38.0→38.0 ms（1→8；首档/基准 493.17×），goodput 0.3108→0.3584→0.3657→0.3657/s（最后两档饱和），ring@k=1 退化（tpot_p50=0.0）；**hetero** cp1 TTFT p99 10619.2→12537.5→17736.7→28135.6 ms（最高档/基准 2.65×），window_ms 恒 136729，ring 各档 metrics 完全相同（模型 ring 不乘 speed_scale）；**bandwidth** ring/cp1 TTFT p50 比值 1,876,123.3×@50 → 372.8×@50000（扫描内 ring TTFT 始终劣于 cp1；按 1/bw 外推 parity 带宽 ≈ 18,642,105 kB/s，仅示量级；@50000 goodput 比 0.9076）；**long_ratio** cp1 goodput 0.4918→0.0318/s（最高/最低 0.0647），slo_met 64→50→30→19→5，long_acceptance null@0.0 其余 1.0；**quota** cp1 各档完全相同（轻载无排队），ring goodput 0.0116→0.0231→0.0423/s；**policy_table** 6/6 行 metrics 完全相同（goodput 0.3657 / slo_met 50 / TTFT p50 38.0 / TTFT p99 10619.2 / TPOT p50 13.0 / window_ms 136729）——基准负载轻，策略语义排序由 S10-2 `sim/tests/test_engine.py` 单测覆盖。
+
+### 12.4 报告与诚实边界
+
+- 报告生成（FR-1005）：`sim/report.py`（`python3 -m sim.cli report [--out-dir DIR]` 或 `PHASE=analyze` / `SKIP_*=1 PHASE=analyze`）读 3 个 raw → `summary.md` 6 节（输入与校准 / 2 节点验证误差 / 五维 sweep 表 + 关键阈值 / 策略对照 / 诚实边界 / 复现命令）+ `cmd.txt`；派生观察由 raw 现算；缺 raw 的节写 `skipped：未找到 raw ...`（fail-closed，不伪造数值）。
+- 诚实边界：模型级输出（非实测）；单一确定性种子（seed 101，无置信区间/显著性/重复）；未建模 coordinator 协作循环串行、冷启动、容量抖动、网络抖动，`slots_per_worker>1` 为纯并发配额无争用减速；ring decode compute 按 0（TPOT 偏低）、ring 不乘 speed_scale、`ring_k=1` 为零域间通信退化边界；验证误差如实未调参，`single_4090` 为同源自洽非样本外；**容量墙不生效不等于「CP 必须」**（Qwen2-0.5B 真实绑定约束是模型上下文 131072；超容量场景仅模型级探索）；策略对照 6 行相同仅因基准负载轻（不代表压力下不可区分）。
+- 非目标（spec 010 §4）：不做 RL（E6/007）；零 Rust 改动；不改 005/006/008/009 已有产物与 raw 定义。

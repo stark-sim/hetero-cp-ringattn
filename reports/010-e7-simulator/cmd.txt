@@ -1,0 +1,32 @@
+# 010 e7-simulator / S10-5 — E7 离散事件调度仿真器 复跑命令（FR-1001..FR-1005）
+# 运行时间: 2026-12-25T11:34:46Z（脚本 PHASE=analyze）
+# 代码基线: 0ed7fd8c987f7af79cc7501e00e6d8c8a728c733（零 Rust 改动：仅 sim/、scripts/、docs/、reports/；rust/ 未修改）
+# 原始产物写入 reports/010-e7-simulator/raw/ (已由 .gitignore 的 reports/**/raw/ 忽略)。
+# 全部仿真输出为模型级（data_source=simulator:e7-discrete-event），非物理实测。
+
+## 0. 输入（只读本地 raw，不触网）
+#   calibration <- 005/006/008/009 raw（缺失 -> skipped）
+#   validation  <- 005 e2_trace.jsonl (sha256 61c6a6cc…) + 005 三臂 raw + 009 single raw（缺失 -> skipped）
+#   sweep       <- raw/sim_calibration.json + 合成 trace（experiments.bench.trace_gen seed=101）
+
+## 1. 静态检查
+cd /Users/stark_sim/workspace/hetero_projects/hetero-cp-ringattn
+bash -n scripts/run_e7_simulator.sh
+python3 -m py_compile sim/*.py sim/tests/*.py experiments/bench/*.py
+python3 -m unittest discover -s sim/tests -p 'test_*.py'
+python3 -m unittest discover -s experiments/bench/tests -p 'test_*.py'
+
+## 2. 分阶段
+PHASE=calibrate bash scripts/run_e7_simulator.sh   # -> raw/sim_calibration.json
+PHASE=validate bash scripts/run_e7_simulator.sh    # -> raw/sim_validation.json
+PHASE=sweep bash scripts/run_e7_simulator.sh       # -> raw/sim_sweep.json
+
+## 3. 报告生成（FR-1005）
+SKIP_CALIBRATE=1 SKIP_VALIDATE=1 SKIP_SWEEP=1 PHASE=analyze bash scripts/run_e7_simulator.sh
+# 或整链：PHASE=all bash scripts/run_e7_simulator.sh  （calibrate -> validate -> sweep -> analyze；SKIP_*=1 复用已有 raw）
+# 产物：reports/010-e7-simulator/{summary.md,cmd.txt}
+
+## 4. 本次关键结果（摘要，详见 summary.md）
+#   calibration: schema=e7-calibration-v0 profiles=3 (laptop-4060, mac-mps, white-4090) ring bw=145.438 kB/s wire=3584 B/token/layer layers=24 skipped=0
+#   validation: schema=e7-validation-v0 arms=4 (adaptive, cp1, ring, single_4090) skipped=0
+#   sweep: schema=e7-sweep-v0 points=66 policy_table=6 skipped=0; adaptive==cp1: true; policy_table all_identical: true
