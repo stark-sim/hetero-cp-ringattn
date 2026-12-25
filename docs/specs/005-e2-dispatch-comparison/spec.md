@@ -1,6 +1,6 @@
 # 005 e2-dispatch-comparison — E2 混合负载调度对照与 runtime bench 事件生产
 
-状态：active（2026-12-25 开启）
+状态：closed（2026-12-25 完成；S5-Z 汇总见 tasks.md，图记忆 evidence-e2-dispatch-comparison-s5-4-20261225 / evidence-e2-dispatch-comparison-s5-z-20261225）
 来源：`docs/specs/000-thesis-program/tasks.md` M2.1（E2 调度策略对照）+ 002 bench harness v0（缺 runtime 事件生产者）+ 003/004（`--dispatch-mode ring/cp1/adaptive` 已落地，004 冒烟给出单点对照）。
 目的：把 E2「混合负载 goodput、TTFT P50/P99、长请求成功率」从概念表变成可复现的两域实测报告：补齐 coordinator trace → `bench-event-v1` 的运行时生产者与 trace 驱动的 HTTP 负载驱动器，再用同一 trace 对照 004 的三种派发模式，并诚实界定可测臂与不可测臂。
 

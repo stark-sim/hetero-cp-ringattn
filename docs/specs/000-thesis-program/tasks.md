@@ -23,7 +23,7 @@
 
 ## M2 对照与边界
 
-- [ ] **M2.1 调度策略对照（E2）**：静态 ring / 仅 CP=1 / 池+固定 CP=2 / 池+自适应。→ 005-e2-dispatch-comparison（2026-12-25 开 spec）
+- [x] **M2.1 调度策略对照（E2）**：静态 ring / 仅 CP=1 / 池+固定 CP=2 / 池+自适应。→ 005-e2-dispatch-comparison（2026-12-25 开 spec；同日完成：`reports/005-e2-dispatch-comparison/summary.md`，S5-1 `7b12dc2` / S5-2 `7b7616d` / S5-3 `d3f3a99` / S5-4 `9e37128`。两域三臂 ring/cp1/adaptive 同 trace（seed=7 n=4）单次实跑：adaptive goodput 0.875 / slo_met 4 / TTFT p50 934 ms，cp1 0.555 / 3 / 1570 ms，ring 0.020 / 2 / 39460 ms（窗口 100.4 s）。诚实边界：2 域下固定 CP=2 ≡ ring（无独立臂，以 ring 代表）；adaptive 结构上 ≡ cp1（全 `cp_degree=1`、无 ring 回退），单次 wall-clock 差异归因预热/并发配对/容量抖动，n=1 无显著性；ring 受 Tailscale 0.1–0.2 MB/s 拖累；adaptive ring 回退仍为 004 S4-5 模型级证据）
 - [ ] **M2.2 开销分解与带宽敏感（E4）**：传输字节、阶段耗时、限速注入曲线；GQA wire 修正影响评估。
 - [ ] **M2.3 容量边界扫描（E3）**。
 - [ ] **M2.4 同构基线与外部效度（E5）**：尽力恢复 3/4 后端；否则标注归档证据边界。
