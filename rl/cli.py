@@ -1,6 +1,8 @@
-"""CLI: python3 -m rl.cli audit --repo-root DIR --out FILE.
+"""CLI: python3 -m rl.cli {audit,selftest}.
 
-Phases e6/report are added by S7-3/S7-4; only audit exists in S7-1.
+audit    --repo-root DIR --out FILE  (FR-701, S7-1)
+selftest [--json]                    (FR-702, S7-2)
+e6/report phases are added by S7-3/S7-4.
 """
 
 from __future__ import annotations
@@ -18,7 +20,32 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_audit = sub.add_parser("audit", help="FR-701 environment & backend reachability audit")
     p_audit.add_argument("--repo-root", default=os.getcwd())
     p_audit.add_argument("--out", default="")
+    p_self = sub.add_parser("selftest", help="FR-702 scheduling primitives + rl-event-v0 selftest")
+    p_self.add_argument("--json", action="store_true", help="print the full summary as json")
     args = ap.parse_args(argv)
+    if args.cmd == "selftest":
+        from rl.events import EVENT_KINDS
+        from rl.scheduler import run_selftest
+
+        doc = run_selftest()
+        if args.json:
+            print(json.dumps(doc, ensure_ascii=False, indent=1, sort_keys=True))
+        else:
+            print(
+                "selftest: ok=%s events=%d accepted=%d discarded_stale=%d versions=%d current_version=%d deterministic=%s"
+                % (
+                    doc.get("ok"),
+                    int(doc.get("events", 0)),
+                    int(doc.get("accepted", 0)),
+                    int(doc.get("discarded_stale", 0)),
+                    int(doc.get("versions", 0)),
+                    int(doc.get("current_version", 0)),
+                    doc.get("deterministic"),
+                )
+            )
+            counts = doc.get("counts", {})
+            print("counts: " + " ".join("%s=%d" % (k, int(counts.get(k, 0))) for k in EVENT_KINDS))
+        return 0 if doc.get("ok") else 1
     if args.cmd != "audit":
         ap.print_help(sys.stderr)
         return 2
