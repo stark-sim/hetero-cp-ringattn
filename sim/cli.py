@@ -9,6 +9,10 @@ Subcommands::
     python3 -m sim.cli report [--repo-root DIR] [--out-dir DIR]
     python3 -m sim.cli joint-run [--scenario NAME] [--policy P] [--reverse] ...
     python3 -m sim.cli joint-offline [--scenario NAME] [--reverse] ...
+    python3 -m sim.cli joint-sweep [--repo-root DIR]
+    python3 -m sim.cli joint-replay [--policy P] [--reverse] ...
+    python3 -m sim.cli joint-replay-e2
+    python3 -m sim.cli joint-report [--repo-root DIR]
 
 ``calibrate`` reads local measured raw (005/006/008/009, git-ignored under
 ``reports/*/raw/``) and writes ``raw/sim_calibration.json`` (schema
@@ -378,6 +382,153 @@ def _cmd_joint_offline(args: argparse.Namespace, command: str) -> int:
         )
     )
     print("wrote %s" % out_path)
+    return 0
+
+
+def _cmd_joint_sweep(args: argparse.Namespace, command: str) -> int:
+    repo_root = os.path.abspath(args.repo_root or _repo_root_default())
+    from sim.joint import sweep
+
+    try:
+        record = {
+            "meta": {
+                "generated_at": _utc_now(),
+                "commit": _git_commit(repo_root),
+                "command": command,
+            },
+            "sweep": sweep.sweep(),
+        }
+    except Exception as exc:
+        print("joint-sweep: error: %s" % exc, file=sys.stderr)
+        return 2
+    out_path = args.out or _joint_out_default(repo_root, "joint_sweep_v1.json")
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(record, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        fh.write("\n")
+    gates = record["sweep"]["divergence_gate"]
+    print(
+        "joint-sweep: cells=%d gate_pass=%d/%d flips=%d"
+        % (
+            len(record["sweep"]["cells"]),
+            sum(1 for g in gates.values() if g["pass"]),
+            len(gates),
+            len(record["sweep"]["ranking_flips"]),
+        )
+    )
+    print("wrote %s" % out_path)
+
+    try:
+        abl_record = {
+            "meta": {
+                "generated_at": _utc_now(),
+                "commit": _git_commit(repo_root),
+                "command": "python3 -m sim.cli joint-sweep --ablations",
+            },
+            "ablations": sweep.ablations(),
+        }
+    except Exception as exc:
+        print("joint-sweep: ablation error: %s" % exc, file=sys.stderr)
+        return 2
+    abl_path = args.out_ablations or _joint_out_default(
+        repo_root, "joint_ablation_v1.json"
+    )
+    with open(abl_path, "w", encoding="utf-8") as fh:
+        json.dump(abl_record, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        fh.write("\n")
+    print("wrote %s" % abl_path)
+    return 0
+
+
+def _cmd_joint_replay(args: argparse.Namespace, command: str) -> int:
+    repo_root = os.path.abspath(args.repo_root or _repo_root_default())
+    from sim.joint import joint_engine, replay, scenarios
+
+    try:
+        sc = scenarios.scenario(
+            reverse_arrivals=args.reverse, batch_count=args.batch_count
+        )
+        run = joint_engine.run_joint(
+            sc["tasks"], sc["pool"], policy=args.policy,
+            model_key=sc["model_key"], ring=sc["ring"],
+            device_indices=sc["device_indices"],
+        )
+        record = {
+            "meta": {
+                "generated_at": _utc_now(),
+                "commit": _git_commit(repo_root),
+                "command": command,
+            },
+            "replay": replay.replay_run(
+                run,
+                tasks_by_id={t["task_id"]: t for t in sc["tasks"]},
+                pool=sc["pool"],
+                model_key=sc["model_key"],
+                ring=sc["ring"],
+            ),
+        }
+    except Exception as exc:
+        print("joint-replay: error: %s" % exc, file=sys.stderr)
+        return 2
+    out_path = args.out or _joint_out_default(
+        repo_root, "joint_replay_%s_%s.json"
+        % (args.policy, sc["variant"])
+    )
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(record, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        fh.write("\n")
+    feas = record["replay"]["attribution"]["feasibility"]
+    print(
+        "joint-replay: policy=%s outcomes=%d rejects=%d coop_fit=%d defers=%d"
+        % (
+            args.policy,
+            len(record["replay"]["outcomes"]),
+            feas["static_rejects"],
+            feas["static_rejects_with_cooperative_fit"],
+            feas["deferred_admissions"],
+        )
+    )
+    print("wrote %s" % out_path)
+    return 0
+
+
+def _cmd_joint_replay_e2(args: argparse.Namespace, command: str) -> int:
+    repo_root = os.path.abspath(args.repo_root or _repo_root_default())
+    from sim.joint import replay
+
+    record = {
+        "meta": {
+            "generated_at": _utc_now(),
+            "commit": _git_commit(repo_root),
+            "command": command,
+        },
+        "replay": replay.replay_e2(repo_root),
+    }
+    out_path = args.out or _joint_out_default(repo_root, "joint_replay_e2.json")
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(record, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        fh.write("\n")
+    arms = record["replay"]["arms"]
+    print(
+        "joint-replay-e2: "
+        + " ".join(
+            "%s=%s(bias=%s)" % (a, e["status"], _fmt(e.get("prefill_bias_ms")))
+            for a, e in sorted(arms.items())
+        )
+    )
+    print("wrote %s" % out_path)
+    return 0
+
+
+def _cmd_joint_report(args: argparse.Namespace, command: str) -> int:
+    del command
+    repo_root = os.path.abspath(args.repo_root or _repo_root_default())
+    from sim.joint import reporting
+
+    paths = reporting.write_summary(repo_root)
+    print("joint-report: summary=%s cmd=%s" % (paths["summary"], paths["cmd"]))
     return 0
 
 
@@ -805,6 +956,53 @@ def build_parser() -> argparse.ArgumentParser:
         help="output JSON path (default: <repo>/reports/015-scheduling-core/raw/...)",
     )
     jo.set_defaults(func=_cmd_joint_offline)
+
+    jsw = sub.add_parser(
+        "joint-sweep",
+        help=(
+            "V1 scenario grid + divergence gate + L1 ablations (FR-1505) -> "
+            "raw/joint_sweep_v1.json + raw/joint_ablation_v1.json"
+        ),
+    )
+    jsw.add_argument("--repo-root", default=None, help="repository root")
+    jsw.add_argument("--out", default=None, help="sweep output JSON path")
+    jsw.add_argument("--out-ablations", default=None, help="ablation output path")
+    jsw.set_defaults(func=_cmd_joint_sweep)
+
+    jrp = sub.add_parser(
+        "joint-replay",
+        help=(
+            "V2 replay of a joint run: decision outcomes + three-class "
+            "error attribution (FR-1505)"
+        ),
+    )
+    jrp.add_argument("--policy", default="l1-joint")
+    jrp.add_argument("--reverse", action="store_true")
+    jrp.add_argument("--batch-count", type=int, default=1)
+    jrp.add_argument("--repo-root", default=None, help="repository root")
+    jrp.add_argument("--out", default=None, help="output JSON path")
+    jrp.set_defaults(func=_cmd_joint_replay)
+
+    jre = sub.add_parser(
+        "joint-replay-e2",
+        help=(
+            "V2 replay of 013/E2 measured timing arms (fit/validation kept; "
+            "unreplayable arms recorded blocked)"
+        ),
+    )
+    jre.add_argument("--repo-root", default=None, help="repository root")
+    jre.add_argument("--out", default=None, help="output JSON path")
+    jre.set_defaults(func=_cmd_joint_replay_e2)
+
+    jrt = sub.add_parser(
+        "joint-report",
+        help=(
+            "render reports/015-scheduling-core/{summary.md,cmd.txt} from "
+            "joint raw (missing raw renders skipped)"
+        ),
+    )
+    jrt.add_argument("--repo-root", default=None, help="repository root")
+    jrt.set_defaults(func=_cmd_joint_report)
 
     return parser
 

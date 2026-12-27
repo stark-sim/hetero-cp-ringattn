@@ -1,0 +1,4 @@
+python3 -m sim.cli joint-sweep
+python3 -m sim.cli joint-replay --policy l1-joint
+python3 -m sim.cli joint-replay-e2
+python3 -m sim.cli joint-report

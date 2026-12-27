@@ -562,3 +562,48 @@ prefill_start/prefill_end/first_token/decode_start/decode_end/finished/error`）
 8. 链路带宽用 ssh-pipe（含建连开销下界），与 E4 的 ring 有效带宽（145.438 kB/s）不同方法不混比；RTT 为 3 次 ping，Tailscale 路径抖动大；pearl↔laptop 嵌套 ssh 失败如实记 error。
 9. 3B 32769 实测是 worker panic（`worker.rs:273`）+ coordinator 返回错误，并非进程级安全拒绝；`metrics.failed_requests=0` 且准入记为 accepted，需后续 Rust 规格修复拒绝策略与指标口径。
 10. 013 首批只完成 E8 的画像/修正/账本/探针基础设施与三类样例的可用部分；E9–E17 及 014–022 仍未执行（需按计划另行推进）。
+
+## 15. 015 联合调度口径（015-scheduling-core，FR-1505）
+
+数据来源分级沿用 §12/§14 约定：`simulated`（scn-contention-01 具名场景，仿真器产出）、`measured`（013 E2 真机 raw 回放）、`profile_pending`（Thor/4080S 外部节点、真机执行面）。015 报告中的绝对数值只在同一 cell 内比较，不跨 cell、不与真机混比。
+
+### 15.1 决策日志（`hcp-decision-log-v0`）
+
+- 一条 decision = 一个 task 的一次准入决策：`decision_id`、`at_ms`（决策时刻）、`trigger`（arrival/completion/device_change/periodic/starvation_cap）、`snapshot_revision`、`candidates`（含 `predicted` 项与 `params_source` 溯源标签）、`selected_candidate_id`（可为空，须带 `reason_codes`）。
+- `predicted` 项：`queue_ms / compute_ms / comm_ms / sync_ms / setup_ms / migrate_ms / finish_ms / mem_peak_mib / occupied_device_seconds`，与 `cost.estimate` 分解一一对应。
+- 可复现性：同一输入下 `canonical_json(run)` 逐字节稳定（S15-4 回归锚点）；fcfs-firstfit 与 E7 引擎 `simulate(cp1, fcfs)` 同轨迹（回归锚点）。
+
+### 15.2 三类误差归因（V2）
+
+| 误差类 | 定义 | 口径 |
+|---|---|---|
+| 可行性错误 | 预测可行与实现可行不一致 | 静态拒绝数、其中「协同本可承接」数（对拒绝 task 以 `allow_intra=True` 重新枚举）、defer 后准入数、预测可行但无 realized 数 |
+| 代价偏差 | signed（预测 − 实测）按项 | `cost.term_errors`：queue_ms↔admitted_ms、comm_ms、finish_ms、mem_peak_mib；每 tag 输出 `n / mae_ms / p50_abs_ms / p99_abs_ms / bias_ms`，按 `params_source` 分桶 |
+| 调度损失 | realized sum-of-completion vs 离线最优 | `hcp-scheduling-loss-v0`：`offline_objective_ms`、每策略 `loss_vs_offline / loss_ratio / regret_vs_best_policy` |
+
+- **离线最优抽象限定（†）**：`hcp-offline-optimum-v0` 只在「单设备独占、standalone-only」抽象上精确。引擎经 ring/协同计划执行时，realized 可低于离线目标（如 forward/batch0 l1=14212 < 19355，l1 ring准入=5）——这是模型口径差（S15-3 已记录），不是界被违反；仅当某策略 ring准入=0 时离线目标才是其可用下界。
+- 仿真内 cp1 计划 realized `comm_ms=0`（引擎构造如此）；ring 通信在仿真内不可观测，其偏差归 V3/E2 真机回放。
+
+### 15.3 结果指标（V1 网格）
+
+- **SLO 合格 goodput**：`bench.metrics.aggregate` 的 goodput（完成且 SLO met 的请求/秒）；SLO 判定用行内 `slo_ttft_ms` vs `ttft_ms`，无 SLO 行单记 `no_slo`。
+- **分组尾延迟**：按 task `load_class` 分组的 TTFT 分布，`p50/p99/max` 用最近秩（nearest-rank，`ceil(q/100·n)`），不插值。
+- **设备秒**：`Σ (finished−admitted) × max(1,|workers|) / 1000`；协同计划按占用设备数计费。
+- **等待上界**：`wait_max_ms = max(admitted − arrival)`，配合 starvation_cap 决策计数观察饥饿。
+- **决策开销**：决策条数、defer 数、starvation_cap 触发数（仿真内为计数；真机 wall-time 决策延迟刻意排除，机器噪声非调度量）。
+- **分歧闸（gate）**：每 cell 内不同策略的 (task, candidate) 决策序列指纹（`scenarios.sequence_of`）去重数 ≥2 才允许报告策略间相对排序；指纹进入 raw 可回溯。
+
+### 15.4 消融口径
+
+- arms：`l1-base`（lam=1.0, mu=0.5, max_group=3, starvation_cap=60s）逐项移除 lam / mu / 协同组 / 饥饿上界；每 arm 记录覆写与生效参数，保证可复核。
+- 判定要求：给出「谁受益、谁延迟」及收益是否依赖丢弃难请求（观察 reject/defer 与分组 SLO 的变化方向）。
+- 已知负结果如实保留：reverse/batch1 中 `l1-no-externality` 优于 base（λ 抑制了协同准入）；forward/batch1 各 arm 无差异记为「机制未激活」。
+
+### 15.5 E2 真机回放
+
+- 输入 `reports/013-capacity-calibration/raw/timing/{cp1,ring,adaptive}.json`（measured）；每 arm 用自身 `prefill_ms` 样本经 `cost.calibrate_profiles`（内置校准/验证 split）拟合，逐请求输出 `signed_err_ms / rel_err` 及 `prefill_bias_ms` 均值。
+- 样本 <3 或拟合失败 → 该 arm 记 `blocked` 并附原因；设备池无模型几何 → `cost_model_feasibility_replay=profile_pending`，不硬造数字。
+
+### 15.6 V3 真机对照（条件执行）
+
+- 前置探针（ssh 连通、GPU/加速卡可用）通过后才执行；本轮结论为 `blocked (scope)`：white/pearl 连通与算力满足，但 decision→executor 适配器超出 015 第一轮（rust/ 零改动约束），真机闭环与 021 校准合并下一轮。
