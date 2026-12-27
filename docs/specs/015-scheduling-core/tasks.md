@@ -10,7 +10,7 @@
   - DoD：四 schema fail-closed 单测；同输入重放逐字节一致；外部节点仅 `profile_pending`。
 - [x] **S15-2 代价模型与标定（FR-1502）**：`sim/joint/cost.py` + 单测；参数数据驱动（兼容 E7 profile 字段并扩展通信/迁移/外部性项）；013 + E2/E3 raw 标定并输出逐参数误差与来源分级。
   - DoD：手算夹具；校准/验证集分离；关键路径修正不重复计时；provenance 标注进产出 JSON。
-- [ ] **S15-3 基线策略 + 离线最优（FR-1503）**：`sim/joint/{policies,offline}.py` + 统一 runner + 单测；FCFS+first-fit 与 E7 引擎同轨迹结果一致（回归锚点）。
+- [x] **S15-3 基线策略 + 离线最优（FR-1503）**：`sim/joint/{policies,offline}.py` + 统一 runner + 单测；FCFS+first-fit 与 E7 引擎同轨迹结果一致（回归锚点）。
   - DoD：≥8 条 L0；小实例离线最优 ≤ 任一启发式目标值；规模守卫 raise。
 - [ ] **S15-4 联合调度器（FR-1504）**：`sim/joint/{scheduler,joint_engine}.py` + `sim/cli.py joint-*` 子命令 + 单测；准入时决策、再决策触发、饥饿上界、版本/租约检查器。
   - DoD：`scn-contention-01` 上不同策略产生**可复现的**不同决策序列（决策差异闸）；逐请求决策日志完整；反转到达顺序实验可跑通。
