@@ -1,6 +1,6 @@
 # 015 scheduling-core — 异构调度方法与调度器原型（E11）
 
-状态：active（2026-12-28 研究设计开启；实现未启动）
+状态：closed（2026-12-28 第一轮完成；V3 真机对照 blocked(scope)，第二轮与 021 校准合并推进）
 来源：`docs/thesis/plan.md` 第三节「015 的第一轮工作」/ E11 行 / 第五节；`docs/thesis/blueprint.md` 核心主线（协同粒度选择）、研究一（可行性与收益判定）、研究二（弹性异构 CP 调度）；根图 `task-thesis-scheduling-scope-20261228`、`decision-thesis-scheduling-scope-20261228`、`revision-thesis-015-focus-20261228`（2026-12-28 范围恢复裁决）；既有实现 `sim/`（010 E7）、`experiments/bench/`（002/013）、`rl/`（007）、`thesis/`（011/012）。
 
 ## 1. 问题与研究对象

@@ -16,12 +16,17 @@
   - DoD：`scn-contention-01` 上不同策略产生**可复现的**不同决策序列（决策差异闸）；逐请求决策日志完整；反转到达顺序实验可跑通。
 - [x] **S15-5 三层验证与报告（FR-1505）**：`sim/joint/replay.py` + V1 sweep（扩展轴）+ V2 回放归因 + V3 真机对照（条件执行，如不可达如实 blocked）；`reports/015-scheduling-core/{summary.md,cmd.txt}`；`docs/METRICS.md` §15；thesis manifest/consistency 登记。
   - DoD：三类误差归因成表；消融逐项给出「谁受益、谁延迟、是否依赖丢弃难请求」；指标含 SLO 合格 goodput / 分组尾延迟 / 调度损失 / 决策开销 / 设备秒；数字全部可回溯 raw；失败与负收益保留。
-- [ ] **S15-Z 收尾**：tasks 勾选/汇总、README 015 状态、spec 状态、子图 + 根图 evidence、提交。
+- [x] **S15-Z 收尾**：tasks 勾选/汇总、README 015 状态、spec 状态、子图 + 根图 evidence、提交。
   - DoD：任务表与实际状态一致（未达成项 `[~]` 并说明）；evidence source 含 commit/命令；全量回归绿。
 
 ## 汇总（完成后填）
 
-- **FR**：—
-- **任务**：S15-open `[x]`；其余待实现阶段推进。
-- **提交**：—
-- **验证**：—
+| 任务 | Commit（主仓 / graph） | 验证命令 | 结果 |
+|---|---|---|---|
+| S15-open | `a5f81cf` / `e346b99` | spec/plan/tasks 落盘；README 015 active；子图 task/decision（动机剖析六问）+ GOVERNS；blueprint 范围恢复段 | OK |
+| S15-1（FR-1501） | `9386b38` / `647b6fa` | `unittest discover -s sim/tests`（test_joint_schema/test_joint_resource）；四 schema fail-closed；同输入 canonical_json 逐字节一致 | OK；外部节点仅 `profile_pending` |
+| S15-2（FR-1502） | `6a56d3e` / `cb7d280` | 手算夹具单测；`cost.estimate` fail-closed；校准/验证 split；provenance 标签入产出 JSON | OK |
+| S15-3（FR-1503） | `a2c9841` / `ff44e48` | 9 条 L0 + 离线最优小实例界；fcfs-firstfit 与 E7 `simulate(cp1, fcfs)` 同轨迹回归锚点；规模守卫 raise | OK |
+| S15-4（FR-1504） | `62b7e44` / `45f5310` | `test_joint_engine` 25 项：分歧闸（两变体决策序列可复现地不同）、逐请求决策日志完整、defer/饥饿/版本租约机制 | OK；反转到达实验可跑通 |
+| S15-5（FR-1505） | `cc9ec4a` / `0285186` | `joint-sweep`（闸 6/6 PASS、3 排名反转）；`joint-replay` / `joint-replay-e2`（三类误差成表）；`joint-report`；`manifest --check`（10 reports PASS）；`test_joint_replay` 15 项 | OK；λ 负收益与 V3 blocked(scope) 如实保留；METRICS §15 固化口径 |
+| S15-Z | 本 commit / 见 graph | README/spec 015 closed、本汇总表、子图 + 根图 evidence；全量回归 sim 328 / bench 189 / thesis 57 / rl 99 OK；`git diff -- rust/` 空 | 015 第一轮 closed；第二轮（λ 语义修正、V3 decision→executor 闭环）与 021 合并立项 |
