@@ -11,6 +11,12 @@ HCP（Heterogeneous Context Parallelism）让多个异构计算 domain 以**不�
 - **网络基线**：white↔pearl 2.5GbE 直连已修复并持久化，Tailscale 经 `192.168.100.x` 直连；2026-12-28 复测直连 iperf3 2.35 Gbit/s 稳定（0 错包），Tailscale pearl→white 2.19 Gbit/s、white→pearl 0.27–1.71 Gbit/s，Mac↔white/pearl 约 4 Mbit/s。013 故障前 white↔pearl 链路画像仅作历史。
 - 相关根图决策：`decision-thesis-python-scheduling-pivot-20261228`、`decision-thesis-direction-adjust-20261228`；后续规格优先 015 方向的 Python 调度判定/代价模型与策略实验，014/016/017/020 条件化。
 
+### 2026-12-28 范围恢复修订（用户二次裁决，根图 `revision-thesis-015-focus-20261228` / `decision-thesis-scheduling-scope-20261228`）
+
+- 上一条中的「收紧/条件化」是对总体目标的误读，现恢复完整研究体系：**异构调度理论与方法（核心）+ 异构推理调度（016，主线一）+ 异构 RL 后训练调度（018–019，主线二）+ 统一资源池（020，综合成果）**；HCP 保留为独特技术资产，网络/显存/硬件/成本是调度变量而非目的。
+- 015 交付目标为**可运行的 Python 调度器原型及对照验证**（联合任务顺序×设备放置×协同粒度×资源份额 + 代价模型 + 基线 + 离线最优 + 三层验证），已于 2026-12-28 开启规格 `docs/specs/015-scheduling-core/`（设计完成，实现未启动）。
+- 014（紧凑 GQA）与 017（服务衔接）仍为条件项（仅当改变方案排序时立项）；021/022 随证据推进。
+
 ## 核心产品定位（2026-11-07 用户裁决）
 
 **平时快速应对正常请求，少量大请求也能接。**
