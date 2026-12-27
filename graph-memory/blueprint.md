@@ -4,6 +4,13 @@
 
 HCP（Heterogeneous Context Parallelism）让多个异构计算 domain 以**不均分**方式共同完成同一个 attention layer，从而把超长 context（200k → 1M → 10M）从“单卡显存墙”变成“可调度问题”。
 
+## 2026-12-28 方向调整（用户裁决）
+
+- **Rust 侧暂搁置，Python 生态优先**：后续画像、可行性/代价模型、调度策略、调度器实验、仿真与评估优先在 `experiments/bench/`、`sim/`、`rl/`、`thesis/` 等 Python 工具中开展；既有 Rust coordinator/worker 与 004–013 证据保留为历史基线与对照，不再以扩展 Rust 功能为主要工作。
+- **主题收紧到异构调度 / 协同粒度选择**：围绕独立执行、阶段合作、任务内合作、等待/拒绝/回退以及设备组合与弱网/成本约束展开。长上下文（200k/1M）与家用低显存 GPU 支持降为可替换实现细节，与调度主题冲突时让步；可纳入跨 Tailscale 网络/租用节点（如 thor 128GB、RTX 4080S 等）与弱网/波动链路作为调度输入和实验条件。
+- **网络基线**：white↔pearl 2.5GbE 直连已修复并持久化，Tailscale 经 `192.168.100.x` 直连；2026-12-28 复测直连 iperf3 2.35 Gbit/s 稳定（0 错包），Tailscale pearl→white 2.19 Gbit/s、white→pearl 0.27–1.71 Gbit/s，Mac↔white/pearl 约 4 Mbit/s。013 故障前 white↔pearl 链路画像仅作历史。
+- 相关根图决策：`decision-thesis-python-scheduling-pivot-20261228`、`decision-thesis-direction-adjust-20261228`；后续规格优先 015 方向的 Python 调度判定/代价模型与策略实验，014/016/017/020 条件化。
+
 ## 核心产品定位（2026-11-07 用户裁决）
 
 **平时快速应对正常请求，少量大请求也能接。**
@@ -39,7 +46,7 @@ Coordinator (Rust) ──QUIC──► Worker / Domain ──► 域内后端（
 - **域内黑盒**：HCP 只关心跨域数据流，不规定 CUDA / MPS / NPU 内部实现。
 - **调度面**：coordinator 根据设备 capacity 动态分配 chunk sizes，worker 上报可用显存/内存。
 
-## 当前状态（2026-08-16）
+## 当前状态（2026-08-16 历史记录；2026-12-28 方向调整见上）
 
 - 🎯 **主赛道（用户裁决 decision-prefill-cp-pivot-20260816）**：进入 PD 分离生态的 P 侧——**异构请求级 CP prefill**。第一证明目标：混合卡舰队（4090 CUDA + 9060XT ROCm + 4060 CUDA + Mac MPS）以 capacity-aware 不均分 CP 完成长 context prefill，TTFT/聚合能力优于任一单节点，且同构生态（vLLM CP / dynamo / llm-d）无法复制。形态参照 Moreh SLOPE（PD 模式下的 dedicated prefill worker）。
 - ✅ 生态空档已外部验证：PD 分离主流化（DistServe/SGLang/llm-d/vLLM）；prefill CP 近线性扩展且中低带宽可行（MLSys 2025）；业界异构仅做到池级调度，请求级跨厂商 CP 无人做（evidence-ecosystem-pd-cp-survey-20260816）。
