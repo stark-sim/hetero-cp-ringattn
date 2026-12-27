@@ -1,0 +1,24 @@
+{
+  "schema": "thesis-figure-v0",
+  "id": "fig-6-3-e3-ceilings",
+  "chapter": 6,
+  "section": "6.3",
+  "title": "E3 准入 ceilings：静态模型 vs 动态握手（model-level）",
+  "kind": "bar",
+  "x": ["CP=1 单域", "CP=2 ring 均分", "CP=2 ring capacity-aware"],
+  "x_label": "准入模式",
+  "y_label": "准入 ceiling（tokens）",
+  "log_x": false,
+  "log_y": false,
+  "series": [
+    {"name": "静态 model（raw [8192,6505] MiB）", "values": [567977, 848041, 991998]},
+    {"name": "动态握手 measured_handshake", "values": [567977, 862037, 998996]}
+  ],
+  "ref_lines": [
+    {"y": 131072, "label": "模型上下文墙 context_limit=131072"}
+  ],
+  "source_report": "reports/008-e3-capacity-scan/summary.md",
+  "source_table": "§2.5 Ceilings 与聚合比 + §2.6 动态握手容量重算",
+  "verbatim": ["567,977", "848,041", "991,998", "862,037", "998,996", "131072"],
+  "notes": "相对 CP=1 比：静态 1.0000× / 1.4931× / 1.7465×，动态握手 1.7589×；准入 ceilings 远高于模型上下文墙 131072 → Qwen2-0.5B 的绑定约束是模型上下文长度；20 万 tokens 以上为模型级判定，无物理实测（008 诚实边界）。"
+}

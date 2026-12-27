@@ -1,0 +1,21 @@
+{
+  "schema": "thesis-figure-v0",
+  "id": "fig-6-5-e6-throughput",
+  "chapter": 6,
+  "section": "6.6",
+  "title": "E6 三臂 samples_per_s（measured，seed=7）",
+  "kind": "bar",
+  "x": ["A 同机同构串行", "B 解耦同构单 lane", "C 解耦异构两 lane"],
+  "x_label": "调度臂",
+  "y_label": "samples_per_s（samples/s）",
+  "log_x": false,
+  "log_y": false,
+  "series": [
+    {"name": "samples_per_s", "values": [13.7894, 0.7603, 1.773]}
+  ],
+  "ref_lines": [],
+  "source_report": "reports/007-rl-scheduling/summary.md",
+  "source_table": "§3.1 三臂指标对照",
+  "verbatim": ["13.7894", "0.7603", "1.773", "0.0136", "0.4338", "0.979"],
+  "notes": "同表 learner_utilization：A 0.0136、B 0.4338、C 0.979（量纲不同，只入图注不画双 Y 轴）；单 seed（seed=7）、16 步、一个 learner GPU；三臂多因素并列非因果（007 诚实边界）。"
+}

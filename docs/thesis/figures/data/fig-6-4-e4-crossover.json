@@ -1,0 +1,22 @@
+{
+  "schema": "thesis-figure-v0",
+  "id": "fig-6-4-e4-crossover",
+  "chapter": 6,
+  "section": "6.4",
+  "title": "E4 逐请求 crossover 带宽（模型口径）",
+  "kind": "line",
+  "x": ["r1 · 105", "r2 · 102", "r3 · 38", "r4 · 39"],
+  "x_label": "请求（request_id · prompt tokens）",
+  "y_label": "crossover 带宽（kB/s）",
+  "log_x": false,
+  "log_y": false,
+  "series": [
+    {"name": "展开 wire（3584 B/token/层）", "values": [2789.805, 4875.811, 1187.574, 2294.249]},
+    {"name": "紧凑 wire（512 B/token/层）", "values": [398.544, 696.544, 169.653, 327.75]}
+  ],
+  "ref_lines": [],
+  "source_report": "reports/006-e4-overhead-bandwidth/summary.md",
+  "source_table": "Bandwidth sensitivity § crossover 表（crossover_kbytes_per_s_expanded / _compact）",
+  "verbatim": ["2789.805", "4875.811", "1187.574", "2294.249", "398.544", "696.544", "169.653", "327.75", "145.438"],
+  "notes": "crossover = ring 预测耗时 == CP=1 prefill baseline 的临界带宽（模型口径）；展开 1187.574–4875.811 kB/s、紧凑 169.653–696.544 kB/s；实测标定有效带宽 145.438 kB/s 低于全部下界（量纲不同，不画参考线）；单次 ring run（006 诚实边界）。"
+}

@@ -1,0 +1,21 @@
+{
+  "schema": "thesis-figure-v0",
+  "id": "fig-6-1-e2-goodput",
+  "chapter": 6,
+  "section": "6.2",
+  "title": "E2 三臂 goodput 对照（measured）",
+  "kind": "bar",
+  "x": ["ring", "cp1", "adaptive"],
+  "x_label": "调度臂（005 同一 trace，seed=7，4 请求）",
+  "y_label": "goodput (/s)",
+  "log_x": false,
+  "log_y": false,
+  "series": [
+    {"name": "goodput_per_s", "values": [0.020, 0.555, 0.875]}
+  ],
+  "ref_lines": [],
+  "source_report": "reports/005-e2-dispatch-comparison/summary.md",
+  "source_table": "§3 三臂对照表（raw/e2_compare.md，schema bench-compare-v0）",
+  "verbatim": ["0.020", "0.555", "0.875"],
+  "notes": "goodput = slo_met / (window_ms/1000)；slo_met 2/3/4（ring/cp1/adaptive），window_ms 100379/5406/4569；单次运行 n=1，三臂多因素并列非因果（005 诚实边界）。"
+}

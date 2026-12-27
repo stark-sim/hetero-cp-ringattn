@@ -1,0 +1,21 @@
+{
+  "schema": "thesis-figure-v0",
+  "id": "fig-6-8-e7-hetero",
+  "chapter": 6,
+  "section": "6.7",
+  "title": "E7 hetero 慢 worker：cp1/adaptive TTFT p99（simulator）",
+  "kind": "line",
+  "x": [1.0, 2.0, 4.0, 8.0],
+  "x_label": "hetero speed_scale（最后一个 worker；1.0 = 同构）",
+  "y_label": "TTFT p99（ms）",
+  "log_x": false,
+  "log_y": false,
+  "series": [
+    {"name": "cp1/adaptive TTFT p99", "values": [10619.2, 12537.5, 17736.7, 28135.6]}
+  ],
+  "ref_lines": [],
+  "source_report": "reports/010-e7-simulator/summary.md",
+  "source_table": "§3.2 hetero（4 worker，最后一个 worker speed_scale = 值）",
+  "verbatim": ["10619.2", "12537.5", "17736.7", "28135.6"],
+  "notes": "最高档 / 基准 = 2.65×（28135.6 / 10619.2）；cp1/adaptive 的 goodput（0.3657）、slo_met（50）、window（136729）不随 hetero 变化；ring 各档相同（模型 ring 不乘 speed_scale）；simulator 非实测（010 §3.2/§3.6）。"
+}

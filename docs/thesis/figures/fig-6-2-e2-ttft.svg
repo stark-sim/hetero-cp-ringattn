@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="420" viewBox="0 0 720 420" font-family="Helvetica, Arial, sans-serif" role="img" aria-label="E2 三臂 TTFT p50 / p99（measured，对数纵轴）">
+<rect x="0" y="0" width="720" height="420" fill="#ffffff"/>
+<text x="360" y="16" text-anchor="middle" font-size="14" font-weight="bold" fill="#222222">E2 三臂 TTFT p50 / p99（measured，对数纵轴）</text>
+<line x1="70" y1="350.00" x2="700" y2="350.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="246.67" x2="700" y2="246.67" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="143.33" x2="700" y2="143.33" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="40.00" x2="700" y2="40.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="40" x2="70" y2="350" stroke="#333333" stroke-width="1"/><line x1="70" y1="350" x2="700" y2="350" stroke="#333333" stroke-width="1"/>
+<text x="64" y="353.50" text-anchor="end" font-size="10" fill="#444444">100</text>
+<text x="64" y="250.17" text-anchor="end" font-size="10" fill="#444444">1k</text>
+<text x="64" y="146.83" text-anchor="end" font-size="10" fill="#444444">10k</text>
+<text x="64" y="43.50" text-anchor="end" font-size="10" fill="#444444">100k</text>
+<rect x="105.45" y="81.73" width="63.50" height="268.27" fill="#1f77b4"/>
+<rect x="315.45" y="226.42" width="63.50" height="123.58" fill="#1f77b4"/>
+<rect x="525.45" y="249.73" width="63.50" height="100.27" fill="#1f77b4"/>
+<rect x="181.05" y="62.50" width="63.50" height="287.50" fill="#d62728"/>
+<rect x="391.05" y="194.80" width="63.50" height="155.20" fill="#d62728"/>
+<rect x="601.05" y="227.81" width="63.50" height="122.19" fill="#d62728"/>
+<text x="175.00" y="366" text-anchor="middle" font-size="10" fill="#444444">ring</text>
+<text x="385.00" y="366" text-anchor="middle" font-size="10" fill="#444444">cp1</text>
+<text x="595.00" y="366" text-anchor="middle" font-size="10" fill="#444444">adaptive</text>
+<rect x="291.60" y="24.00" width="10" height="10" fill="#1f77b4"/>
+<text x="305.60" y="33.00" font-size="10" fill="#333333">TTFT p50</text>
+<rect x="368.00" y="24.00" width="10" height="10" fill="#d62728"/>
+<text x="382.00" y="33.00" font-size="10" fill="#333333">TTFT p99</text>
+<text x="385" y="390" text-anchor="middle" font-size="12" fill="#222222">调度臂（005 同一 trace，seed=7，4 请求）</text>
+<text x="18" y="195" text-anchor="middle" font-size="12" fill="#222222" transform="rotate(-90 18 195)">TTFT（ms）</text>
+</svg>

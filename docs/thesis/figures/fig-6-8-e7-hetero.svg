@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="420" viewBox="0 0 720 420" font-family="Helvetica, Arial, sans-serif" role="img" aria-label="E7 hetero 慢 worker：cp1/adaptive TTFT p99（simulator）">
+<rect x="0" y="0" width="720" height="420" fill="#ffffff"/>
+<text x="360" y="16" text-anchor="middle" font-size="14" font-weight="bold" fill="#222222">E7 hetero 慢 worker：cp1/adaptive TTFT p99（simulator）</text>
+<line x1="70" y1="350.00" x2="700" y2="350.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="272.50" x2="700" y2="272.50" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="195.00" x2="700" y2="195.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="117.50" x2="700" y2="117.50" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="40.00" x2="700" y2="40.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="40" x2="70" y2="350" stroke="#333333" stroke-width="1"/><line x1="70" y1="350" x2="700" y2="350" stroke="#333333" stroke-width="1"/>
+<text x="64" y="353.50" text-anchor="end" font-size="10" fill="#444444">10k</text>
+<text x="64" y="276.00" text-anchor="end" font-size="10" fill="#444444">15k</text>
+<text x="64" y="198.50" text-anchor="end" font-size="10" fill="#444444">20k</text>
+<text x="64" y="121.00" text-anchor="end" font-size="10" fill="#444444">25k</text>
+<text x="64" y="43.50" text-anchor="end" font-size="10" fill="#444444">30k</text>
+<line x1="70.00" y1="350" x2="70.00" y2="354" stroke="#333333" stroke-width="1"/>
+<text x="70.00" y="366" text-anchor="middle" font-size="10" fill="#444444">1</text>
+<line x1="160.00" y1="350" x2="160.00" y2="354" stroke="#333333" stroke-width="1"/>
+<text x="160.00" y="366" text-anchor="middle" font-size="10" fill="#444444">2</text>
+<line x1="340.00" y1="350" x2="340.00" y2="354" stroke="#333333" stroke-width="1"/>
+<text x="340.00" y="366" text-anchor="middle" font-size="10" fill="#444444">4</text>
+<line x1="700.00" y1="350" x2="700.00" y2="354" stroke="#333333" stroke-width="1"/>
+<text x="700.00" y="366" text-anchor="middle" font-size="10" fill="#444444">8</text>
+<polyline fill="none" stroke="#1f77b4" stroke-width="2" points="70.00,340.40 160.00,310.67 340.00,230.08 700.00,68.90"/>
+<circle cx="70.00" cy="340.40" r="3" fill="#1f77b4"/>
+<circle cx="160.00" cy="310.67" r="3" fill="#1f77b4"/>
+<circle cx="340.00" cy="230.08" r="3" fill="#1f77b4"/>
+<circle cx="700.00" cy="68.90" r="3" fill="#1f77b4"/>
+<text x="385" y="390" text-anchor="middle" font-size="12" fill="#222222">hetero speed_scale（最后一个 worker；1.0 = 同构）</text>
+<text x="18" y="195" text-anchor="middle" font-size="12" fill="#222222" transform="rotate(-90 18 195)">TTFT p99（ms）</text>
+</svg>

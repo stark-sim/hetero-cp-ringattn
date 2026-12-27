@@ -1,0 +1,22 @@
+{
+  "schema": "thesis-figure-v0",
+  "id": "fig-6-2-e2-ttft",
+  "chapter": 6,
+  "section": "6.2",
+  "title": "E2 三臂 TTFT p50 / p99（measured，对数纵轴）",
+  "kind": "bar",
+  "x": ["ring", "cp1", "adaptive"],
+  "x_label": "调度臂（005 同一 trace，seed=7，4 请求）",
+  "y_label": "TTFT（ms）",
+  "log_x": false,
+  "log_y": true,
+  "series": [
+    {"name": "TTFT p50", "values": [39460.000, 1570.000, 934.000]},
+    {"name": "TTFT p99", "values": [60576.340, 3176.490, 1522.300]}
+  ],
+  "ref_lines": [],
+  "source_report": "reports/005-e2-dispatch-comparison/summary.md",
+  "source_table": "§3 三臂对照表（latency.ttft_ms.p50 / p99）",
+  "verbatim": ["39460.000", "1570.000", "934.000", "60576.340", "3176.490", "1522.300"],
+  "notes": "TTFT 的 arrival 取 coordinator 入队时刻（入队前等待不计入 TTFT）；ring 的 18.6× / 22.0× 延迟差是 Tailscale 链路产物（005 诚实边界）。"
+}

@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="420" viewBox="0 0 720 420" font-family="Helvetica, Arial, sans-serif" role="img" aria-label="E7 long_ratio：goodput 对照（simulator）">
+<rect x="0" y="0" width="720" height="420" fill="#ffffff"/>
+<text x="360" y="16" text-anchor="middle" font-size="14" font-weight="bold" fill="#222222">E7 long_ratio：goodput 对照（simulator）</text>
+<line x1="70" y1="350.00" x2="700" y2="350.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="288.00" x2="700" y2="288.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="226.00" x2="700" y2="226.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="164.00" x2="700" y2="164.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="102.00" x2="700" y2="102.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="40.00" x2="700" y2="40.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="40" x2="70" y2="350" stroke="#333333" stroke-width="1"/><line x1="70" y1="350" x2="700" y2="350" stroke="#333333" stroke-width="1"/>
+<text x="64" y="353.50" text-anchor="end" font-size="10" fill="#444444">0</text>
+<text x="64" y="291.50" text-anchor="end" font-size="10" fill="#444444">0.1</text>
+<text x="64" y="229.50" text-anchor="end" font-size="10" fill="#444444">0.2</text>
+<text x="64" y="167.50" text-anchor="end" font-size="10" fill="#444444">0.3</text>
+<text x="64" y="105.50" text-anchor="end" font-size="10" fill="#444444">0.4</text>
+<text x="64" y="43.50" text-anchor="end" font-size="10" fill="#444444">0.5</text>
+<line x1="70.00" y1="350" x2="70.00" y2="354" stroke="#333333" stroke-width="1"/>
+<text x="70.00" y="366" text-anchor="middle" font-size="10" fill="#444444">0</text>
+<line x1="227.50" y1="350" x2="227.50" y2="354" stroke="#333333" stroke-width="1"/>
+<text x="227.50" y="366" text-anchor="middle" font-size="10" fill="#444444">0.25</text>
+<line x1="385.00" y1="350" x2="385.00" y2="354" stroke="#333333" stroke-width="1"/>
+<text x="385.00" y="366" text-anchor="middle" font-size="10" fill="#444444">0.5</text>
+<line x1="542.50" y1="350" x2="542.50" y2="354" stroke="#333333" stroke-width="1"/>
+<text x="542.50" y="366" text-anchor="middle" font-size="10" fill="#444444">0.75</text>
+<line x1="700.00" y1="350" x2="700.00" y2="354" stroke="#333333" stroke-width="1"/>
+<text x="700.00" y="366" text-anchor="middle" font-size="10" fill="#444444">1</text>
+<polyline fill="none" stroke="#1f77b4" stroke-width="2" points="70.00,45.08 227.50,123.27 385.00,216.20 542.50,268.47 700.00,330.28"/>
+<circle cx="70.00" cy="45.08" r="3" fill="#1f77b4"/>
+<circle cx="227.50" cy="123.27" r="3" fill="#1f77b4"/>
+<circle cx="385.00" cy="216.20" r="3" fill="#1f77b4"/>
+<circle cx="542.50" cy="268.47" r="3" fill="#1f77b4"/>
+<circle cx="700.00" cy="330.28" r="3" fill="#1f77b4"/>
+<polyline fill="none" stroke="#d62728" stroke-width="2" points="70.00,75.90 227.50,342.81 385.00,348.14 542.50,349.26 700.00,350.00"/>
+<circle cx="70.00" cy="75.90" r="3" fill="#d62728"/>
+<circle cx="227.50" cy="342.81" r="3" fill="#d62728"/>
+<circle cx="385.00" cy="348.14" r="3" fill="#d62728"/>
+<circle cx="542.50" cy="349.26" r="3" fill="#d62728"/>
+<circle cx="700.00" cy="350.00" r="3" fill="#d62728"/>
+<rect x="245.20" y="24.00" width="10" height="10" fill="#1f77b4"/>
+<text x="259.20" y="33.00" font-size="10" fill="#333333">cp1/adaptive goodput</text>
+<rect x="391.20" y="24.00" width="10" height="10" fill="#d62728"/>
+<text x="405.20" y="33.00" font-size="10" fill="#333333">ring goodput</text>
+<text x="385" y="390" text-anchor="middle" font-size="12" fill="#222222">long_ratio（长请求占比）</text>
+<text x="18" y="195" text-anchor="middle" font-size="12" fill="#222222" transform="rotate(-90 18 195)">goodput (/s)</text>
+</svg>

@@ -1,0 +1,23 @@
+{
+  "schema": "thesis-figure-v0",
+  "id": "fig-6-6-e6-staleness",
+  "chapter": 6,
+  "section": "6.6",
+  "title": "E6 staleness 直方图（consumed 样本，按 lag）",
+  "kind": "bar",
+  "x": ["lag 0", "lag 1", "lag 2"],
+  "x_label": "staleness lag（current_version − policy_version）",
+  "y_label": "consumed 样本数",
+  "log_x": false,
+  "log_y": false,
+  "series": [
+    {"name": "A 同机同构串行", "values": [1024, 0, 0]},
+    {"name": "B 解耦同构单 lane", "values": [544, 480, 0]},
+    {"name": "C 解耦异构两 lane", "values": [64, 192, 720]}
+  ],
+  "ref_lines": [],
+  "source_report": "reports/007-rl-scheduling/summary.md",
+  "source_table": "§3.2 staleness 直方图（consumed 样本，按 lag）",
+  "verbatim": ["1024", "544", "480", "64", "192", "720", "0"],
+  "notes": "max_staleness：A=0、B=C=2；A 为同卡串行（staleness 恒 0）；C 另丢弃 lag 3 × 48 条（不计入直方图）；样本守恒：A 1024、B 1024、C 64+192+720=976 且 976+48=1024（007 §3.2/§3.3）。"
+}

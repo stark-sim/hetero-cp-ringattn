@@ -1,0 +1,22 @@
+{
+  "schema": "thesis-figure-v0",
+  "id": "fig-6-9-e7-bandwidth",
+  "chapter": 6,
+  "section": "6.7",
+  "title": "E7 ring 带宽扫描：TTFT p50（simulator，双对数）",
+  "kind": "line",
+  "x": [50.0, 145.438, 500.0, 1500.0, 5000.0, 50000.0],
+  "x_label": "ring 带宽（kB/s）",
+  "y_label": "TTFT p50（ms）",
+  "log_x": true,
+  "log_y": true,
+  "series": [
+    {"name": "ring TTFT p50", "values": [71292685.0, 24465509.5, 7068731.0, 2314304.0, 653162.5, 14168.0]},
+    {"name": "cp1/adaptive TTFT p50", "values": [38.0, 38.0, 38.0, 38.0, 38.0, 38.0]}
+  ],
+  "ref_lines": [],
+  "source_report": "reports/010-e7-simulator/summary.md",
+  "source_table": "§3.3 bandwidth（ring 带宽 kB/s）",
+  "verbatim": ["71292685.0", "24465509.5", "7068731.0", "2314304.0", "653162.5", "14168.0", "38.0", "145.438"],
+  "notes": "x 轴档位含标定带宽 145.438 kB/s；cp1/adaptive 各档恒 38.0 ms；扫描范围内 ring TTFT 始终劣于 cp1（最小比值 372.8× @ 50000 kB/s）；外推 parity 带宽 ≈ 18642105 kB/s（模型外推）；simulator 非实测（010 §3.6）。"
+}

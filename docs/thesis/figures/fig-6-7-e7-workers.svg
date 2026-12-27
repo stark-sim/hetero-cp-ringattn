@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="420" viewBox="0 0 720 420" font-family="Helvetica, Arial, sans-serif" role="img" aria-label="E7 workers 扩展：TTFT p50（simulator，对数纵轴）">
+<rect x="0" y="0" width="720" height="420" fill="#ffffff"/>
+<text x="360" y="16" text-anchor="middle" font-size="14" font-weight="bold" fill="#222222">E7 workers 扩展：TTFT p50（simulator，对数纵轴）</text>
+<line x1="70" y1="350.00" x2="700" y2="350.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="298.33" x2="700" y2="298.33" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="246.67" x2="700" y2="246.67" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="195.00" x2="700" y2="195.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="143.33" x2="700" y2="143.33" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="91.67" x2="700" y2="91.67" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="40.00" x2="700" y2="40.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="40" x2="70" y2="350" stroke="#333333" stroke-width="1"/><line x1="70" y1="350" x2="700" y2="350" stroke="#333333" stroke-width="1"/>
+<text x="64" y="353.50" text-anchor="end" font-size="10" fill="#444444">10</text>
+<text x="64" y="301.83" text-anchor="end" font-size="10" fill="#444444">100</text>
+<text x="64" y="250.17" text-anchor="end" font-size="10" fill="#444444">1k</text>
+<text x="64" y="198.50" text-anchor="end" font-size="10" fill="#444444">10k</text>
+<text x="64" y="146.83" text-anchor="end" font-size="10" fill="#444444">100k</text>
+<text x="64" y="95.17" text-anchor="end" font-size="10" fill="#444444">1M</text>
+<text x="64" y="43.50" text-anchor="end" font-size="10" fill="#444444">10M</text>
+<line x1="70.00" y1="350" x2="70.00" y2="354" stroke="#333333" stroke-width="1"/>
+<text x="70.00" y="366" text-anchor="middle" font-size="10" fill="#444444">1</text>
+<line x1="160.00" y1="350" x2="160.00" y2="354" stroke="#333333" stroke-width="1"/>
+<text x="160.00" y="366" text-anchor="middle" font-size="10" fill="#444444">2</text>
+<line x1="340.00" y1="350" x2="340.00" y2="354" stroke="#333333" stroke-width="1"/>
+<text x="340.00" y="366" text-anchor="middle" font-size="10" fill="#444444">4</text>
+<line x1="700.00" y1="350" x2="700.00" y2="354" stroke="#333333" stroke-width="1"/>
+<text x="700.00" y="366" text-anchor="middle" font-size="10" fill="#444444">8</text>
+<polyline fill="none" stroke="#1f77b4" stroke-width="2" points="70.00,180.91 160.00,262.90 340.00,320.04 700.00,320.04"/>
+<circle cx="70.00" cy="180.91" r="3" fill="#1f77b4"/>
+<circle cx="160.00" cy="262.90" r="3" fill="#1f77b4"/>
+<circle cx="340.00" cy="320.04" r="3" fill="#1f77b4"/>
+<circle cx="700.00" cy="320.04" r="3" fill="#1f77b4"/>
+<polyline fill="none" stroke="#d62728" stroke-width="2" points="70.00,310.56 160.00,82.23 340.00,72.84 700.00,69.29"/>
+<circle cx="70.00" cy="310.56" r="3" fill="#d62728"/>
+<circle cx="160.00" cy="82.23" r="3" fill="#d62728"/>
+<circle cx="340.00" cy="72.84" r="3" fill="#d62728"/>
+<circle cx="700.00" cy="69.29" r="3" fill="#d62728"/>
+<rect x="291.60" y="24.00" width="10" height="10" fill="#1f77b4"/>
+<text x="305.60" y="33.00" font-size="10" fill="#333333">cp1/adaptive</text>
+<rect x="391.20" y="24.00" width="10" height="10" fill="#d62728"/>
+<text x="405.20" y="33.00" font-size="10" fill="#333333">ring</text>
+<text x="385" y="390" text-anchor="middle" font-size="12" fill="#222222">workers（white-4090 数）</text>
+<text x="18" y="195" text-anchor="middle" font-size="12" fill="#222222" transform="rotate(-90 18 195)">TTFT p50（ms）</text>
+</svg>

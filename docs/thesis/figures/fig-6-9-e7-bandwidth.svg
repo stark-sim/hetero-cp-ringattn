@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="420" viewBox="0 0 720 420" font-family="Helvetica, Arial, sans-serif" role="img" aria-label="E7 ring 带宽扫描：TTFT p50（simulator，双对数）">
+<rect x="0" y="0" width="720" height="420" fill="#ffffff"/>
+<text x="360" y="16" text-anchor="middle" font-size="14" font-weight="bold" fill="#222222">E7 ring 带宽扫描：TTFT p50（simulator，双对数）</text>
+<line x1="70" y1="350.00" x2="700" y2="350.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="305.71" x2="700" y2="305.71" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="261.43" x2="700" y2="261.43" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="217.14" x2="700" y2="217.14" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="172.86" x2="700" y2="172.86" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="128.57" x2="700" y2="128.57" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="84.29" x2="700" y2="84.29" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="40.00" x2="700" y2="40.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="40" x2="70" y2="350" stroke="#333333" stroke-width="1"/><line x1="70" y1="350" x2="700" y2="350" stroke="#333333" stroke-width="1"/>
+<text x="64" y="353.50" text-anchor="end" font-size="10" fill="#444444">10</text>
+<text x="64" y="309.21" text-anchor="end" font-size="10" fill="#444444">100</text>
+<text x="64" y="264.93" text-anchor="end" font-size="10" fill="#444444">1k</text>
+<text x="64" y="220.64" text-anchor="end" font-size="10" fill="#444444">10k</text>
+<text x="64" y="176.36" text-anchor="end" font-size="10" fill="#444444">100k</text>
+<text x="64" y="132.07" text-anchor="end" font-size="10" fill="#444444">1M</text>
+<text x="64" y="87.79" text-anchor="end" font-size="10" fill="#444444">10M</text>
+<text x="64" y="43.50" text-anchor="end" font-size="10" fill="#444444">100M</text>
+<line x1="70.00" y1="350" x2="70.00" y2="354" stroke="#333333" stroke-width="1"/>
+<text x="70.00" y="366" text-anchor="middle" font-size="10" fill="#444444">10</text>
+<line x1="227.50" y1="350" x2="227.50" y2="354" stroke="#333333" stroke-width="1"/>
+<text x="227.50" y="366" text-anchor="middle" font-size="10" fill="#444444">100</text>
+<line x1="385.00" y1="350" x2="385.00" y2="354" stroke="#333333" stroke-width="1"/>
+<text x="385.00" y="366" text-anchor="middle" font-size="10" fill="#444444">1k</text>
+<line x1="542.50" y1="350" x2="542.50" y2="354" stroke="#333333" stroke-width="1"/>
+<text x="542.50" y="366" text-anchor="middle" font-size="10" fill="#444444">10k</text>
+<line x1="700.00" y1="350" x2="700.00" y2="354" stroke="#333333" stroke-width="1"/>
+<text x="700.00" y="366" text-anchor="middle" font-size="10" fill="#444444">100k</text>
+<polyline fill="none" stroke="#1f77b4" stroke-width="2" points="180.09,46.51 253.12,67.08 337.59,90.96 412.73,112.43 495.09,136.76 652.59,210.44"/>
+<circle cx="180.09" cy="46.51" r="3" fill="#1f77b4"/>
+<circle cx="253.12" cy="67.08" r="3" fill="#1f77b4"/>
+<circle cx="337.59" cy="90.96" r="3" fill="#1f77b4"/>
+<circle cx="412.73" cy="112.43" r="3" fill="#1f77b4"/>
+<circle cx="495.09" cy="136.76" r="3" fill="#1f77b4"/>
+<circle cx="652.59" cy="210.44" r="3" fill="#1f77b4"/>
+<polyline fill="none" stroke="#d62728" stroke-width="2" points="180.09,324.32 253.12,324.32 337.59,324.32 412.73,324.32 495.09,324.32 652.59,324.32"/>
+<circle cx="180.09" cy="324.32" r="3" fill="#d62728"/>
+<circle cx="253.12" cy="324.32" r="3" fill="#d62728"/>
+<circle cx="337.59" cy="324.32" r="3" fill="#d62728"/>
+<circle cx="412.73" cy="324.32" r="3" fill="#d62728"/>
+<circle cx="495.09" cy="324.32" r="3" fill="#d62728"/>
+<circle cx="652.59" cy="324.32" r="3" fill="#d62728"/>
+<rect x="239.40" y="24.00" width="10" height="10" fill="#1f77b4"/>
+<text x="253.40" y="33.00" font-size="10" fill="#333333">ring TTFT p50</text>
+<rect x="344.80" y="24.00" width="10" height="10" fill="#d62728"/>
+<text x="358.80" y="33.00" font-size="10" fill="#333333">cp1/adaptive TTFT p50</text>
+<text x="385" y="390" text-anchor="middle" font-size="12" fill="#222222">ring 带宽（kB/s）</text>
+<text x="18" y="195" text-anchor="middle" font-size="12" fill="#222222" transform="rotate(-90 18 195)">TTFT p50（ms）</text>
+</svg>

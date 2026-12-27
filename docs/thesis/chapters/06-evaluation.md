@@ -93,6 +93,14 @@ G1 汇总：`all_argmax_equal=false`，`worst_max|Δ|=12.84375`，`min_margin_a=
 
 ring 的 window 约为 cp1 的 18.6×、约为 adaptive 的 22.0×（100379 / 5406 ≈ 18.6；100379 / 4569 ≈ 22.0）。
 
+![图 6-1 E2 三臂 goodput 对照](../figures/fig-6-1-e2-goodput.svg)
+
+**图 6-1　E2 三臂 goodput 对照（数据源：`reports/005-e2-dispatch-comparison/summary.md` §3，measured；单次 n=1，三臂多因素并列非因果）**
+
+![图 6-2 E2 三臂 TTFT p50 / p99](../figures/fig-6-2-e2-ttft.svg)
+
+**图 6-2　E2 三臂 TTFT p50 / p99（数据源：`reports/005-e2-dispatch-comparison/summary.md` §3，measured；对数纵轴；n=1）**
+
 **表 6-6　逐请求 TTFT / TPOT（coordinator trace 推导，measured）**
 
 | 臂 | r00000（TTFT / TPOT） | r00001 | r00002 | r00003 | SLO 违背 |
@@ -133,6 +141,10 @@ ring 的 window 约为 cp1 的 18.6×、约为 adaptive 的 22.0×（100379 / 54
 | 动态握手重算（effective `[6,656, 5,051]`） | CP=1 567,977 / 均分 862,037 / aware 998,996 | 1.7589× | 仅账本重算，非重新物理探针 |
 
 14 档扫描摘要：1,024 / 2,048 / … / 300,000 / 524,288 在 CP=1 下均 accepted（524,288 时 `total=6,442,463,232 B`）；600,000 时 CP=1 rejected（domain 0），ring 均分（分片 `[300,000, 300,000]`）与 ring aware（分片 `[343,535, 256,465]`）accepted；1,048,576 时三者全 rejected（CP=1 domain 0；均分 domain 1；aware domain 0，分片 `[600,372, 448,204]`）。CP=1 的 1,024 档明细：`p_kv 12,582,912 + d_kv 12,288 = total 12,595,200 B`。
+
+![图 6-3 E3 准入 ceilings：静态模型 vs 动态握手](../figures/fig-6-3-e3-ceilings.svg)
+
+**图 6-3　E3 准入 ceilings：静态模型 vs 动态握手（数据源：`reports/008-e3-capacity-scan/summary.md` §2.5/§2.6，model-level；虚线为模型上下文墙 context_limit=131072；20 万 tokens 以上无物理实测）**
 
 **表 6-8　账本核对与物理探针（measured）**
 
@@ -211,6 +223,10 @@ ring 的 window 约为 cp1 的 18.6×、约为 adaptive 的 22.0×（100379 / 54
 | r00003 | 39 | w1 | 1720320 | 245760 | 65.16 | 815 | 2294.249 | 327.75 |
 
 范围：展开 wire **1187.574–4875.811 kB/s**，紧凑 wire **169.653–696.544 kB/s**。实测有效带宽 145.438 kB/s 低于全部 crossover 下界——当前跨机 Tailscale 链路上 ring 必然慢于同机 CP=1。带宽扫描（4 请求 × 8 档 50–100000 kB/s，模型口径）示例：r00000 在 50 kB/s 时展开/紧凑 prefill 预测 91246.85 / 13095.17 ms，在 100000 kB/s 时 115.478 / 76.403 ms。
+
+![图 6-4 E4 逐请求 crossover 带宽](../figures/fig-6-4-e4-crossover.svg)
+
+**图 6-4　E4 逐请求 crossover 带宽（数据源：`reports/006-e4-overhead-bandwidth/summary.md`，model-level；展开与紧凑两种 wire 口径；实测有效带宽 145.438 kB/s 低于全部 crossover 下界）**
 
 ### 6.4.3 边界
 
@@ -301,6 +317,14 @@ ring 的 window 约为 cp1 的 18.6×、约为 adaptive 的 22.0×（100379 / 54
 
 派生对比：samples_per_s 排序 A 13.7894 > C 1.773 > B 0.7603（A/B = 18.14×、A/C = 7.78×、B/C = 0.43×、C/B = 2.33×）；learner 利用率排序 C 0.979 > B 0.4338 > A 0.0136；window 排序 A 74260 < C 550465 < B 1346904 ms。
 
+![图 6-5 E6 三臂 samples_per_s](../figures/fig-6-5-e6-throughput.svg)
+
+**图 6-5　E6 三臂 samples_per_s（数据源：`reports/007-rl-scheduling/summary.md` §3.1，measured；learner_utilization A 0.0136 / B 0.4338 / C 0.979 见表 6-15；单 seed n=1）**
+
+![图 6-6 E6 staleness 直方图](../figures/fig-6-6-e6-staleness.svg)
+
+**图 6-6　E6 staleness 直方图（数据源：`reports/007-rl-scheduling/summary.md` §3.2，measured；按 lag 统计 consumed 样本；C 另丢弃 lag 3 × 48 条，未计入）**
+
 **表 6-16　事件流与重放（rl-event-v0，measured）**
 
 | 臂 | 行数 | lease_grant / release | rollout_start / finish | sample_discard_stale | learner_step_start / finish | version_publish |
@@ -379,6 +403,14 @@ cp1/adaptive window 154430 / 136729 / 136729 / 136729。派生：cp1 的 TTFT p5
 
 cp1/adaptive 的 goodput（0.3657）、slo_met（50）、window（136729）不随 hetero 变化；TTFT p99 最高档 / 基准 = **2.65×**（28135.6 / 10619.2）。
 
+![图 6-7 E7 workers 扩展：TTFT p50](../figures/fig-6-7-e7-workers.svg)
+
+**图 6-7　E7 workers 扩展：TTFT p50（数据源：`reports/010-e7-simulator/summary.md` §3.1，simulator，对数纵轴；非实测）**
+
+![图 6-8 E7 hetero 慢 worker：cp1/adaptive TTFT p99](../figures/fig-6-8-e7-hetero.svg)
+
+**图 6-8　E7 hetero 慢 worker：cp1/adaptive TTFT p99（数据源：`reports/010-e7-simulator/summary.md` §3.2，simulator；非实测）**
+
 **（c）bandwidth ∈ {50, 145.438, 500, 1500, 5000, 50000} kB/s**
 
 | bw | ring goodput | ring TTFT p50 | ring/cp1 TTFT p50 比值 | ring TTFT p99 | ring TPOT p50 | ring window |
@@ -392,6 +424,10 @@ cp1/adaptive 的 goodput（0.3657）、slo_met（50）、window（136729）不�
 
 cp1/adaptive 在全部带宽档恒定（goodput 0.3657、slo_met 50、TTFT p50 38.0、TTFT p99 10619.2、TPOT p50 13.0、window 136729）；ring 的 slo_met 各档为 47（@50000 为 48）。外推 ring 与 cp1 parity 所需带宽 ≈ **18642105 kB/s**（模型外推）；@50000 kB/s 时 ring/cp1 goodput 比 0.9076。
 
+![图 6-9 E7 ring 带宽扫描：TTFT p50](../figures/fig-6-9-e7-bandwidth.svg)
+
+**图 6-9　E7 ring 带宽扫描：TTFT p50（数据源：`reports/010-e7-simulator/summary.md` §3.3，simulator，双对数；非实测）**
+
 **（d）long_ratio ∈ {0.0, 0.25, 0.5, 0.75, 1.0}**
 
 | long_ratio | cp1/adaptive goodput | cp1/adaptive slo_met | cp1/adaptive TTFT p50 | cp1/adaptive TTFT p99 | ring goodput | ring slo_met | ring TTFT p50 |
@@ -403,6 +439,10 @@ cp1/adaptive 在全部带宽档恒定（goodput 0.3657、slo_met 50、TTFT p50 3
 | 1.0 | **0.0318** | 5 | 10397.5 | 21049.4 | 0.0000 | 0 | 6851316.0 |
 
 cp1/adaptive window 130121 / 136729 / 139011 / 144518 / 157152；long_acceptance n/a / 1.00 / 1.00 / 1.00 / 1.00；最高 / 最低 goodput 比 = **0.0647**（0.0318 / 0.4918）；ring window 144759 / 4042913 / 8991728 / 11150036 / 14192020。
+
+![图 6-10 E7 long_ratio：goodput 对照](../figures/fig-6-10-e7-longratio.svg)
+
+**图 6-10　E7 long_ratio：goodput 对照（数据源：`reports/010-e7-simulator/summary.md` §3.4，simulator；非实测）**
 
 **（e）quota ∈ {1, 2, 4}**（ring 角色配额；cp1/adaptive 各档恒定）：ring goodput 0.0116 / 0.0231 / 0.0423；ring TTFT p50 2314304.0 / 1107722.0 / 506681.0；ring TTFT p99 3911289.8 / 1904267.6 / 989464.7；ring window 4042913 / 2034544 / 1112389。
 

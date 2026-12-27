@@ -1,0 +1,22 @@
+{
+  "schema": "thesis-figure-v0",
+  "id": "fig-6-10-e7-longratio",
+  "chapter": 6,
+  "section": "6.7",
+  "title": "E7 long_ratio：goodput 对照（simulator）",
+  "kind": "line",
+  "x": [0.0, 0.25, 0.5, 0.75, 1.0],
+  "x_label": "long_ratio（长请求占比）",
+  "y_label": "goodput (/s)",
+  "log_x": false,
+  "log_y": false,
+  "series": [
+    {"name": "cp1/adaptive goodput", "values": [0.4918, 0.3657, 0.2158, 0.1315, 0.0318]},
+    {"name": "ring goodput", "values": [0.4421, 0.0116, 0.0030, 0.0012, 0.0000]}
+  ],
+  "ref_lines": [],
+  "source_report": "reports/010-e7-simulator/summary.md",
+  "source_table": "§3.4 long_ratio（长请求占比；每个占比用同 seed 重新生成 trace）",
+  "verbatim": ["0.4918", "0.3657", "0.2158", "0.1315", "0.0318", "0.4421", "0.0116", "0.0030", "0.0012", "0.0000"],
+  "notes": "每个占比用同 seed 重新生成 trace；cp1/adaptive 最高 / 最低 goodput 比 0.0647（0.0318 / 0.4918）；ring 在 long_ratio=0.0 时 goodput 0.4421（接近 cp1），0.25 起断崖；simulator 非实测（010 §3.4/§3.6）。"
+}

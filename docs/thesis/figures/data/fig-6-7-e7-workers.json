@@ -1,0 +1,22 @@
+{
+  "schema": "thesis-figure-v0",
+  "id": "fig-6-7-e7-workers",
+  "chapter": 6,
+  "section": "6.7",
+  "title": "E7 workers 扩展：TTFT p50（simulator，对数纵轴）",
+  "kind": "line",
+  "x": [1, 2, 4, 8],
+  "x_label": "workers（white-4090 数）",
+  "y_label": "TTFT p50（ms）",
+  "log_x": false,
+  "log_y": true,
+  "series": [
+    {"name": "cp1/adaptive", "values": [18740.5, 485.0, 38.0, 38.0]},
+    {"name": "ring", "values": [58.0, 1522959.5, 2314304.0, 2710719.5]}
+  ],
+  "ref_lines": [],
+  "source_report": "reports/010-e7-simulator/summary.md",
+  "source_table": "§3.1 workers（white-4090 数）",
+  "verbatim": ["18740.5", "485.0", "38.0", "58.0", "1522959.5", "2314304.0", "2710719.5"],
+  "notes": "E7 离散事件仿真（simulator:e7-discrete-event），非实测；cp1 ≡ adaptive（容量墙不生效）；ring k=1 退化（零域间通信）；基准 trace seed=101、64 请求（010 §3.1/§3.6）。"
+}

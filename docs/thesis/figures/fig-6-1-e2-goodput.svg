@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="420" viewBox="0 0 720 420" font-family="Helvetica, Arial, sans-serif" role="img" aria-label="E2 三臂 goodput 对照（measured）">
+<rect x="0" y="0" width="720" height="420" fill="#ffffff"/>
+<text x="360" y="16" text-anchor="middle" font-size="14" font-weight="bold" fill="#222222">E2 三臂 goodput 对照（measured）</text>
+<line x1="70" y1="350.00" x2="700" y2="350.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="288.00" x2="700" y2="288.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="226.00" x2="700" y2="226.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="164.00" x2="700" y2="164.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="102.00" x2="700" y2="102.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="40.00" x2="700" y2="40.00" stroke="#dddddd" stroke-width="1"/>
+<line x1="70" y1="40" x2="70" y2="350" stroke="#333333" stroke-width="1"/><line x1="70" y1="350" x2="700" y2="350" stroke="#333333" stroke-width="1"/>
+<text x="64" y="353.50" text-anchor="end" font-size="10" fill="#444444">0</text>
+<text x="64" y="291.50" text-anchor="end" font-size="10" fill="#444444">0.2</text>
+<text x="64" y="229.50" text-anchor="end" font-size="10" fill="#444444">0.4</text>
+<text x="64" y="167.50" text-anchor="end" font-size="10" fill="#444444">0.6</text>
+<text x="64" y="105.50" text-anchor="end" font-size="10" fill="#444444">0.8</text>
+<text x="64" y="43.50" text-anchor="end" font-size="10" fill="#444444">1</text>
+<rect x="143.00" y="343.80" width="64.00" height="6.20" fill="#1f77b4"/>
+<rect x="353.00" y="177.95" width="64.00" height="172.05" fill="#1f77b4"/>
+<rect x="563.00" y="78.75" width="64.00" height="271.25" fill="#1f77b4"/>
+<text x="175.00" y="366" text-anchor="middle" font-size="10" fill="#444444">ring</text>
+<text x="385.00" y="366" text-anchor="middle" font-size="10" fill="#444444">cp1</text>
+<text x="595.00" y="366" text-anchor="middle" font-size="10" fill="#444444">adaptive</text>
+<text x="385" y="390" text-anchor="middle" font-size="12" fill="#222222">调度臂（005 同一 trace，seed=7，4 请求）</text>
+<text x="18" y="195" text-anchor="middle" font-size="12" fill="#222222" transform="rotate(-90 18 195)">goodput (/s)</text>
+</svg>
