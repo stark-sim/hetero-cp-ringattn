@@ -48,3 +48,4 @@ docs/specs/<NNN>-<feature>/
 | 011 | thesis-repro | closed | 000, 002, 003, 004, 005, 006, 007, 008, 009, 010 |
 | 012 | thesis-finalize | closed | 000, 011 |
 | 013 | capacity-calibration | closed（首批；S13-4 `[~]`） | 000, 002, 005, 008, 009 |
+| 015 | scheduling-core | active（2026-12-28 研究设计开启；实现未启动） | 000, 007, 010, 013 |
