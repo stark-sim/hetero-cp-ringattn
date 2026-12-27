@@ -6,7 +6,7 @@
 
 - [x] **S15-open 规格开启（研究设计）**：`docs/specs/015-scheduling-core/{spec,plan,tasks}.md` + `docs/specs/README.md` 015 行 + 子图 task/decision/GOVERNS + blueprint 范围恢复段。
   - DoD：spec/plan/tasks 一致；动机六问入 decision 节点；根图方向纠正节点（用户已记）被引用。
-- [ ] **S15-1 统一描述 schema 与装载（FR-1501）**：`sim/joint/{__init__,schema,resource}.py` + `sim/tests/test_joint_schema.py` / `test_joint_resource.py`；013 画像与 2026-12-28 复测 raw → DevicePool；决策日志与重放约定。
+- [x] **S15-1 统一描述 schema 与装载（FR-1501）**：`sim/joint/{__init__,schema,resource}.py` + `sim/tests/test_joint_schema.py` / `test_joint_resource.py`；013 画像与 2026-12-28 复测 raw → DevicePool；决策日志与重放约定。
   - DoD：四 schema fail-closed 单测；同输入重放逐字节一致；外部节点仅 `profile_pending`。
 - [ ] **S15-2 代价模型与标定（FR-1502）**：`sim/joint/cost.py` + 单测；参数数据驱动（兼容 E7 profile 字段并扩展通信/迁移/外部性项）；013 + E2/E3 raw 标定并输出逐参数误差与来源分级。
   - DoD：手算夹具；校准/验证集分离；关键路径修正不重复计时；provenance 标注进产出 JSON。
