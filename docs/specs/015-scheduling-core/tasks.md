@@ -14,7 +14,7 @@
   - DoD：≥8 条 L0；小实例离线最优 ≤ 任一启发式目标值；规模守卫 raise。
 - [x] **S15-4 联合调度器（FR-1504）**：`sim/joint/{scheduler,joint_engine}.py` + `sim/cli.py joint-*` 子命令 + 单测；准入时决策、再决策触发、饥饿上界、版本/租约检查器。
   - DoD：`scn-contention-01` 上不同策略产生**可复现的**不同决策序列（决策差异闸）；逐请求决策日志完整；反转到达顺序实验可跑通。
-- [ ] **S15-5 三层验证与报告（FR-1505）**：`sim/joint/replay.py` + V1 sweep（扩展轴）+ V2 回放归因 + V3 真机对照（条件执行，如不可达如实 blocked）；`reports/015-scheduling-core/{summary.md,cmd.txt}`；`docs/METRICS.md` §15；thesis manifest/consistency 登记。
+- [x] **S15-5 三层验证与报告（FR-1505）**：`sim/joint/replay.py` + V1 sweep（扩展轴）+ V2 回放归因 + V3 真机对照（条件执行，如不可达如实 blocked）；`reports/015-scheduling-core/{summary.md,cmd.txt}`；`docs/METRICS.md` §15；thesis manifest/consistency 登记。
   - DoD：三类误差归因成表；消融逐项给出「谁受益、谁延迟、是否依赖丢弃难请求」；指标含 SLO 合格 goodput / 分组尾延迟 / 调度损失 / 决策开销 / 设备秒；数字全部可回溯 raw；失败与负收益保留。
 - [ ] **S15-Z 收尾**：tasks 勾选/汇总、README 015 状态、spec 状态、子图 + 根图 evidence、提交。
   - DoD：任务表与实际状态一致（未达成项 `[~]` 并说明）；evidence source 含 commit/命令；全量回归绿。

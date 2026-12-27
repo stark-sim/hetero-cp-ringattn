@@ -1,6 +1,6 @@
 """Repro manifest for 011-thesis-repro (FR-1105).
 
-Registers the 9 canonical reports (E0, E1 x2, E2-E7) with report commit,
+Registers the 10 canonical reports (E0, E1 x2, E2-E7, 015) with report commit,
 ``summary.md`` / ``cmd.txt`` SHA-256, data_source, raw path note and rerun
 entry.  Pure Python 3.9 stdlib; zero Rust changes.
 
@@ -59,7 +59,7 @@ def _raw_gitignored(rid: str) -> str:
     return "reports/{0}/raw/ (gitignored; not in repo)".format(rid)
 
 
-# Canonical registry of the 9 reports backing docs/thesis/claims.md (C-01..C-20).
+# Canonical registry of the 10 reports backing docs/thesis/claims.md (C-01..C-20).
 # Order follows docs/thesis/chapters/appendix-a-repro.md A.3 (report directory
 # order).  ``commit`` is the commit that brought the report into the repo.
 # ``data_source`` uses the four-level taxonomy; "+" marks a report that mixes
@@ -145,6 +145,17 @@ REPORTS: Tuple[Dict[str, str], ...] = (
         _raw_gitignored("010-e7-simulator"),
         "scripts/run_e7_simulator.sh",
         "PHASE=all bash scripts/run_e7_simulator.sh",
+    ),
+    _entry(
+        "015-scheduling-core",
+        "015",
+        "cc9ec4a",
+        "simulator+measured",
+        _raw_gitignored("015-scheduling-core"),
+        "sim/cli.py",
+        "python3 -m sim.cli joint-sweep && python3 -m sim.cli joint-replay "
+        "--policy l1-joint && python3 -m sim.cli joint-replay-e2 && "
+        "python3 -m sim.cli joint-report",
     ),
 )
 

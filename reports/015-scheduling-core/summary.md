@@ -1,7 +1,7 @@
 # 015 异构调度理论与方法 — 第一轮实现与三层验证报告
 
-- commit: `45f5310`
-- generated_at: 2026-12-27T17:05:02Z
+- commit: `cc9ec4a`
+- generated_at: 2026-12-27T17:07:27Z
 - 数据来源分级：simulated（scn-contention-01 具名场景）/ measured（013 E2 回放）/ profile_pending（Thor、4080S 外部节点、真机执行面）
 - 复现命令见 cmd.txt；raw 全部位于 `reports/015-scheduling-core/raw/`（gitignored）
 

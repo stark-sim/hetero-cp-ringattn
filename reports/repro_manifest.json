@@ -118,6 +118,19 @@
       "raw_note": "reports/010-e7-simulator/raw/ (gitignored; not in repo)",
       "rerun_script": "scripts/run_e7_simulator.sh",
       "rerun_command": "PHASE=all bash scripts/run_e7_simulator.sh"
+    },
+    {
+      "id": "015-scheduling-core",
+      "experiment": "015",
+      "summary": "reports/015-scheduling-core/summary.md",
+      "summary_sha256": "cfdecfdd3083c430933330ab1493fda88013e8b21b13f89e20930530d3b1f437",
+      "cmd": "reports/015-scheduling-core/cmd.txt",
+      "cmd_sha256": "048091835f08583a0743fa71015fb6645c537d302b05a116b013dd00ee83d4ef",
+      "commit": "cc9ec4a",
+      "data_source": "simulator+measured",
+      "raw_note": "reports/015-scheduling-core/raw/ (gitignored; not in repo)",
+      "rerun_script": "sim/cli.py",
+      "rerun_command": "python3 -m sim.cli joint-sweep && python3 -m sim.cli joint-replay --policy l1-joint && python3 -m sim.cli joint-replay-e2 && python3 -m sim.cli joint-report"
     }
   ]
 }
