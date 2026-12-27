@@ -46,4 +46,4 @@ docs/specs/<NNN>-<feature>/
 | 009 | e5-homogeneous-baseline | closed | 000, 002, 003, 004, 005 |
 | 010 | e7-simulator | closed | 000, 002, 005, 006, 008, 009 |
 | 011 | thesis-repro | closed | 000, 002, 003, 004, 005, 006, 007, 008, 009, 010 |
-| 012 | thesis-finalize | active | 000, 011 |
+| 012 | thesis-finalize | closed | 000, 011 |

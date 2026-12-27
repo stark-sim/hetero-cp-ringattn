@@ -1,6 +1,6 @@
 # 012 thesis-finalize — 论文终稿化（真实参考文献 + 图表 + 一致性规则 7）
 
-状态：active（2026-12-26 开启）
+状态：closed（2026-12-26 开启并完成；S12-Z 汇总见 tasks.md，图记忆 evidence-thesis-finalize-s12-3-20261226 / evidence-thesis-finalize-s12-z-20261226）
 来源：`docs/specs/011-thesis-repro/spec.md` FR-1103「外部文献先以占位标注，不伪造条目细节」与 `docs/thesis/outline.md` 写作约定（「外部文献用占位『作者（年），待补引用』」）的终稿化；011 closed 后（000–011 全部 closed）的下一增量；`docs/thesis/claims.md`、`reports/<id>/summary.md`（图数据源）。
 
 ## 1. 问题
