@@ -24,6 +24,7 @@ from experiments.bench.schema import make_event
 from sim.joint import JOINT_DATA_SOURCE, JOINT_SCHEMA_VERSION
 from sim.joint import candidates as candidate_gen
 from sim.joint import policies
+from sim.joint import scheduler
 from sim.joint.resource import DevicePool
 from sim.joint.schema import (
     JointSchemaError,
@@ -104,13 +105,29 @@ def run_joint(
     mu: float = 0.0,
     allow_projected: bool = True,
     device_indices: Optional[Dict[str, int]] = None,
+    starvation_cap_ms: Optional[int] = 60_000,
+    defer_horizon_ms: int = 250,
+    periodic_replan_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Simulate ``tasks`` under ``policy``; returns the joint run record."""
-    if policy not in policies.JOINT_POLICY_NAMES:
+    is_l1 = policy == scheduler.L1_POLICY_NAME
+    if policy not in policies.JOINT_POLICY_NAMES and not is_l1:
         raise JointSchemaError("unknown joint policy %r" % policy)
     st = _State(pool, model_key, slots_per_worker)
-    cooperative = policy in policies._COOPERATIVE_PLANS  # noqa: SLF001
+    cooperative = is_l1 or policy in policies._COOPERATIVE_PLANS  # noqa: SLF001
     idx_of = device_indices or {d: i for i, d in enumerate(st.devices)}
+    sched = (
+        scheduler.L1Scheduler(
+            pool, model_key, ring=ring, lam=lam, mu=mu,
+            slots_per_worker=slots_per_worker, max_group=max_group,
+            starvation_cap_ms=starvation_cap_ms,
+            defer_horizon_ms=defer_horizon_ms,
+            periodic_replan_ms=periodic_replan_ms,
+            allow_projected=allow_projected,
+        )
+        if is_l1
+        else None
+    )
 
     events: List[Dict[str, Any]] = []
     rows: List[Dict[str, Any]] = []
@@ -144,6 +161,12 @@ def run_joint(
         )
 
     def refresh(entry: Dict[str, Any], now: float) -> None:
+        if sched is not None:
+            sched.refresh(
+                entry, int(round(now)),
+                active=st.active, pending_count=len(pending),
+            )
+            return
         entry["candidates"] = candidate_gen.generate(
             entry["task"], pool, int(round(now)),
             model_key=model_key, ring=ring,
@@ -154,9 +177,27 @@ def run_joint(
         )
 
     def try_schedule(now: float, trigger: str) -> None:
+        if sched is not None:
+            sched.note_replan(int(round(now)))
         while pending:
             for entry in pending:
                 refresh(entry, now)
+            if sched is not None:
+                out = sched.decide(pending, int(round(now)))
+                if out is None:
+                    return
+                entry_index, cand, reason_codes = out
+                entry = pending[entry_index]
+                if cand["plan"]["action"] == "defer":
+                    entry["defer_until_ms"] = cand["plan"]["ready_ms"]
+                    sched.log_decision(
+                        decisions, now_ms=int(round(now)), trigger=trigger,
+                        entry=entry, cand=cand, reason_codes=reason_codes,
+                    )
+                    continue
+                pending.pop(entry_index)
+                _admit(entry, cand, now, trigger, reason_codes=reason_codes)
+                continue
             choice = policies.decide(policy, pending, partitions=partitions)
             if choice is None:
                 return
@@ -165,7 +206,8 @@ def run_joint(
             _admit(entry, cand, now, trigger)
 
     def _admit(entry: Dict[str, Any], cand: Dict[str, Any], now: float,
-               trigger: str) -> None:
+               trigger: str,
+               reason_codes: Optional[List[str]] = None) -> None:
         plan = cand["plan"]
         action = plan["action"]
         row = rows[entry["index"]]
@@ -201,19 +243,29 @@ def run_joint(
         else:  # pragma: no cover - L0 baselines only choose these two
             raise JointSchemaError("engine cannot execute action %r" % action)
 
-        for device, nbytes in alloc:
+        for device in (d for d, _n in alloc):
             st.active[device] += 1
-            pool.commit(entry["request_id"], {device: nbytes / _BYTES_PER_MIB})
+        pool.commit(
+            entry["request_id"],
+            {d: nb / _BYTES_PER_MIB for d, nb in alloc},
+        )
         ts_ms = int(round(now))
         row["admitted_ms"] = ts_ms
         events.append(make_event(entry["request_id"], "admitted", ts_ms,
                                  domain=domain))
-        log_decision(
-            now, trigger,
-            [c["plan"] for c in entry["candidates"]],
-            plan["candidate_id"],
-            [policy, "admit"],
-        )
+        if sched is not None:
+            sched.log_decision(
+                decisions, now_ms=int(round(now)), trigger=trigger,
+                entry=entry, cand=cand,
+                reason_codes=reason_codes or [scheduler.L1_POLICY_NAME, "admit"],
+            )
+        else:
+            log_decision(
+                now, trigger,
+                [c["plan"] for c in entry["candidates"]],
+                plan["candidate_id"],
+                reason_codes or [policy, "admit"],
+            )
         push(now + prefill_ms, "prefill_done",
              {"index": entry["index"], "step_ms": step_ms, "alloc": alloc})
 
@@ -359,6 +411,10 @@ def run_joint(
             "ring_admitted": sum(1 for row in rows
                                  if row["planned_mode"] == "ring"),
             "decisions": len(decisions),
+            "defers": sum(1 for d in decisions if "defer" in d["reason_codes"]),
+            "starvation_caps": sum(
+                1 for d in decisions if "starvation_cap" in d["reason_codes"]
+            ),
         },
         "metrics": aggregate(trace_compat, events),
         "warnings": warnings,

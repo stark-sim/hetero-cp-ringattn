@@ -7,6 +7,8 @@ Subcommands::
     python3 -m sim.cli validate [--repo-root DIR] [--out PATH]
     python3 -m sim.cli sweep [--repo-root DIR] [--out PATH]
     python3 -m sim.cli report [--repo-root DIR] [--out-dir DIR]
+    python3 -m sim.cli joint-run [--scenario NAME] [--policy P] [--reverse] ...
+    python3 -m sim.cli joint-offline [--scenario NAME] [--reverse] ...
 
 ``calibrate`` reads local measured raw (005/006/008/009, git-ignored under
 ``reports/*/raw/``) and writes ``raw/sim_calibration.json`` (schema
@@ -237,6 +239,145 @@ def _cmd_run(args: argparse.Namespace, command: str) -> int:
         print("  warning: %s" % warning)
     print("wrote %s" % out_events)
     print("wrote %s" % out_report)
+    return 0
+
+
+def _joint_out_default(repo_root: str, filename: str) -> str:
+    return os.path.join(repo_root, "reports/015-scheduling-core/raw", filename)
+
+
+def _cmd_joint_run(args: argparse.Namespace, command: str) -> int:
+    repo_root = os.path.abspath(args.repo_root or _repo_root_default())
+    from sim.joint import joint_engine, scenarios
+
+    try:
+        sc = scenarios.scenario(
+            args.scenario,
+            reverse_arrivals=args.reverse,
+            batch_count=args.batch_count,
+        )
+        result = joint_engine.run_joint(
+            sc["tasks"],
+            sc["pool"],
+            policy=args.policy,
+            model_key=sc["model_key"],
+            ring=sc["ring"],
+            slots_per_worker=args.slots_per_worker,
+            max_group=args.max_group,
+            lam=args.lam,
+            mu=args.mu,
+            device_indices=sc["device_indices"],
+            starvation_cap_ms=args.starvation_cap_ms,
+            defer_horizon_ms=args.defer_horizon_ms,
+            periodic_replan_ms=args.periodic_replan_ms,
+        )
+    except Exception as exc:  # JointSchemaError and engine ValueErrors
+        print("joint-run: error: %s" % exc, file=sys.stderr)
+        return 2
+
+    out_path = args.out or _joint_out_default(
+        repo_root,
+        "joint_run_%s_%s_%s.json"
+        % (sc["name"], args.policy, sc["variant"]),
+    )
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    record = {
+        "meta": {
+            "generated_at": _utc_now(),
+            "commit": _git_commit(repo_root),
+            "command": command,
+        },
+        "scenario": {
+            "name": sc["name"],
+            "variant": sc["variant"],
+            "batch_count": sc["batch_count"],
+        },
+        "run": result,
+    }
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(record, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        fh.write("\n")
+
+    summary = result["summary"]
+    print(
+        "joint-run: scenario=%s/%s policy=%s tasks=%d finished=%d rejected=%d "
+        "cp1=%d ring=%d decisions=%d defers=%d starvation_caps=%d"
+        % (
+            sc["name"],
+            sc["variant"],
+            args.policy,
+            summary["total"],
+            summary["finished"],
+            summary["rejected"],
+            summary["cp1_admitted"],
+            summary["ring_admitted"],
+            summary["decisions"],
+            summary["defers"],
+            summary["starvation_caps"],
+        )
+    )
+    for warning in result["warnings"]:
+        print("  warning: %s" % warning)
+    print("wrote %s" % out_path)
+    return 0
+
+
+def _cmd_joint_offline(args: argparse.Namespace, command: str) -> int:
+    repo_root = os.path.abspath(args.repo_root or _repo_root_default())
+    from sim.joint import offline, scenarios
+
+    try:
+        sc = scenarios.scenario(
+            args.scenario,
+            reverse_arrivals=args.reverse,
+            batch_count=args.batch_count,
+        )
+        matrix = scenarios.service_matrix(sc["tasks"], sc["pool"], sc["model_key"])
+        record_opt = offline.optimum(
+            [t["task_id"] for t in sc["tasks"]],
+            matrix,
+            arrival_ms={t["task_id"]: int(t["arrival_ms"]) for t in sc["tasks"]},
+            max_tasks=args.max_tasks,
+            max_devices=args.max_devices,
+        )
+    except Exception as exc:
+        print("joint-offline: error: %s" % exc, file=sys.stderr)
+        return 2
+
+    out_path = args.out or _joint_out_default(
+        repo_root,
+        "joint_offline_%s_%s.json" % (sc["name"], sc["variant"]),
+    )
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    record = {
+        "meta": {
+            "generated_at": _utc_now(),
+            "commit": _git_commit(repo_root),
+            "command": command,
+        },
+        "scenario": {
+            "name": sc["name"],
+            "variant": sc["variant"],
+            "batch_count": sc["batch_count"],
+        },
+        "service_matrix": matrix,
+        "optimum": record_opt,
+    }
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(record, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        fh.write("\n")
+
+    print(
+        "joint-offline: scenario=%s/%s tasks=%d objective_ms=%s rejected=%s"
+        % (
+            sc["name"],
+            sc["variant"],
+            len(matrix),
+            record_opt["objective_ms"],
+            record_opt["rejected"],
+        )
+    )
+    print("wrote %s" % out_path)
     return 0
 
 
@@ -602,6 +743,68 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     rep.set_defaults(func=_cmd_report)
+
+    jr = sub.add_parser(
+        "joint-run",
+        help=(
+            "run the 015 joint scheduler on a named scenario (FR-1504) -> "
+            "joint run record with per-request decision log"
+        ),
+    )
+    jr.add_argument(
+        "--scenario", default="scn-contention-01",
+        help="scenario name (default: scn-contention-01)",
+    )
+    jr.add_argument(
+        "--policy", default="l1-joint",
+        help="joint policy (9 L0 baselines or l1-joint)",
+    )
+    jr.add_argument(
+        "--reverse", action="store_true",
+        help="use the reverse-arrival variant of the scenario",
+    )
+    jr.add_argument(
+        "--batch-count", type=int, default=1,
+        help="number of batch tasks in the scenario mix (default: 1)",
+    )
+    jr.add_argument("--slots-per-worker", type=int, default=1)
+    jr.add_argument("--max-group", type=int, default=3)
+    jr.add_argument("--lam", type=float, default=0.0)
+    jr.add_argument("--mu", type=float, default=0.0)
+    jr.add_argument("--starvation-cap-ms", type=int, default=60000)
+    jr.add_argument("--defer-horizon-ms", type=int, default=250)
+    jr.add_argument("--periodic-replan-ms", type=int, default=None)
+    jr.add_argument("--repo-root", default=None, help="repository root")
+    jr.add_argument(
+        "--out", default=None,
+        help="output JSON path (default: <repo>/reports/015-scheduling-core/raw/...)",
+    )
+    jr.set_defaults(func=_cmd_joint_run)
+
+    jo = sub.add_parser(
+        "joint-offline",
+        help=(
+            "exact offline optimum for a scenario's standalone service "
+            "matrix (FR-1503); scale-guarded"
+        ),
+    )
+    jo.add_argument(
+        "--scenario", default="scn-contention-01",
+        help="scenario name (default: scn-contention-01)",
+    )
+    jo.add_argument(
+        "--reverse", action="store_true",
+        help="use the reverse-arrival variant of the scenario",
+    )
+    jo.add_argument("--batch-count", type=int, default=1)
+    jo.add_argument("--max-tasks", type=int, default=4)
+    jo.add_argument("--max-devices", type=int, default=3)
+    jo.add_argument("--repo-root", default=None, help="repository root")
+    jo.add_argument(
+        "--out", default=None,
+        help="output JSON path (default: <repo>/reports/015-scheduling-core/raw/...)",
+    )
+    jo.set_defaults(func=_cmd_joint_offline)
 
     return parser
 
