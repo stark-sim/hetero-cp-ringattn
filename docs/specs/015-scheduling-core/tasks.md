@@ -12,7 +12,7 @@
   - DoD：手算夹具；校准/验证集分离；关键路径修正不重复计时；provenance 标注进产出 JSON。
 - [x] **S15-3 基线策略 + 离线最优（FR-1503）**：`sim/joint/{policies,offline}.py` + 统一 runner + 单测；FCFS+first-fit 与 E7 引擎同轨迹结果一致（回归锚点）。
   - DoD：≥8 条 L0；小实例离线最优 ≤ 任一启发式目标值；规模守卫 raise。
-- [ ] **S15-4 联合调度器（FR-1504）**：`sim/joint/{scheduler,joint_engine}.py` + `sim/cli.py joint-*` 子命令 + 单测；准入时决策、再决策触发、饥饿上界、版本/租约检查器。
+- [x] **S15-4 联合调度器（FR-1504）**：`sim/joint/{scheduler,joint_engine}.py` + `sim/cli.py joint-*` 子命令 + 单测；准入时决策、再决策触发、饥饿上界、版本/租约检查器。
   - DoD：`scn-contention-01` 上不同策略产生**可复现的**不同决策序列（决策差异闸）；逐请求决策日志完整；反转到达顺序实验可跑通。
 - [ ] **S15-5 三层验证与报告（FR-1505）**：`sim/joint/replay.py` + V1 sweep（扩展轴）+ V2 回放归因 + V3 真机对照（条件执行，如不可达如实 blocked）；`reports/015-scheduling-core/{summary.md,cmd.txt}`；`docs/METRICS.md` §15；thesis manifest/consistency 登记。
   - DoD：三类误差归因成表；消融逐项给出「谁受益、谁延迟、是否依赖丢弃难请求」；指标含 SLO 合格 goodput / 分组尾延迟 / 调度损失 / 决策开销 / 设备秒；数字全部可回溯 raw；失败与负收益保留。
