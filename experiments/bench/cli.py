@@ -33,6 +33,16 @@ from experiments.bench.capacity import (
     check_admission_log,
     write_capacity_report,
 )
+from experiments.bench.calibration import (
+    DEFAULT_LEDGER_CONTEXTS,
+    build_capacity_ledger,
+    build_device_profile,
+    build_link_profile,
+    correct_timing,
+    load_jsonl as load_calibration_jsonl,
+    render_ledger_markdown,
+    render_timing_markdown,
+)
 from experiments.bench.compare import (
     compare_reports,
     load_report,
@@ -478,6 +488,181 @@ def _cmd_capacity_check(args: argparse.Namespace, command: str) -> int:
     return 1 if result["mismatches"] > 0 else 0
 
 
+def _cmd_calibration_profile(args: argparse.Namespace, command: str) -> int:
+    with open(args.device_entries, "r", encoding="utf-8") as handle:
+        entries_doc = json.load(handle)
+    entries = entries_doc.get("devices") if isinstance(entries_doc, dict) else entries_doc
+    if not isinstance(entries, list):
+        raise SystemExit("calibration-profile: device entries JSON must be a list or {devices:[...]}")
+    captured_at = entries_doc.get("captured_at", "") if isinstance(entries_doc, dict) else ""
+    try:
+        profile = build_device_profile(entries, captured_at=captured_at)
+    except ValueError as exc:
+        raise SystemExit(f"calibration-profile: {exc}")
+    profile["meta"] = _base_meta(command)
+    _ensure_parent(args.out_device)
+    with open(args.out_device, "w", encoding="utf-8") as handle:
+        json.dump(profile, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    print(f"wrote device profile: {args.out_device} ({len(profile['devices'])} devices)")
+    if args.link_pairs:
+        with open(args.link_pairs, "r", encoding="utf-8") as handle:
+            pairs_doc = json.load(handle)
+        pairs = pairs_doc.get("pairs") if isinstance(pairs_doc, dict) else pairs_doc
+        if not isinstance(pairs, list):
+            raise SystemExit("calibration-profile: link pairs JSON must be a list or {pairs:[...]}")
+        link_captured = pairs_doc.get("captured_at", "") if isinstance(pairs_doc, dict) else ""
+        try:
+            link = build_link_profile(pairs, captured_at=link_captured)
+        except ValueError as exc:
+            raise SystemExit(f"calibration-profile: {exc}")
+        link["meta"] = _base_meta(command)
+        _ensure_parent(args.out_link)
+        with open(args.out_link, "w", encoding="utf-8") as handle:
+            json.dump(link, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        print(f"wrote link profile: {args.out_link} ({len(link['pairs'])} pairs)")
+    return 0
+
+
+def _cmd_timing_correct(args: argparse.Namespace, command: str) -> int:
+    try:
+        trace_requests = load_calibration_jsonl(args.trace)
+        coord_trace = load_coord_trace(args.coord_trace)
+        responses = load_calibration_jsonl(args.responses)
+        result = correct_timing(trace_requests, coord_trace, responses)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"timing-correct: {exc}")
+    result["arm"] = args.arm
+    result["meta"] = _base_meta(command)
+    result["meta"]["inputs"] = {
+        "trace": args.trace,
+        "coord_trace": args.coord_trace,
+        "responses": args.responses,
+        "arm": args.arm,
+    }
+    if args.check_bench_report:
+        with open(args.check_bench_report, "r", encoding="utf-8") as handle:
+            bench = json.load(handle)
+        reported = (bench.get("latency") or {}).get("ttft_ms") or {}
+        ours = result["summary"]["coordinator_ttft_ms"]
+        checks = {
+            "count": (reported.get("count"), ours.get("count")),
+            "p50": (reported.get("p50"), ours.get("p50")),
+            "p99": (reported.get("p99"), ours.get("p99")),
+        }
+        bad = {
+            k: {"reported": v[0], "recomputed": v[1]}
+            for k, v in checks.items()
+            if v[0] is not None and abs(float(v[0]) - float(v[1])) > 0.05
+        }
+        result["coordinate_ttft_check"] = {
+            "bench_report": args.check_bench_report,
+            "ok": not bad,
+            "mismatches": bad,
+        }
+        if bad:
+            print(f"timing-correct: coordinator TTFT self-check FAILED: {bad}", file=sys.stderr)
+            if args.out_json:
+                _ensure_parent(args.out_json)
+                with open(args.out_json, "w", encoding="utf-8") as handle:
+                    json.dump(result, handle, indent=2, sort_keys=True)
+                    handle.write("\n")
+            return 1
+    if args.out_json:
+        _ensure_parent(args.out_json)
+        with open(args.out_json, "w", encoding="utf-8") as handle:
+            json.dump(result, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+    if args.out_md:
+        _ensure_parent(args.out_md)
+        with open(args.out_md, "w", encoding="utf-8") as handle:
+            handle.write(render_timing_markdown(result))
+    s = result["summary"]
+    print(
+        "timing-correct [{arm}]: matched={m} coord_ttft_p50={tc} client_ttft_p50={tcl} "
+        "wait_p50={w} service_p50={sv} wall_p50={wl}".format(
+            arm=args.arm,
+            m=result["alignment"]["matched"],
+            tc=s["coordinator_ttft_ms"]["p50"],
+            tcl=s["client_perceived_ttft_ms"]["p50"],
+            w=s["pre_enqueue_wait_ms"]["p50"],
+            sv=s["coordinator_service_ms"]["p50"],
+            wl=s["client_wall_ms"]["p50"],
+        )
+    )
+    if args.out_json:
+        print(f"wrote timing json: {args.out_json}")
+    if args.out_md:
+        print(f"wrote timing markdown: {args.out_md}")
+    return 0
+
+
+def _cmd_capacity_ledger(args: argparse.Namespace, command: str) -> int:
+    with open(args.device_profile, "r", encoding="utf-8") as handle:
+        profile = json.load(handle)
+    contexts = (
+        _parse_int_list_csv(args.contexts, "--contexts")
+        if args.contexts
+        else list(DEFAULT_LEDGER_CONTEXTS)
+    )
+    growth = (
+        _parse_int_list_csv(args.output_growth_tokens, "--output-growth-tokens")
+        if args.output_growth_tokens
+        else None
+    )
+    device_sets = None
+    if args.device_sets:
+        device_sets = []
+        for spec in args.device_sets:
+            device_sets.append([part.strip() for part in spec.split(",") if part.strip()])
+    try:
+        kwargs: Dict[str, Any] = {
+            "reserve_mb": args.reserve_mb,
+            "max_tokens": args.max_tokens,
+            "contexts": contexts,
+        }
+        if growth is not None:
+            kwargs["output_growth_tokens"] = growth
+        if device_sets is not None:
+            kwargs["device_sets"] = device_sets
+        ledger = build_capacity_ledger(profile, **kwargs)
+    except ValueError as exc:
+        raise SystemExit(f"capacity-ledger: {exc}")
+    ledger["meta"]["command"] = command
+    ledger["meta"].update(_base_meta(command))
+    if args.out_json:
+        _ensure_parent(args.out_json)
+        with open(args.out_json, "w", encoding="utf-8") as handle:
+            json.dump(ledger, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+    if args.out_md:
+        _ensure_parent(args.out_md)
+        with open(args.out_md, "w", encoding="utf-8") as handle:
+            handle.write(render_ledger_markdown(ledger))
+    print(f"capacity-ledger: rows={len(ledger['ledger'])} strategy_sets={len(ledger['strategy_comparison'])}")
+    for row in ledger["ledger"]:
+        print(
+            "  {host}/{model}: raw={raw} ({src}) w={w} kv={kv} ceiling={lc} ctx={ctx} binding={bind} eff={eff}".format(
+                host=row["host"],
+                model=row["model_key"],
+                raw=row["raw_capacity_mib"],
+                src=row["raw_source"],
+                w=row["weights_mib"],
+                kv=row["kv_budget_mib"],
+                lc=row["ledger_prompt_ceiling_tokens"],
+                ctx=row["model_context_limit"],
+                bind=row["binding_wall"],
+                eff=row["effective_max_prompt_tokens"],
+            )
+        )
+    if args.out_json:
+        print(f"wrote ledger json: {args.out_json}")
+    if args.out_md:
+        print(f"wrote ledger markdown: {args.out_md}")
+    return 0
+
+
 def _cmd_demo(args: argparse.Namespace, command: str) -> int:
     os.makedirs(args.out_dir, exist_ok=True)
     trace_path = os.path.join(args.out_dir, "trace.jsonl")
@@ -749,6 +934,43 @@ def build_parser() -> argparse.ArgumentParser:
     cc.add_argument("--head-dim", type=int, default=64)
     cc.add_argument("--elem-bytes", type=int, default=2)
     cc.set_defaults(func=_cmd_capacity_check)
+
+    cp = sub.add_parser(
+        "calibration-profile",
+        help="validate raw device/link collection into hcp-device-profile-v0 / hcp-link-profile-v0 (FR-1301)",
+    )
+    cp.add_argument("--device-entries", required=True, help="raw device entries JSON")
+    cp.add_argument("--link-pairs", default=None, help="raw link pairs JSON (optional)")
+    cp.add_argument("--out-device", required=True, help="output device profile JSON")
+    cp.add_argument("--out-link", default=None, help="output link profile JSON")
+    cp.set_defaults(func=_cmd_calibration_profile)
+
+    tc = sub.add_parser(
+        "timing-correct",
+        help="decompose E2 coordinator trace + driver responses into client-perceived TTFT / queue / service (FR-1302)",
+    )
+    tc.add_argument("--trace", required=True, help="bench trace JSONL (trace requests)")
+    tc.add_argument("--coord-trace", required=True, help="coordinator trace JSONL")
+    tc.add_argument("--responses", required=True, help="driver responses.jsonl")
+    tc.add_argument("--arm", default="arm", help="arm label")
+    tc.add_argument("--check-bench-report", default=None, help="optional bench report JSON for coordinator TTFT self-check")
+    tc.add_argument("--out-json", default=None)
+    tc.add_argument("--out-md", default=None)
+    tc.set_defaults(func=_cmd_timing_correct)
+
+    cl = sub.add_parser(
+        "capacity-ledger",
+        help="five-element capacity ledger + single/even/aware/reject strategy comparison (FR-1303)",
+    )
+    cl.add_argument("--device-profile", required=True, help="hcp-device-profile-v0 JSON")
+    cl.add_argument("--reserve-mb", type=int, default=DEFAULT_RESERVE_MB)
+    cl.add_argument("--max-tokens", type=int, default=1)
+    cl.add_argument("--contexts", default=None, help="optional comma-separated prompt lengths")
+    cl.add_argument("--output-growth-tokens", default=None, help="optional comma-separated max_tokens values")
+    cl.add_argument("--device-sets", action="append", default=None, help="optional host[,host] sets; repeatable")
+    cl.add_argument("--out-json", default=None)
+    cl.add_argument("--out-md", default=None)
+    cl.set_defaults(func=_cmd_capacity_ledger)
 
     demo = sub.add_parser(
         "demo",

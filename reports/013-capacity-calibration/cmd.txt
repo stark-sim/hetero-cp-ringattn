@@ -1,0 +1,42 @@
+# 013 capacity-calibration — 复跑命令与实验环境
+# 运行时间（UTC）: 2026-12-27T15:15:40Z；脚本 PHASE=analyze
+# 代码基线: 6207d38（013 只新增 Python/脚本/文档，零 Rust 改动）
+# 原始产物写入 reports/013-capacity-calibration/raw/（不入库）；提交物为 summary.md + cmd.txt。
+
+## 0. 输入与拓扑
+#   Mac MPS（本机）: /Users/stark_sim/models/qwen2-0.5b
+#   white CUDA RTX 4090: 100.118.253.68（repo /home/stark/hetero-cp-ringattn；模型 Qwen2-0.5B / Qwen2-0.5B-1M / Qwen2.5-3B-Instruct / Qwen2.5-7B-Instruct）
+#   pearl ROCm RX 9060 XT: 100.111.242.55（repo /home/stark/hetero-cp-ringattn；模型 Qwen2-0.5B-1M / Qwen2.5-3B-Instruct / Qwen2.5-7B-Instruct）
+#   laptop CUDA RTX 4060: 100.96.154.1（快照 /tmp/hcp-m0.3-src；模型 Qwen2-0.5B / Qwen2-0.5B-1M）
+#   端口: coordinator=30010 w0=30011 w1=30012 http=18193；reserve=1536 MiB
+#   模型几何: Qwen2-0.5B(-1M) 24x2x64 -> 12288 B/token; Qwen2.5-3B 36x2x128 -> 36864 B/token; Qwen2.5-7B 28x4x128 -> 57344 B/token
+
+## 1. 静态检查
+cd /Users/stark_sim/workspace/hetero_projects/hetero-cp-ringattn
+bash -n scripts/run_013_capacity_calibration.sh
+python3 -m py_compile experiments/bench/*.py experiments/bench/tests/*.py
+python3 -m unittest discover -s experiments/bench/tests -p 'test_*.py'
+
+## 2. 画像阶段（设备 + 链路，需 4 台可达）
+PHASE=profile bash scripts/run_013_capacity_calibration.sh
+# -> raw/profile/device_<host>.json, link_pairs.json, device_entries.json, ping_*.txt
+# -> raw/device_profile.json, raw/link_profile.json
+
+## 3. 计时修正阶段（离线）
+PHASE=timing bash scripts/run_013_capacity_calibration.sh
+# -> raw/timing/{ring,cp1,adaptive}.{json,md} + raw/e2_timing_correction.{json,md}
+
+## 4. 账本与准入误差阶段（离线）
+PHASE=ledger bash scripts/run_013_capacity_calibration.sh
+# -> raw/capacity_ledger.{json,md} + raw/admission_errors.json + raw/checks/*.json
+
+## 5. 真机探针阶段（E8 首批）
+PHASE=probe bash scripts/run_013_capacity_calibration.sh
+# 本次 env: RUN_PROBE=all P1_LENGTHS="512 4096 32768" P2_LENGTHS="512 32769" P3_LENGTHS="512 4096" RESERVE=1536
+# -> raw/probe/<name>/{config,rows,workers_before,workers_after,metrics_after,coordinator.log,worker*.log,coord_trace.jsonl,mem_samples_*.txt}
+# -> raw/probe/probe_results.json
+
+## 6. 分析阶段（离线）
+SKIP_PROBE=1 PHASE=analyze bash scripts/run_013_capacity_calibration.sh
+# 或整链：PHASE=all bash scripts/run_013_capacity_calibration.sh（SKIP_PROBE=1 复用已有 probe raw）
+# -> reports/013-capacity-calibration/{summary.md,cmd.txt}

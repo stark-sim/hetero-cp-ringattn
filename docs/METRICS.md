@@ -464,3 +464,101 @@ prefill_start/prefill_end/first_token/decode_start/decode_end/finished/error`）
 - 报告生成：`rl/report.py`（`python3 -m rl.cli report [--out-dir DIR]` 或 `PHASE=analyze` / `SKIP_AUDIT=1 SKIP_E6=1 PHASE=analyze`）读 raw（audit + 三臂 run json + 三臂 events jsonl）→ `summary.md` 6 节（环境与后端审计 / 调度原语与事件时间线 / 三组对照表 + 派生观察 / reward–steps 曲线 / 诚实边界 / 复现命令）+ `cmd.txt`；全部数值由 raw 现算并记录 raw sha256；缺 raw 的节写 `skipped：...`（fail-closed，不伪造数值）。
 - 诚实边界：小规模单 seed（n=1、单 learner GPU、0.5B、16 步）无重复/置信区间/显著性；不宣称 RL 算法创新（手写 torch LoRA + GRPO-lite）；三臂同时变动多个因素，只作描述性并列非因果；busy_ms 口径 A vs B/C 不同；1.5B LoRA 未覆盖（模型缺失）；rollout 不走 HCP 数据面/ring、adapter base64 经 ssh、零 Rust；pearl HIP 未参跑。
 - 非目标（spec 007 §4）：不做 1.5B/7B 物理训练、不改 HCP 数据面与 rust/、不做显著性重复或多 seed、不替代 E7 仿真器模型级结论。
+
+## 14. capacity-calibration 口径（013-capacity-calibration，E8 首批）
+
+本节固定 013 的画像、计时修正、五要素账本、准入误差与真机探针口径及 2026-12-27 首批基线；原始产物在 `reports/013-capacity-calibration/raw/`（gitignore，不入库），复跑命令见 `reports/013-capacity-calibration/cmd.txt`，报告为 `reports/013-capacity-calibration/summary.md`。013 零 Rust 改动，未安装/运行 RULER、LongBench v2、InfiniteBench、NIAH、ShareGPT/Azure 等 bench 套件或数据集。
+
+### 14.1 数据来源分级
+
+| 标签 | 含义 |
+|---|---|
+| `measured` | 本次 013 真机探针/画像实测（设备画像、链路、P1/P2/P3） |
+| `existing_measured` | 004/005/008/009 已有 raw 复算（计时修正、E2/E3/E5 样例） |
+| `model_level` | 由模型几何 + 容量账本 + `capacity.py` 同构公式计算，未做对应长度物理探针 |
+| `mechanism_validation` | 人为缩减预算（调大 reserve）构造的机制验证；本次未执行 |
+| `blocked` | 未构造/不可达/跳过，显式记录不伪造 |
+
+### 14.2 设备与链路画像（`hcp-device-profile-v0` / `hcp-link-profile-v0`，FR-1301）
+
+- CUDA：`raw_capacity_mib` = 采集时 `memory.free`（`nvidia-smi --query-gpu=name,memory.total,memory.used,memory.free --format=csv,noheader,nounits`）；ROCm：raw = `total − used`（`rocm-smi --showmeminfo vram --csv`，取 `card0` 行，MiB = 字节 / 1048576）；MPS：raw = `system_ram_mib // 2`（`mps_total_ram_over_2`，与 `rust/src/capacity.rs` 一致，不扣权重）。raw 是加载模型/运行时之后的可用容量，不是 GPU 标称总显存。
+- 模型几何来自各主机 `config.json` 与权重文件字节和：Qwen2-0.5B / 0.5B-1M 24 层 × 2 kv_heads × 64 dim × 2 B（bf16）= 12,288 B/token，context 131,072 / 1,048,576，weights 988,097,824 B（942.324 MiB）；Qwen2.5-3B 36 × 2 × 128 = 36,864 B/token，context 32,768，weights 6,171,926,992 B（5886.008 MiB）；Qwen2.5-7B 28 × 4 × 128 = 57,344 B/token，context 32,768，weights 15,231,271,888 B（14525.673 MiB）。
+- 实测握手 raw 来源：`GET /workers` 动态 handshake（E5、E2、013 探针）按设备/模型多次取 **min** 写入 `measured_raw_mib`；未实测的标 `projected(measured_baseline_from:<model>)`（overhead 取同设备已实测模型差值或采集时 idle used），MPS 恒为规则值。2026-12-27 最终画像：
+
+| host | backend/device | VRAM total/used/free MiB | RAM MiB | raw 规则 | measured raw MiB |
+|---|---|---|---|---|---|
+| mac | MPS Apple M1 Pro | n/a | 16384 | `mps_total_ram_over_2` | `{}`（规则 raw 8192；模型 qwen2-0.5b） |
+| white | CUDA RTX 4090 | 24564 / 245 / 23886 | 91835 | `cuda_free_vram` | qwen2-0.5b 22406；qwen2-0.5b-1m 21960；qwen2.5-3b-instruct 17290 |
+| pearl | ROCm/HIP RX 9060 XT | 16304 / 89 / 16215 | 31881 | `rocm_free_vram` | qwen2-0.5b-1m 14507 |
+| laptop | CUDA RTX 4060 | 8188 / 20 / 7766 | 15722 | `cuda_free_vram` | qwen2-0.5b 6325 |
+
+- 链路画像（`captured_at=2026-12-27T15:12:53Z` 快照；RTT 为 `ping -c 3 -i 0.2` 的 avg（min/max），loss 全 0%；带宽为 `ssh-pipe` 4 MiB 双向、含 ssh 建连开销的墙钟下界，非 iperf3）：
+
+| pair | RTT avg (min/max) ms | a→b MB/s | b→a MB/s | 备注 |
+|---|---|---|---|---|
+| mac↔white | 113.107 (88.488/125.904) | 0.4002 | 0.5163 | Tailscale 路径 |
+| mac↔pearl | 155.494 (85.022/285.938) | 0.4610 | 0.5096 | Tailscale 路径，抖动大 |
+| mac↔laptop | 129.288 (93.243/196.918) | 0.4039 | 0.5184 | Tailscale 路径 |
+| white↔pearl | 16.212 (5.479/36.572) | 2.0997 | 1.9698 | 同/邻近路径快照，历史波动大 |
+| white↔laptop | 20.652 (5.102/43.698) | 2.1664 | 2.2627 | 快照 |
+| pearl↔laptop | 43.836 (3.477/111.506) | error | error | 嵌套 ssh rc=255（Host key verification failed / Permission denied），双向失败如实记录 |
+
+- 画像只作本次快照；Tailscale 路径 RTT 与带宽跨次波动明显，不用于带宽敏感结论（014 需受控网络/更多样本）。
+
+### 14.3 端到端计时修正（`hcp-timing-correction-v0`，FR-1302）
+
+- 对齐：用 `coord_request_id ↔ trace_request_id` 匹配 E2 trace 与 responses，仅用两边都存在的请求；`offset_ms = min(trace.arrival_ms) − min(matched.enqueued_elapsed_ms)`；未匹配/非 200 计入 `excluded`，不伪造。
+- 逐请求：`enqueued_ms = coord.enqueued_elapsed_ms + offset`；`pre_enqueue_wait_ms = enqueued_ms − trace.arrival_ms`；`queue_ms = formed − enqueued`；`prefill_ms = prefill_accepted − formed`；`decode_ms = completed − prefill_accepted`；`coordinator_ttft_ms = prefill_accepted − enqueued`（E2 原口径）；`client_perceived_ttft_ms = pre_enqueue_wait_ms + coordinator_ttft_ms`；`coordinator_service_ms = completed − enqueued`；`client_perceived_total_ms = pre_enqueue_wait_ms + coordinator_service_ms`；`residual_ms = client_wall_ms − client_perceived_total_ms`（HTTP/时钟残差，仅信息项，不计入 TTFT）。
+- 自检：三臂按上述复算的 `coordinator_ttft_ms` 的 count/p50/p99 与原 E2 bench report `latency.ttft_ms` 一致（`--check-bench-report`，三臂 `self_check.ok=true`）；不覆盖原报告。聚合沿用 `metrics.percentile` 语义（p50/p99/max）。
+- E2 三臂基线（all 4 matched，excluded=[]）：
+
+| arm | offset_ms | TTFT coord p50 | TTFT client p50 | wait p50 / max | queue p50 | prefill p50 | decode p50 | service p50 | wall p50 | residual p50 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ring | −1529 | 39460 | 74006.5 | 35174 / 36093 | 16866.5 | 21796.5 | 2879 | 42936 | 76896.713 | 11.423 |
+| cp1 | −1788 | 1570 | 1843.5 | 120 / 1040 | 0.5 | 1188.5 | 679.5 | 2407 | 2986.475 | 6.025 |
+| adaptive | −1398 | 934 | 959.5 | 77 / 193 | 0 | 934 | 531 | 1776 | 1834.485 | 5.454 |
+
+- 读法：ring 的 coordinator TTFT 不含入队前等待；最长入队前等待 36.1 s（=36093 ms），coordinator TTFT 最长 61.0 s（=61045 ms），客户端感知 TTFT p50 74.0 s 远大于 coordinator 口径 39.5 s。两口径并列，不相互替代。
+
+### 14.4 五要素账本、策略对比与准入误差（`hcp-capacity-ledger-v0`，FR-1303）
+
+- 五要素：`weights_mib`（权重字节 / MiB）；`workspace_mib` = 配置常量 `--activation-reserve-mb`（本次 1536 MiB，非实测峰值）；`kv_budget_mib = max(0, raw_capacity_mib − workspace_mib)`；`ledger_prompt_ceiling_tokens = floor(kv_budget_bytes / bytes_per_token_all_layers) − max_tokens`（本次 max_tokens=1；下限 0）；`model_context_limit = max_position_embeddings`；`binding_wall = ledger` if ledger ceiling < context limit, `model_context` if >, `tie` if equal；`effective_max_prompt_tokens = min(ledger ceiling, model_context_limit)`。`output_growth_prompt_ceiling_tokens` 记录 max_tokens = 1/2/16/128 的账本上限（每多 1 token 输出占用一个 `bytes_per_token_all_layers`，故 1→128 差 127 token）。
+- 2026-12-27 最终账本（reserve=1536 MiB，max_tokens=1；`kind=model_level`，raw_source 见 §14.2）：
+
+| host/model | raw MiB | kv_budget MiB | ledger ceiling | context limit | binding wall | effective max prompt |
+|---|---|---|---|---|---|---|
+| mac/qwen2-0.5b | 8192（规则） | 6656 | 567977 | 131072 | model_context | 131072 |
+| white/qwen2-0.5b | 22406 | 20870 | 1780905 | 131072 | model_context | 131072 |
+| white/qwen2-0.5b-1m | 21960 | 20424 | 1742847 | 1048576 | model_context | 1048576 |
+| white/qwen2.5-3b-instruct | 17290 | 15754 | 448112 | 32768 | model_context | 32768 |
+| white/qwen2.5-7b-instruct | 8823（projected） | 7287 | 133247 | 32768 | model_context | 32768 |
+| pearl/qwen2-0.5b-1m | 14507 | 12971 | 1106857 | 1048576 | model_context | 1048576 |
+| pearl/qwen2.5-3b-instruct | 9563（projected） | 8027 | 228322 | 32768 | model_context | 32768 |
+| pearl/qwen2.5-7b-instruct | 924（projected） | 0 | 0 | 32768 | ledger | 0 |
+| laptop/qwen2-0.5b | 6325 | 4789 | 408660 | 131072 | model_context | 131072 |
+| laptop/qwen2-0.5b-1m | 6325（projected） | 4789 | 408660 | 1048576 | ledger | 408660 |
+
+- 策略对比：对单域及两域设备组调用 `capacity.capacity_scan`（`capacity.py` 同构模型：`cp1` / `ring_even` 均分 / `ring_capacity_aware` 容量感知 / `safe_reject=三者全拒绝`），档位并标注 `beyond_model_context`。当前复算示例：Mac+laptop Qwen2-0.5B `cp1 max=567977 / ring_even=817321 / ring_capacity_aware=976638`；white+pearl 0.5B-1M `cp1 max=1742847 / ring_even=2213717 / ring_capacity_aware=2849705`；white+pearl 3B `448112 / 456647 / 676436`。
+- 关键派生观察：所有 `beyond_model_context=false` 档位中，**单域 CP=1 全拒绝且 `ring_even`/`ring_capacity_aware` 至少一者接受的物理容量正窗口数 = 0**。账本低于模型上下文的单域仅 `pearl/qwen2.5-7b-instruct`（ceiling 0 < ctx 32768）与 `laptop/qwen2-0.5b-1m`（408660 < 1048576）；前者被 white CP=1 32k 覆盖，后者被 white/pearl CP=1 1M 覆盖；E3 的 Mac+laptop 窗口（567,977–976,638，历史 E3 至 991,998 tokens）超出 Qwen2-0.5B 的 131,072 上下文。因此当前设备×模型库存没有 ① 物理容量正样例，需新增受限显存设备/模型共享组合（或可执行长度的 3B 受限设备）才可实测。
+- 准入预测误差：对真实 coordinator 日志逐行解析，用请求发生时的动态 handshake raw + 模型几何 + reserve 复算准入判定并与日志 `admission` 对比；`prediction_error_rate = mismatches / checked`。2026-12-27 最终汇总：**checked=41，mismatches=0，skipped=0，unparsed=0，rate=0.0**。分项：004-cp1 4；005-cp1/ring/adaptive 各 5；008-probe 8；013-P1 5；013-P2 3；013-P3 cp1 3；013-P3 ring 3（合计 41）。P2 32769 在准入处记为 `accepted`（容量账本内，失败发生在 worker 模型位置检查），故预测误差 0 只覆盖容量准入公式，不覆盖模型长度拒绝策略与 `failed_requests` 口径。
+
+### 14.5 真机探针协议与基线（`hcp-013-probe-v0`，FR-1304）
+
+- 协议：单机/两域真实 coordinator + worker（端口 30010–30012 / 18193，reserve 1536 MiB；coordinator 仅分词/广播不计算），客户端顺序发非流式 `POST /v1/completions`（`max_tokens=1`、`stream=false`），`gen_prompt` 生成指定 token 数 prompt 并校验。HCP 约定本接口 `usage.completion_tokens=2`（首 token + decode_steps，与 E3 raw 一致）；成功行校验 prompt_tokens==请求长度、completion_tokens 为正整数、响应文本非空、服务存活；失败行保留 HTTP/finish_reason/error，并移除无效阶段计时（记 n/a）。远端 0.3 s 间隔采样显存（白 `nvidia-smi`，pearl `rocm-smi --showmeminfo vram --csv` 取 card0 行）；每档前后 `GET /workers` 记录动态 raw、结束后 `GET /metrics`；停机后检查显存残留、远端进程与 `cleanup_confirmed`；扫描 `worker*.log` 的 `panicked at` / `prompt too long` 记 `worker_log_checks`，失败且 panic 的行记 `worker_panic=true`。探针失败即停（fail-stop），不重试。
+- P1（white 单域 0.5B-1M，cp1）：512 成功 wall 539.341 / prefill 252 / decode 15 / service 268 / TTFT 253 ms；512 复跑 wall 458.049 / prefill 87 / decode 13 / service 101 / TTFT 88 ms，`matches_first=true`（确定性）；4096 wall 1040.627 / prefill 679 / decode 17 / service 699 / TTFT 682；32768 wall 10482.962 / prefill 9499 / decode 51 / service 9576 / TTFT 9525。内存 baseline 245 / peak 6065 / end 245 MiB（样本 81）；caps [21960]/[21960] restored；cleanup_confirmed=true，residual 0，残留进程 none；metrics active/queued 0/0、completed 4、failed 0、groups_formed 4、groups_released 4。
+- P2（white 单域 3B，cp1）：512 成功 wall 522.121 / prefill 294 / decode 26 / service 321 / TTFT 295。32769（> max_position_embeddings 32768）为 expected_failure：HTTP 200、finish_reason=error、usage 0/0、wall 720.358 ms、error `recv StandalonePrefillDone failed ... connection lost`、admission accepted、`worker_panic=true`；`worker0.log` 显示 `thread '<unnamed>' panicked at src/distributed/worker.rs:273:27`，消息 `position id 32768 exceeds max_position_embeddings 32768; prompt too long`，主线程在 `worker.rs:279:18` 再次 panic；失败行阶段计时均无。内存 baseline 245 / peak 7331 / end 245 MiB（样本 54）；caps [17290]/[17290] restored；cleanup_confirmed=true，residual 0，残留进程 none；metrics active/queued 0/0、completed 2、**failed_requests=0**、groups_formed 1、groups_released 1。结论：客户端收到错误且 KV 释放/显存恢复，但**不是进程级安全拒绝**；多域不能解决模型长度限制，进程级拒绝与 failed 指标口径留待后续 Rust 规格。
+- P3（white+pearl 两域 0.5B-1M，cp1 vs ring）：cp1 512 wall 466.115 / prefill 248 / decode 15 / service 263 / TTFT 248；4096 wall 1170.37 / prefill 683 / decode 17 / service 704 / TTFT 687。ring 512 wall 5506.154 / prefill 5107 / decode 170 / service 5277 / TTFT 5107；4096 wall 28889.643 / prefill 28314 / decode 190 / service 28508 / TTFT 28318。两臂全部 ok、usage 匹配、finish_reason=length。ring 服务时间约为 cp1 的 20.1×（512）与 40.5×（4096），为明显负收益（GQA KV 线上展开与跨机 ring 通信主导，014 将量化）。内存 cp1：pearl baseline 88 / peak 1622 / end 88（样本 68），white baseline 245 / peak 6117 / end 245（样本 86）；ring：pearl baseline 88 / peak 4017 / end 88（样本 153），white baseline 245 / peak 4061 / end 245（样本 190）。两臂 caps 均 restored（cp1 [22020,14681]，ring [22054,14507]），cleanup_confirmed=true，residual 0，残留进程 none，metrics active/queued 0/0、completed 2。
+- 三类样例（`raw/samples.json`，schema `hcp-013-samples-v0`）：② 都能（P1 全部 ladder、P2 3B 512、P3 cp1）；③ 合作不划算（P3 512/4096 ring 慢于 cp1；E2 ring vs cp1；E5 强单域足够）；① 单域不能→多域能：物理容量不足仅 `model_level`（当前库存上下文内无正窗口），模型长度限制为 `measured`（P2 32769，客户端错误+KV 释放但 worker panic），配置限额/暂时繁忙为 `blocked`（未构造；E2 busy 表现为排队，最长入队前等待 36.1 s 而非拒绝；调大 reserve 仅属 mechanism_validation，本次未执行）。
+
+### 14.6 诚实边界
+
+1. 零 Rust 改动；013 不改变 HCP 行为/协议，只新增 Python/脚本/规格与报告。
+2. 未安装/运行 RULER、LongBench v2、InfiniteBench、NIAH、ShareGPT/Azure trace 等 bench 套件或数据集；不声称语义质量，结论限于协议正确性、容量账本与模型级/实测时延。
+3. 账本/策略/两域上限是模型级（`kind=model_level`），探针只实测到 512/4096/32768/32769，未在 56 万–100 万 token 做物理实测（O(T²) 计算与 2048 chunk 可达墙）。
+4. 物理容量不足无真机正样例：当前设备×模型库存上下文内正窗口数为 0（§14.4）；E3 Mac+laptop 窗口全在 Qwen2-0.5B 131,072 上下文之外。
+5. 配置限额（调大 reserve）未执行机制验证；暂时繁忙未构造真机拒绝样例，E2 busy 只表现为排队等待（最长 36.1 s）。
+6. 峰值显存来自 0.3 s 间隔采样，短时尖峰可能漏采；报告保留样本数/基线/峰值/结束值，不作精确峰值。
+7. 投影 raw（laptop 0.5B-1M、pearl 3B/7B 等）标 `projected(...)`，不伪造实测握手。
+8. 链路带宽用 ssh-pipe（含建连开销下界），与 E4 的 ring 有效带宽（145.438 kB/s）不同方法不混比；RTT 为 3 次 ping，Tailscale 路径抖动大；pearl↔laptop 嵌套 ssh 失败如实记 error。
+9. 3B 32769 实测是 worker panic（`worker.rs:273`）+ coordinator 返回错误，并非进程级安全拒绝；`metrics.failed_requests=0` 且准入记为 accepted，需后续 Rust 规格修复拒绝策略与指标口径。
+10. 013 首批只完成 E8 的画像/修正/账本/探针基础设施与三类样例的可用部分；E9–E17 及 014–022 仍未执行（需按计划另行推进）。
