@@ -46,6 +46,7 @@ PARAM_SOURCES = ("measured", "calibrated", "projected", "historical", "profile_p
 
 _FINITE_PREDICTED_FIELDS = (
     "queue_ms",
+    "compute_ms",
     "comm_ms",
     "sync_ms",
     "setup_ms",

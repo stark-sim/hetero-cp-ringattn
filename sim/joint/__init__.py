@@ -12,6 +12,7 @@ PLAN_SCHEMA_VERSION = "hcp-plan-candidate-v0"
 DECISION_SCHEMA_VERSION = "hcp-decision-log-v0"
 OUTCOME_SCHEMA_VERSION = "hcp-decision-outcome-v0"
 RESOURCE_VIEW_SCHEMA_VERSION = "hcp-resource-view-v0"
+ESTIMATE_SCHEMA_VERSION = "hcp-plan-estimate-v0"
 JOINT_DATA_SOURCE = "simulator:015-joint"
 
 __all__ = [
@@ -21,5 +22,6 @@ __all__ = [
     "DECISION_SCHEMA_VERSION",
     "OUTCOME_SCHEMA_VERSION",
     "RESOURCE_VIEW_SCHEMA_VERSION",
+    "ESTIMATE_SCHEMA_VERSION",
     "JOINT_DATA_SOURCE",
 ]
