@@ -36,7 +36,7 @@ Abstract（英文）：按同结构翻译，写作章节定稿时补齐。
 | 附录 A | `chapters/appendix-a-repro.md` | 复现包 | ~800 |
 | 附录 B | `chapters/appendix-b-glossary.md` | 术语表 | ~600 |
 
-写作约定：数字只引用既有报告（`reports/<id>/summary.md`）与 `docs/METRICS.md`，并与 `docs/thesis/claims.md` 一致；实测 / 仿真 / 模型级 / 归档四级来源在表注中标明；外部文献用占位「作者（年），待补引用」；不改 `docs/paper/` 历史草稿。
+写作约定：数字只引用既有报告（`reports/<id>/summary.md`）与 `docs/METRICS.md`，并与 `docs/thesis/claims.md` 一致；实测 / 仿真 / 模型级 / 归档四级来源在表注中标明；外部文献用 `[n]` 编号引用，对应 `docs/thesis/references.md`；不改 `docs/paper/` 历史草稿。
 
 ### 第 1 章 绪论（`chapters/01-introduction.md`）
 

@@ -4,9 +4,9 @@
 
 ## 任务
 
-- [ ] **S12-open 规格开启**：`docs/specs/012-thesis-finalize/{spec,plan,tasks}.md` + `docs/specs/README.md` 012 行 + 子图 task/decision/evidence（动机剖析六问）；task DEPENDS_ON 011 task。
+- [x] **S12-open 规格开启**：`docs/specs/012-thesis-finalize/{spec,plan,tasks}.md` + `docs/specs/README.md` 012 行 + 子图 task/decision/evidence（动机剖析六问）；task DEPENDS_ON 011 task。
   - DoD：spec/plan/tasks 落盘且互相一致；README 加 012 active 行；子图 task 节点（DEPENDS_ON `task-thesis-repro-011-20261226`）、decision（PART_OF + preference GOVERNS）、evidence（SUPPORTS）；主仓 commit + 子图 graph commit 均 push。
-- [ ] **S12-1 真实参考文献与占位替换（FR-1201）**：`docs/thesis/references.md`（编号 [1]..[N]，4 条研究线 + 方法背景，元数据经检索核对）+ 替换 13 处「待补引用」占位（01/02/05 章 + outline）为 `[n]`。
+- [x] **S12-1 真实参考文献与占位替换（FR-1201）**：`docs/thesis/references.md`（编号 [1]..[N]，4 条研究线 + 方法背景，元数据经检索核对）+ 替换 13 处「待补引用」占位（01/02/05 章 + outline）为 `[n]`。
   - DoD：references.md 落盘且编号唯一连续；`grep -rn 待补引用 docs/thesis` 为空；02 章对比表 4 行带编号；`python3 -m thesis.cli check` 仍 exit 0（规则 7 未加前不回归）；数字不新造。
 - [ ] **S12-2 论文图表（FR-1202）**：`thesis/figures.py`（stdlib SVG 渲染 + verbatim 校验 + write/check）+ `docs/thesis/figures/data/*.json`（10 图，schema `thesis-figure-v0`）+ 生成 `docs/thesis/figures/*.svg` + `thesis/cli.py` figures 子命令 + `thesis/tests/test_figures.py` + 06 章 10 处插图与图注。
   - DoD：`python3 -m thesis.cli figures --write` 生成 10 SVG；`--check` exit 0；`py_compile` OK；`unittest discover -s thesis/tests` 全绿（含 test_figures）；10 个 verbatim 列表全部逐字命中对应 summary.md；06 章每处图引用文件存在。

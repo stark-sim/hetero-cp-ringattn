@@ -102,4 +102,4 @@ E2 的 `bench-event-v1` 由 coordinator trace 推导（`experiments/bench/runtim
 2. **不估算、不插值、不伪造**：缺字段为 `null` / `n/a`；缺 raw 的报告节写 `skipped`；探针失败即停、不重试不隐藏；`beyond_model_context=true` 只表示账本结果，不代表模型可处理（超 Qwen2-0.5B `max_position_embeddings = 131072`）。
 3. **单 seed n=1 的表述规范**：所有实测对照均为单次运行、无重复、无置信区间、无统计显著性；正文只引用单次观测值，并明确写「描述性并列、不作因果结论」。
 4. **「不能宣称」清单**：不宣称替代同构集群；不宣称 200k/1M 超长上下文已物理交付；不宣称 adaptive 在 E2 中更快（单次差异来自运行顺序 / 并发配对 / 容量抖动）；不宣称 RL 算法创新（手写 LoRA + GRPO-lite，仅验证调度原语）；不把 `single_4090` 的 `self_consistency=true` 当作样本外精度；不把「容量墙不生效（adaptive ≡ cp1）」写成「CP 必须」。
-5. **引用纪律**：正文数字只引用既有 `reports/<id>/summary.md` 与 `docs/METRICS.md`，并与 `docs/thesis/claims.md` 一致；外部文献在初稿阶段以「作者（年），待补引用」占位，不编造卷期页码；不改 `docs/paper/` 历史草稿。
+5. **引用纪律**：正文数字只引用既有 `reports/<id>/summary.md` 与 `docs/METRICS.md`，并与 `docs/thesis/claims.md` 一致；外部文献以 `[n]` 编号引用（对应 `docs/thesis/references.md`，元数据经公开检索核对，不写卷期页码）；不改 `docs/paper/` 历史草稿。

@@ -2,7 +2,7 @@
 
 ## 1.1 研究背景
 
-大语言模型的推理已经从单机显存内的「一个模型服务若干请求」，演变为跨设备协作的分布式系统问题：一方面，自回归 Transformer 即使模型参数保持不变，其持久 KV 状态仍随上下文长度线性增长；另一方面，现实中的加速器资源池往往由不同厂商、不同显存容量、不同执行栈的设备拼接而成（Ascend NPU、NVIDIA CUDA、AMD ROCm-HIP、Apple Silicon MPS 等）。同构集群上的上下文并行与序列并行方案（如 Ring Attention 类工作；作者（年），待补引用）默认参与者显存对称、算力相当，并常依赖集合通信库或全局一致的通信域假设；这组假设在异构生态中通常不成立。
+大语言模型的推理已经从单机显存内的「一个模型服务若干请求」，演变为跨设备协作的分布式系统问题：一方面，自回归 Transformer 即使模型参数保持不变，其持久 KV 状态仍随上下文长度线性增长；另一方面，现实中的加速器资源池往往由不同厂商、不同显存容量、不同执行栈的设备拼接而成（Ascend NPU、NVIDIA CUDA、AMD ROCm-HIP、Apple Silicon MPS 等）。同构集群上的上下文并行与序列并行方案（如 Ring Attention 类工作 [1][2]、DeepSpeed Ulysses 序列并行 [4]）默认参与者显存对称、算力相当，并常依赖集合通信库或全局一致的通信域假设；这组假设在异构生态中通常不成立。
 
 仓库内 2026-08–10 的先期探索（方法草稿 `docs/paper/HCP_METHOD_DRAFT_ZH.md` 与可行性证据 `docs/HETERO_FEASIBILITY_EVIDENCE.md`）把研究问题收窄为一个可判别的问题：
 
@@ -76,4 +76,4 @@ FR 对应关系如下（详细章节映射见 `docs/thesis/outline.md` §3 与 `
 - **第 8 章 结论与展望**。
 - **附录 A 复现包**与**附录 B 术语表**。
 
-全文约定：数值只引用既有报告（`reports/<id>/summary.md`）与 `docs/METRICS.md`，并与 `docs/thesis/claims.md` 一致；实测、仿真、模型级、归档四级来源在表注中标明；不把模型级或仿真结论写成实测；不宣称超长上下文（200k/1M）已物理交付；外部文献统一以「作者（年），待补引用」占位。
+全文约定：数值只引用既有报告（`reports/<id>/summary.md`）与 `docs/METRICS.md`，并与 `docs/thesis/claims.md` 一致；实测、仿真、模型级、归档四级来源在表注中标明；不把模型级或仿真结论写成实测；不宣称超长上下文（200k/1M）已物理交付；外部文献统一以 `[n]` 编号引用，对应 `docs/thesis/references.md`。
