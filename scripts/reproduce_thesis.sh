@@ -1,13 +1,14 @@
 #!/bin/bash
-# 011 FR-1106: one-command thesis reproduction entry.
+# 011 FR-1106 / 012 FR-1202: one-command thesis reproduction entry.
 #
 # MODE=verify (default) -- single-machine, offline, no SSH / GPU / network, never
 #   modifies tracked files:
 #     1) python3 -m thesis.cli manifest --check   (reports SHA-256 manifest)
-#     2) python3 -m thesis.cli check              (claims / numbers / chapters)
-#     3) python3 -m py_compile                    (thesis, experiments/bench, sim, rl)
-#     4) python3 -m unittest discover             (thesis, bench, sim, rl suites)
-#     5) bash -n                                  (key experiment scripts)
+#     2) python3 -m thesis.cli check              (claim / citation / figure consistency)
+#     3) python3 -m thesis.cli figures --check    (figure JSON -> SVG verbatim + bytes)
+#     4) python3 -m py_compile                    (thesis, experiments/bench, sim, rl)
+#     5) python3 -m unittest discover             (thesis, bench, sim, rl suites)
+#     6) bash -n                                  (key experiment scripts)
 #   exits 0 when every step passes, 1 otherwise.
 #
 # MODE=experiments -- run the documented experiment entries:
@@ -86,6 +87,10 @@ step_thesis_check() {
     "${PYTHON_BIN}" -m thesis.cli check
 }
 
+step_figures_check() {
+    "${PYTHON_BIN}" -m thesis.cli figures --check
+}
+
 step_py_compile() {
     mkdir -p "${REPRO_TMP}"
     local list="${REPRO_TMP}/py_compile_files.txt"
@@ -144,15 +149,16 @@ step_bash_syntax() {
 run_verify() {
     run_verify_step "manifest --check" step_manifest_check
     run_verify_step "thesis.cli check" step_thesis_check
+    run_verify_step "figures --check" step_figures_check
     run_verify_step "py_compile" step_py_compile
     run_verify_step "unittest (thesis, experiments/bench, sim, rl)" step_unittest
     run_verify_step "bash -n" step_bash_syntax
-    echo "=== verify summary: $((5 - VERIFY_FAILURES))/5 steps passed ==="
+    echo "=== verify summary: $((6 - VERIFY_FAILURES))/6 steps passed ==="
     if [ "${VERIFY_FAILURES}" -ne 0 ]; then
         echo "RESULT: FAIL (${VERIFY_FAILURES} step(s) failed)"
         return 1
     fi
-    echo "RESULT: PASS (5/5 steps)"
+    echo "RESULT: PASS (6/6 steps)"
     return 0
 }
 

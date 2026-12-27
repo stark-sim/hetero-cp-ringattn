@@ -10,7 +10,7 @@
   - DoD：references.md 落盘且编号唯一连续；`grep -rn 待补引用 docs/thesis` 为空；02 章对比表 4 行带编号；`python3 -m thesis.cli check` 仍 exit 0（规则 7 未加前不回归）；数字不新造。
 - [x] **S12-2 论文图表（FR-1202）**：`thesis/figures.py`（stdlib SVG 渲染 + verbatim 校验 + write/check）+ `docs/thesis/figures/data/*.json`（10 图，schema `thesis-figure-v0`）+ 生成 `docs/thesis/figures/*.svg` + `thesis/cli.py` figures 子命令 + `thesis/tests/test_figures.py` + 06 章 10 处插图与图注。
   - DoD：`python3 -m thesis.cli figures --write` 生成 10 SVG；`--check` exit 0；`py_compile` OK；`unittest discover -s thesis/tests` 全绿（含 test_figures）；10 个 verbatim 列表全部逐字命中对应 summary.md；06 章每处图引用文件存在。
-- [ ] **S12-3 一致性规则 7 与文档同步（FR-1203 / FR-1204）**：`thesis/consistency.py` 加 `citations-and-figures`（7 条规则）+ `thesis/tests/test_consistency.py` fixture 与正反用例更新 + `outline.md` / `02` / `05` / `appendix-a-repro.md` 同步（写作约定、测试基线、figures --check）。
+- [x] **S12-3 一致性规则 7 与文档同步（FR-1203 / FR-1204）**：`thesis/consistency.py` 加 `citations-and-figures`（7 条规则）+ `thesis/tests/test_consistency.py` fixture 与正反用例更新 + `outline.md` / `02` / `05` / `appendix-a-repro.md` 同步（写作约定、测试基线、figures --check）。
   - DoD：`python3 -m thesis.cli check` exit 0（7/7 PASS）；`unittest discover -s thesis/tests` 全绿（规则 7 正反用例）；`manifest --check` exit 0；`bash -n scripts/reproduce_thesis.sh`；`bash scripts/reproduce_thesis.sh`（verify）exit 0；bench/sim/rl 不回归（≥166/168/99）。
 - [ ] **S12-Z 收尾**：README 012 closed、012 spec 状态 closed、tasks 汇总表填满、子图 + 根图 graph-memory evidence（根图 `evidence-hcp-012-thesis-finalize-closed-20261226`）。
   - DoD：012 closed；主仓/子图 commit push；根图 evidence 落盘；`git diff <基线>..HEAD -- rust/` 为空。

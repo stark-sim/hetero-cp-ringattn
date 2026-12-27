@@ -1,6 +1,6 @@
 # 论文大纲（011-thesis-repro / FR-1101）
 
-状态：初稿（2026-12-26）；配套 `docs/thesis/claims.md`（主张台账）、`docs/thesis/chapters/`（章节初稿）、`docs/specs/011-thesis-repro/`（规格）。
+状态：终稿化稿（2026-12-26，012-thesis-finalize）；配套 `docs/thesis/claims.md`（主张台账）、`docs/thesis/references.md`（`[n]` 文献表）、`docs/thesis/figures/`（图 6-1..6-10 数据 JSON 与 SVG）、`docs/thesis/chapters/`（章节）、`docs/specs/011-thesis-repro/` 与 `docs/specs/012-thesis-finalize/`（规格）。
 
 ## 0. 题名与定位
 
@@ -50,13 +50,13 @@ Abstract（英文）：按同结构翻译，写作章节定稿时补齐。
 
 ### 第 2 章 相关工作（`chapters/02-related-work.md`）
 
-2.1 上下文并行与序列并行（Ring Attention 等；引用占位）。
-2.2 异构分布式推理与 P/D 分离、offload（引用占位）。
-2.3 LLM 推理系统与请求级调度（连续批处理 / 分页 KV / 调度策略；引用占位）。
-2.4 解耦 RL 训练系统、异步 off-policy 与 staleness 控制（含 LoRA / GRPO 等算法背景；引用占位）。
+2.1 上下文并行与序列并行（Ring Attention 等；编号引用）。
+2.2 异构分布式推理与 P/D 分离、offload（编号引用）。
+2.3 LLM 推理系统与请求级调度（连续批处理 / 分页 KV / 调度策略；编号引用）。
+2.4 解耦 RL 训练系统、异步 off-policy 与 staleness 控制（含 LoRA / GRPO 等算法背景；编号引用）。
 2.5 定位差异：已有工作多在同构集群或粗粒度异构边界内；本文将「跨后端精确 CP」与「请求级 / RL 角色调度」放在同一资源抽象与统一评测口径下，并给出 fail-closed 与可复现协议。
 
-要点：文献均用占位格式，不编造卷期页码；以「问题—方法—边界」三列对比表收束。
+要点：文献用 `[n]` 编号引用（`docs/thesis/references.md`），不编造卷期页码；以「问题—方法—边界」三列对比表收束。
 引用资产：`docs/paper/HCP_METHOD_DRAFT_ZH.md` §1（问题定位）、`docs/HLPP_VS_HCP.md`（如引用需核）。
 
 ### 第 3 章 异构上下文并行（HCP）模型与正确性（`chapters/03-hcp-model.md`）
@@ -107,7 +107,7 @@ Abstract（英文）：按同结构翻译，写作章节定稿时补齐。
 6.7 E7 离散事件仿真：010 校准 / 2 节点验证误差 / 五维 sweep（66 点）+ policy 表。
 6.8 结果综合与验收对照：000 spec §5 五条验收 → 证据；三条主结论与各自边界。
 
-要点：每节「设置 → 结果表 → 边界」；数值必须与 claims 台账一致；模型级与实测分开成像/成表。
+要点：每节「设置 → 结果表 → 边界」；数值必须与 claims 台账一致；模型级与实测分开成像/成表；图 6-1..6-10（`docs/thesis/figures/`，数据源逐字取自 summary、`python3 -m thesis.cli figures --check` 防漂移）。
 引用资产：`reports/003-scheduler-v1-smoke/summary.md`、`reports/004-cp1-smoke/summary.md`、`reports/005-e2-dispatch-comparison/summary.md`、`reports/006-e4-overhead-bandwidth/summary.md`、`reports/007-rl-scheduling/summary.md`、`reports/008-e3-capacity-scan/summary.md`、`reports/009-e5-homogeneous-baseline/summary.md`、`reports/010-e7-simulator/summary.md`、`reports/m0.3-two-domain-smoke/summary.md`。
 
 ### 第 7 章 讨论与有效性威胁（`chapters/07-discussion.md`）
@@ -130,9 +130,9 @@ Abstract（英文）：按同结构翻译，写作章节定稿时补齐。
 
 ### 附录 A 复现包（`chapters/appendix-a-repro.md`）
 
-- 一条命令：`bash scripts/reproduce_thesis.sh`（`MODE=verify` 离线：manifest 校验 + thesis 一致性 + 单测 + 语法；`MODE=experiments`：`RUN_REMOTE=1` 才触真机，E7 离线可跑）；
+- 一条命令：`bash scripts/reproduce_thesis.sh`（`MODE=verify` 离线：manifest 校验 + thesis 一致性（7 条规则）+ figures 校验 + 单测 + 语法；`MODE=experiments`：`RUN_REMOTE=1` 才触真机，E7 离线可跑）；
 - 清单：`reports/REPRO_MANIFEST.md` + `reports/repro_manifest.json`（9 规范报告：实验号 / commit / SHA-256 / data_source / 重跑命令）；
-- 测试基线：bench 166 / sim 168 / rl 99 / thesis 单测；零 Rust 改动。
+- 测试基线：bench 166 / sim 168 / rl 99 / thesis 57（consistency 7 条规则正反 / manifest / figures）；零 Rust 改动。
 引用资产：`reports/REPRO_MANIFEST.md`、`scripts/reproduce_thesis.sh`、`thesis/cli.py`。
 
 ### 附录 B 术语表（`chapters/appendix-b-glossary.md`）

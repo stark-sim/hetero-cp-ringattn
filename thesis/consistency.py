@@ -1,6 +1,6 @@
-"""Thesis consistency checker (011-thesis-repro / FR-1104).
+"""Thesis consistency checker (011-thesis-repro / FR-1104 / 012-thesis-finalize / FR-1203).
 
-``check_thesis(repo_root)`` verifies six fail-closed rules against the
+``check_thesis(repo_root)`` verifies seven fail-closed rules against the
 repository's ``docs/thesis/`` and ``reports/`` trees:
 
 1. every report path cited by ``docs/thesis/claims.md`` exists and is git-tracked;
@@ -12,7 +12,12 @@ repository's ``docs/thesis/`` and ``reports/`` trees:
 5. the chapter files in ``docs/thesis/chapters/`` match the chapter list in
    ``docs/thesis/outline.md`` (no missing, no extra, all non-empty);
 6. every ``reports/<id>/summary.md`` reference under ``docs/thesis/`` resolves
-   (literal ``reports/<id>/summary.md`` placeholder mentions are ignored).
+   (literal ``reports/<id>/summary.md`` placeholder mentions are ignored);
+7. ``docs/thesis/references.md`` defines a contiguous unique ``[n]`` list,
+   every ``[n]`` citation in chapters/outline is defined (and vice versa), no
+   「待补引用」 placeholder remains, figure links resolve to non-empty SVGs
+   backed by ``docs/thesis/figures/data/*.json`` (no orphans), and
+   ``thesis.figures.check_figures`` passes (verbatim + byte-identical re-render).
 
 Pure Python 3.9 stdlib. Git is invoked via ``subprocess``; a missing or broken
 git binary is a failure (fail-closed), never a silent pass.
@@ -20,6 +25,7 @@ git binary is a failure (fail-closed), never a silent pass.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -40,6 +46,14 @@ REPORT_REF_RE = re.compile(r"reports/[A-Za-z0-9][A-Za-z0-9._-]*/summary\.md")
 REPORT_PATH_RE = re.compile(r"^reports/[A-Za-z0-9][A-Za-z0-9._-]*/summary\.md$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 CHAPTER_REF_RE = re.compile(r"chapters/([a-z0-9][a-z0-9._-]*\.md)")
+REFERENCES_REL = "docs/thesis/references.md"
+FIGURES_REL = "docs/thesis/figures"
+REFERENCES_ENTRY_RE = re.compile(r"^- \[(\d+)\]", re.M)
+CITATION_RE = re.compile(r"\[(\d+)\](?!\()")
+FIGURE_LINK_RE = re.compile(r"figures/([A-Za-z0-9._-]+\.svg)")
+FENCE_RE = re.compile(r"^\s*```")
+INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+PLACEHOLDER = "待补引用"
 
 RULES: Tuple[Tuple[str, str], ...] = (
     ("reports-tracked", "claims 引用的报告存在且 git tracked"),
@@ -48,6 +62,7 @@ RULES: Tuple[Tuple[str, str], ...] = (
     ("acceptance-mapping", "000 spec §5 五条验收项 5/5 且每条至少一个 claim"),
     ("chapters-match-outline", "docs/thesis/chapters/ 与 outline 章节清单一致且非空"),
     ("report-links", "docs/thesis/ 下 reports/<id>/summary.md 引用不断链"),
+    ("citations-and-figures", "引用编号与文献表一一对应、章节图链接与 figure 清单一致"),
 )
 
 
@@ -285,10 +300,124 @@ def _check_links(root: Path, check: Dict[str, Any]) -> None:
     check["details"] = {"distinct_refs": len(refs)}
 
 
+def _strip_code(text: str) -> str:
+    """Drop fenced code blocks and inline code spans before citation scans."""
+    kept = []
+    in_fence = False
+    for line in text.splitlines():
+        if FENCE_RE.match(line):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            kept.append(line)
+    return INLINE_CODE_RE.sub("", "\n".join(kept))
+
+
+def _check_citations_and_figures(root: Path, check: Dict[str, Any]) -> None:
+    from thesis.figures import check_figures
+
+    references_path = root / REFERENCES_REL
+    numbers = []
+    if not references_path.is_file():
+        _fail(check, f"missing {REFERENCES_REL}")
+    else:
+        ref_text = references_path.read_text(encoding="utf-8")
+        defined = [int(n) for n in REFERENCES_ENTRY_RE.findall(ref_text)]
+        seen = set()
+        dupes = set()
+        for n in defined:
+            if n in seen:
+                dupes.add(n)
+            seen.add(n)
+        if dupes:
+            _fail(check, f"duplicate reference numbers in references.md: {sorted(dupes)}")
+        numbers = sorted(seen)
+        if not numbers:
+            _fail(check, "references.md defines no numbered entries")
+        elif numbers != list(range(1, len(numbers) + 1)):
+            _fail(check, f"references.md numbering is not contiguous from 1: {numbers}")
+
+    doc_paths = []
+    outline_path = root / OUTLINE_REL
+    if not outline_path.is_file():
+        _fail(check, f"missing {OUTLINE_REL}")
+    else:
+        doc_paths.append(outline_path)
+    chapters_dir = root / CHAPTERS_REL
+    if not chapters_dir.is_dir():
+        _fail(check, f"missing directory {CHAPTERS_REL}")
+    else:
+        doc_paths.extend(
+            sorted(
+                p for p in chapters_dir.iterdir() if p.is_file() and p.suffix == ".md"
+            )
+        )
+
+    cited = set()
+    linked = set()
+    for path in doc_paths:
+        rel = path.relative_to(root).as_posix()
+        raw = path.read_text(encoding="utf-8")
+        if PLACEHOLDER in raw:
+            _fail(check, f"{rel}: leftover placeholder 「{PLACEHOLDER}」")
+        text = _strip_code(raw)
+        cited.update(int(n) for n in CITATION_RE.findall(text))
+        linked.update(FIGURE_LINK_RE.findall(text))
+
+    defined_set = set(numbers)
+    for n in sorted(cited - defined_set):
+        _fail(check, f"citation [{n}] has no entry in references.md")
+    for n in sorted(defined_set - cited):
+        _fail(check, f"reference [{n}] is never cited in chapters/outline")
+
+    figures_dir = root / FIGURES_REL
+    for name in sorted(linked):
+        svg = figures_dir / name
+        if not svg.is_file():
+            _fail(check, f"figure link target missing: {FIGURES_REL}/{name}")
+        elif svg.stat().st_size == 0:
+            _fail(check, f"figure link target is empty: {FIGURES_REL}/{name}")
+
+    data_dir = figures_dir / "data"
+    data_stems = []
+    if not data_dir.is_dir():
+        _fail(check, f"missing {FIGURES_REL}/data")
+    else:
+        for path in sorted(data_dir.glob("*.json")):
+            stem = path.stem
+            data_stems.append(stem)
+            try:
+                spec = json.loads(path.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                _fail(check, f"figures data JSON unreadable: {path.name}: {exc}")
+                continue
+            if not isinstance(spec, dict) or spec.get("id") != stem:
+                shown = spec.get("id") if isinstance(spec, dict) else None
+                _fail(
+                    check,
+                    f"figures data id does not match file stem: {path.name} (id={shown!r})",
+                )
+    for svg in sorted(figures_dir.glob("*.svg")):
+        if svg.stem not in data_stems:
+            _fail(check, f"orphan figure SVG (no data JSON): {FIGURES_REL}/{svg.name}")
+
+    fig_result = check_figures(root)
+    if not fig_result.get("ok"):
+        for err in fig_result.get("errors", []):
+            _fail(check, f"figures: {err}")
+
+    check["details"] = {
+        "references": len(numbers),
+        "cited": sorted(cited),
+        "figures_linked": sorted(linked),
+        "figures_data": sorted(data_stems),
+    }
+
+
 def check_thesis(repo_root: Any) -> Dict[str, Any]:
-    """Run the six fail-closed consistency rules and return a JSON-able report."""
+    """Run the seven fail-closed consistency rules and return a JSON-able report."""
     root = Path(repo_root).resolve()
-    checks = [_new_check(i) for i in range(1, 7)]
+    checks = [_new_check(i) for i in range(1, 8)]
     warnings: List[str] = []
 
     claims_path = root / CLAIMS_REL
@@ -310,6 +439,7 @@ def check_thesis(repo_root: Any) -> Dict[str, Any]:
     _check_acceptance(claims, mapping, checks[3])
     _check_chapters(root, checks[4])
     _check_links(root, checks[5])
+    _check_citations_and_figures(root, checks[6])
 
     mapped_ids = {cid for row in mapping for cid in row["claim_ids"]}
     for claim in claims:

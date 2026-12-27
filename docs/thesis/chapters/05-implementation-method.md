@@ -11,7 +11,7 @@
 | 指标与驱动工具 | `experiments/bench/`（`trace_gen.py`、`schema.py`、`metrics.py`、`report.py`、`runtime.py`、`driver.py`、`capacity.py`、`overhead.py`、`wire.py`、`compare.py`、`synth.py`、`cli.py`） | 纯 Python 3.9 stdlib | trace 生成、事件校验、指标聚合、报告渲染、HTTP 驱动、E2/E3/E4 口径计算 |
 | 离散事件仿真器 | `sim/`（`calibrate.py`、`engine.py`、`model.py`、`policy.py`、`sweep.py`、`validate.py`、`report.py`、`config.py`、`cli.py`） | 纯 Python 3.9 stdlib（`heapq`） | E7 校准、2 节点验证、五维 sweep、报告生成 |
 | RL 调度原型 | `rl/`（`audit.py`、`rollout.py`、`rollout_mlx.py`、`learner.py`、`lora_torch.py`、`scheduler.py`、`events.py`、`remote.py`、`colocated_worker.py`、`e6.py`、`report.py`、`cli.py`） | 纯 Python 3.9 stdlib + 手写 torch LoRA（远端）+ ssh | E6 的版本 / 租约 / staleness 过滤、事件流 `rl-event-v0`、三臂编排与报告 |
-| 论文一致性与复现包 | `thesis/`（`consistency.py`、`manifest.py`、`cli.py`；FR-1104 / FR-1105） | 纯 Python 3.9 stdlib | `python3 -m thesis.cli check` 六条 fail-closed 规则；`reports/repro_manifest.json` + `reports/REPRO_MANIFEST.md` 的 9 报告 SHA-256 清单 |
+| 论文一致性与复现包 | `thesis/`（`consistency.py`、`manifest.py`、`figures.py`、`cli.py`；FR-1104 / FR-1105 / FR-1202 / FR-1203） | 纯 Python 3.9 stdlib | `python3 -m thesis.cli check` 七条 fail-closed 规则；`reports/repro_manifest.json` + `reports/REPRO_MANIFEST.md` 的 9 报告 SHA-256 清单 |
 | 实验脚本 | `scripts/run_cross_node_2domain_smoke.sh`、`scripts/run_scheduler_v1_smoke.sh`、`scripts/run_cp1_smoke.sh`、`scripts/run_e2_dispatch_compare.sh`、`scripts/run_e3_capacity_scan.sh`、`scripts/run_e4_overhead_analysis.sh`、`scripts/run_e5_homogeneous_baseline.sh`、`scripts/run_e6_rl_scheduling.sh`、`scripts/run_e7_simulator.sh`、`scripts/reproduce_thesis.sh` | bash 3.2 兼容（`set -euo pipefail`） | 每个实验一条命令；`PHASE=...` 分子阶段，`SKIP_*=1` 复用既有 raw |
 
 **实验阶段的零 Rust 改动。** 005–010 各报告均记录「零 Rust 改动」：例如 005 用 `git diff 3f2b5cd..a456d6b -- rust/` 为空佐证 release 二进制沿用 004 构建（004 新增的 `model_level_adaptive_dispatch_short_cp1_long_ring_oversize_reject` 位于 `cfg(test)`，不进 release 二进制，`cargo test --lib` 261 passed 基线不变）。006（commit `16505edb`）、007（commit `9bc0387`）、008（基线 `fd9cd8c`）、009（基线 `797a108`）、010（基线 `0ed7fd8c`）的报告同样标注 `rust/` 未修改——实验阶段只新增 Python 口径工具、脚本、文档与报告，不改变已交付的 HCP 数据面与控制面行为。这是「同一个被测对象贯穿 E1–E7」的前提；论文的复现包（011）延续这一约束。
@@ -76,7 +76,7 @@ E2 的 `bench-event-v1` 由 coordinator trace 推导（`experiments/bench/runtim
 
 每个实验脚本支持分阶段与整链：E2 `PHASE=all bash scripts/run_e2_dispatch_compare.sh`；E3 `PHASE=model|probe|analyze|all`；E4 `SKIP_RING=1 PHASE=analyze`（复用 005 raw）；E5 `PHASE=audit|smoke|single|homog|analyze|all`；E6 `PHASE=audit|e6|analyze|all`；E7 `PHASE=calibrate|validate|sweep|analyze|all`（只读本地 raw，不触网）。全论文级复现入口为 `bash scripts/reproduce_thesis.sh`（FR-1106）：
 
-- `MODE=verify`（默认，离线、不改 tracked）：`thesis.cli manifest --check` → `thesis.cli check` → `py_compile` thesis/bench/sim/rl → `unittest`（bench、sim、rl、thesis）→ 关键脚本 `bash -n`；
+- `MODE=verify`（默认，离线、不改 tracked）：`thesis.cli manifest --check` → `thesis.cli check` → `thesis.cli figures --check` → `py_compile` thesis/bench/sim/rl → `unittest`（bench、sim、rl、thesis）→ 关键脚本 `bash -n`；
 - `MODE=experiments`：E7 通过 `REPORTS_ROOT=<tmp>/repro_reports PHASE=all bash scripts/run_e7_simulator.sh` 离线重跑（前置：本地 gitignored `reports/005-e2-dispatch-comparison/raw` 存在，否则记 `blocked:no_local_raw`）；E2–E6 只有 `RUN_REMOTE=1` 才触发真机，否则记 `blocked:<reason>`；结果写 `repro_run.json`（schema 含 `git_head`、`python`、`uname`、`started_at`、`finished_at`、`results[{id,status,reason,command,exit_code,duration_ms}]`）；`blocked` 不伪装成通过，全部跑完 exit 0。细节见第 6.8 节与附录 A。
 
 ## 5.4 硬件与拓扑
