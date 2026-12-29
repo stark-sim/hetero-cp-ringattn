@@ -53,3 +53,4 @@ docs/specs/<NNN>-<feature>/
 | 018 | resident-rl | active（本机质量信号与预注册三臂完成；动态/恢复见 019） | 007 |
 | 019 | dynamic-rl | completed（本机动态/独立 PID 恢复；跨机恢复与质量/性能优势未验证） | 018 |
 | 020 | shared-pool | completed（单 Mac 正常独立 online+本机 RL 限定范围；跨机/ring/非空 moment 恢复未验证） | 016, 019 |
+| 021 | sim-calibration | active（设计立项：三级划分/四轴/外推协议；正式盲测待冻结门） | 013, 015 |
