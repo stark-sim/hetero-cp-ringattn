@@ -49,6 +49,17 @@
 
 例：`policy-holdout-r1-joint-opportunity-frozen-lam0` 的 `interactive-0` 选择 MPS，绝对预测 start/first/finish = 0 / 65.66 / 214.14 ms，实际 = 0.68 / 80.56 / 246.55 ms；预测 service=214.14 ms，实际=245.87 ms。Raw 同时保留未选 CPU 候选、`score_ms=214.13983`、`externality_ms=172.207904` 与 λ=0，因此可直接复核“外部性存在但被冻结权重置零”。
 
+### 误差方向口径（A0 对齐，2026-12-30）
+
+METRICS §15.8 规定预测 signed error 为 `predicted − actual`。A 的 `joint-policy-online-audit` 与本报告一律采用该方向；执行器 `experiments/bench/resident.py` 写入 raw 的 `prediction_error_ms` 字段此前为 `actual − predicted`，方向相反，由 B 修正。对同一批新留出 70 条已完成请求逐条复算（`raw/policy_online_v1.json` 的 `predicted_service_ms − service_ms`）：
+
+| 口径 | 符号 | service 偏差均值 (ms) | service MAE (ms) |
+|---|---|---:|---:|
+| 审计 `predicted − actual`（本文，§15.8） | + | **−25.3846** | 26.9252 |
+| 旧 raw `prediction_error_ms` `actual − predicted` | 反 | +25.3846 | 26.9252 |
+
+两口径绝对值与 MAE 完全一致，仅符号相反；`predicted_service_ms` 与绝对 `predicted.service_ms` 零偏差。负值表示引擎**低估**了实际服务时间。首 token 口径同理为 `predicted − actual`，均值 −14.3462 ms、MAE 15.2495 ms。`joint-policy-online-audit` 复跑（`raw/policy_online_audit_v2.json`）的 prediction 块与既有 `policy_online_audit_v1.json` 逐字段一致。服务时间、首 token 时刻、从到达起算的 TTFT 三者分开报告，预测均发生于准入前决策点。旧 raw 的 `prediction_error_ms` 按此说明换算，不重跑真机。
+
 ## 边界
 
 本轮证明 StandalonePolicy 的 decision→execution→outcome→release 闭环及新独立轨迹上的实测结果，不证明 opportunity 的收益。CPU/MPS 共享物理内存，样本量小；跨机、协作执行、故障恢复的新臂复测均未做。旧 `online_v1/v2` 与其结论保持不变。

@@ -624,7 +624,7 @@ E2 根据 005 原始保留字节和 coordinator 请求号映射 Mac/laptop，模
 
 真机参数协议：只使用独立服务画像和 calibration 轨迹，在预先声明的 λ 网格上以交互达标数、批任务最长等待、设备秒、较小 λ 的顺序选择；risk μ 与饥饿上限同时冻结。已看过原 holdout 后不得再把它作为调参后的盲验。冻结后构造不同的 `policy-holdout`，先跑 calibration 验证调用链，再运行冻结配置；不得根据新留出结果回改。原始 `run_id/policy/task_id/decision_id` 串联事件，A 从任务 SLO、逐请求事件和资源终态独立复算，不直接采用执行器汇总。
 
-真机合格吞吐只计有 TTFT 目标且在统一观察窗口内达标的交互请求，无时限请求单列。设备秒为已完成请求实际服务时间之和；决策耗时为逐请求 `decision_ms` 之和。count 与 opportunity 只有决策序列不同才可把结果差异归因于机制；λ=0 时 externality 数值不生效，即使耗时或测量波动不同也不得宣称机制收益。预测 signed error 为 predicted−actual，service 与 TTFT 分开报告 bias/MAE/n；仿真自洽残差不计入真机误差。
+真机合格吞吐只计有 TTFT 目标且在统一观察窗口内达标的交互请求，无时限请求单列。设备秒为已完成请求实际服务时间之和；决策耗时为逐请求 `decision_ms` 之和。count 与 opportunity 只有决策序列不同才可把结果差异归因于机制；λ=0 时 externality 数值不生效，即使耗时或测量波动不同也不得宣称机制收益。预测 signed error 为 predicted−actual，service 与 TTFT 分开报告 bias/MAE/n；仿真自洽残差不计入真机误差。旧 `policy_online_v1.json` 的逐字段 `prediction_error_ms` 方向为 actual−predicted（待 B0 修正），换算到本口径取反号即可，MAE 不变；新留出 70 条 service 在该方向下为 −25.385 ms、首 token 为 −14.346 ms，负值表示引擎低估。
 
 ## 16. 016 跨机、KV wire 与 ring 口径
 

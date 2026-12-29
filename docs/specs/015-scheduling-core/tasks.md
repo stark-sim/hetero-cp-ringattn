@@ -44,3 +44,7 @@
 - B 真机 calibration→独立 policy-holdout，5 臂×2 次×2 轨迹共 20 runs；A `joint-policy-online-audit` 独立复算 `recomputed-pass`，0 errors。
 - A+B 组合定向检查：128 项 OK；B 最终 resident/policy-api 检查：12 项 OK。
 - 跨机与真实协作仍未关闭。C 交付后已完成三线集成验收：A/B/C 组合 143 项 OK，RL 三档 `--check` 均通过；C 的 2/3、seed 17 pipeline GPU hang 与首个无效目录保留，详见 reports/015-policy/summary.md 最终三线节和 018 spec。
+
+## 2026-12-30 第四轮（交接 P0 修复）
+
+- [x] **A0 预测误差方向对齐**：审计口径 `predicted − actual`（§15.8）与旧 raw `prediction_error_ms`（`actual − predicted`）逐条对账。新留出 70 条：service bias −25.3846 ms、MAE 26.9252；first-token bias −14.3462 ms、MAE 15.2495；两口径绝对值一致仅反号。`joint-policy-online-audit` 复跑（`raw/policy_online_audit_v2.json`）prediction 块与 v1 逐字段一致，`recomputed-pass`。执行器写侧方向留待 B0；报告与 METRICS 已固化换算说明。
