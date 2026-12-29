@@ -118,6 +118,8 @@ def generate(
     queue_ms: float = 0.0,
     slots_available: Optional[Dict[str, int]] = None,
     pending_tasks: Optional[Dict[str, int]] = None,
+    pending_work: Optional[Sequence[Dict[str, Any]]] = None,
+    externality_mode: str = "count",
     lam: float = 0.0,
     mu: float = 0.0,
     allow_projected: bool = False,
@@ -148,6 +150,8 @@ def generate(
         "queue_ms": queue_ms,
         "slots_available": slots_available,
         "pending_tasks": pending_tasks,
+        "pending_work": pending_work,
+        "externality_mode": externality_mode,
         "lam": lam,
         "mu": mu,
         "allow_projected": allow_projected,
@@ -155,12 +159,14 @@ def generate(
     out: List[Dict[str, Any]] = []
 
     for device_id in supported:
+        if "standalone" not in task["allowed_actions"]:
+            continue
         shape = _shape(task, "standalone", [device_id])
         est = _estimate(task, shape, pool, now_ms, **shared)
         plan = _pack(task, est, action="standalone", devices=[device_id])
         out.append({"plan": plan, "estimate": est, "feasible": est["feasible"]})
 
-    if allow_intra and ring is not None and len(supported) >= 2:
+    if allow_intra and "intra_task" in task["allowed_actions"] and ring is not None and len(supported) >= 2:
         budgets = {
             d: pool.kv_budget_mib(d, mk)["value_mib"] for d in supported
         }
@@ -196,7 +202,7 @@ def generate(
             )
             out.append({"plan": plan, "estimate": est, "feasible": est["feasible"]})
 
-    if allow_defer and defer_ready_ms is not None:
+    if allow_defer and "defer" in task["allowed_actions"] and defer_ready_ms is not None:
         shape = _shape(task, "defer", [], ready_ms=int(defer_ready_ms))
         est = _estimate(task, shape, pool, now_ms, queue_ms=queue_ms)
         plan = _pack(task, est, action="defer", devices=[],
@@ -259,23 +265,8 @@ def _group_fits(chunk_map, output: int, bpt: float, budgets_mib: Dict[str, float
     return True
 
 
-def static_feasible(
-    task: Dict[str, Any],
-    pool: DevicePool,
-    model_key: str,
-    *,
-    devices: Optional[Sequence[str]] = None,
-) -> bool:
-    """E7-style arrival check: does the full demand fit any single budget?"""
-    load = cost._token_load(task, model_key)
-    demand = load["prompt"] + load["output"]
-    for device_id in pool.device_ids():
-        if devices is not None and device_id not in devices:
-            continue
-        if not pool.supports(device_id, model_key):
-            continue
-        bpt = pool.model_info(device_id, model_key)["bytes_per_token_all_layers"]
-        budget = pool.kv_budget_mib(device_id, model_key)["value_mib"]
-        if demand * bpt <= budget * _BYTES_PER_MIB:
-            return True
-    return False
+def idle_options(task, pool, model_key, **kwargs):
+    """Device sets that could serve this task after all active jobs release."""
+    return [set(c["plan"]["devices"]) for c in generate(
+        task, pool.idle_view(), 0, model_key=model_key, **kwargs
+    ) if c["feasible"] and c["plan"]["action"] in ("standalone", "intra_task")]

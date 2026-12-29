@@ -30,3 +30,17 @@
 | S15-4（FR-1504） | `62b7e44` / `45f5310` | `test_joint_engine` 25 项：分歧闸（两变体决策序列可复现地不同）、逐请求决策日志完整、defer/饥饿/版本租约机制 | OK；反转到达实验可跑通 |
 | S15-5（FR-1505） | `cc9ec4a` / `0285186` | `joint-sweep`（闸 6/6 PASS、3 排名反转）；`joint-replay` / `joint-replay-e2`（三类误差成表）；`joint-report`；`manifest --check`（10 reports PASS）；`test_joint_replay` 15 项 | OK；λ 负收益与 V3 blocked(scope) 如实保留；METRICS §15 固化口径 |
 | S15-Z | 本 commit / 见 graph | README/spec 015 closed、本汇总表、子图 + 根图 evidence；全量回归 sim 328 / bench 189 / thesis 57 / rl 99 OK；`git diff -- rust/` 空 | 015 第一轮 closed；第二轮（λ 语义修正、V3 decision→executor 闭环）与 021 合并立项 |
+
+## 2026-12-29 第二轮
+
+- [x] A 准入反例、同口径基线、留出回放与报告重跑。见 reports/015-round2/summary.md，sim 332 项通过。
+- [x] B 常驻派发、计时、回收与重用。单 Mac CPU + MPS，各 6 请求 × 三策略，故障释放另用测试验证。
+- [ ] B 扩展至跨机与真实协同路径。
+- [x] C 稀缺资源、预测不确定性与算法对照。A+B 完成软/硬稀缺反例、同规则 count/opportunity/risk 消融、StandalonePolicy 真机接入与冻结参数新留出；20 runs 独立复算通过，λ=0 时机制无增量且机会成本开销更高，负结果保留。见 reports/015-policy/、reports/015-online/raw/policy_online_v1.json 与 METRICS §15.8。
+
+## 2026-12-29 第三轮验证
+
+- `joint-policy-freeze`：calibration-only 选择 opportunity λ=0、μ=0.5；原 holdout 不再作为调参后盲验。
+- B 真机 calibration→独立 policy-holdout，5 臂×2 次×2 轨迹共 20 runs；A `joint-policy-online-audit` 独立复算 `recomputed-pass`，0 errors。
+- A+B 组合定向检查：128 项 OK；B 最终 resident/policy-api 检查：12 项 OK。
+- 跨机与真实协作仍未关闭。C 交付后已完成三线集成验收：A/B/C 组合 143 项 OK，RL 三档 `--check` 均通过；C 的 2/3、seed 17 pipeline GPU hang 与首个无效目录保留，详见 reports/015-policy/summary.md 最终三线节和 018 spec。

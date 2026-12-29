@@ -247,7 +247,7 @@ def _cmd_run(args: argparse.Namespace, command: str) -> int:
 
 
 def _joint_out_default(repo_root: str, filename: str) -> str:
-    return os.path.join(repo_root, "reports/015-scheduling-core/raw", filename)
+    return os.path.join(repo_root, "reports/015-round2/raw", filename)
 
 
 def _cmd_joint_run(args: argparse.Namespace, command: str) -> int:
@@ -326,6 +326,106 @@ def _cmd_joint_run(args: argparse.Namespace, command: str) -> int:
     return 0
 
 
+def _cmd_joint_policy_online_audit(args: argparse.Namespace, command: str) -> int:
+    from sim.joint.policy_online_analysis import audit
+    try:
+        with open(args.online_raw, "r", encoding="utf-8") as fh:
+            real = json.load(fh)
+        with open(args.original_raw, "r", encoding="utf-8") as fh:
+            original = json.load(fh)
+        with open(args.freeze, "r", encoding="utf-8") as fh:
+            freeze = json.load(fh)
+        result = audit(real, freeze, original)
+    except Exception as exc:
+        print("joint-policy-online-audit: error: %s" % exc, file=sys.stderr)
+        return 2
+    result["command"] = command
+    result["source_online_raw"] = args.online_raw
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    with open(args.out, "w", encoding="utf-8") as fh:
+        json.dump(result, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        fh.write("\n")
+    print(
+        "joint-policy-online-audit: verdict=%s runs=%d errors=%d"
+        % (result["verdict"], len(result["runs"]), len(result["validation_errors"]))
+    )
+    print("wrote %s" % args.out)
+    return 0 if result["verdict"] == "recomputed-pass" else 1
+
+
+def _cmd_joint_policy_freeze(args: argparse.Namespace, command: str) -> int:
+    from sim.joint import online_calibration
+    try:
+        with open(args.online_raw, "r", encoding="utf-8") as fh:
+            online = json.load(fh)
+        calibration = online_calibration.calibration_input(online)
+        frozen = online_calibration.select(calibration)
+    except Exception as exc:
+        print("joint-policy-freeze: error: %s" % exc, file=sys.stderr)
+        return 2
+    calibration["command"] = command
+    frozen["command"] = command
+    frozen["source_online_raw"] = args.online_raw
+    frozen["frozen_at_utc"] = _utc_now()
+    for path, record in ((args.out_calibration, calibration), (args.out, frozen)):
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(record, fh, ensure_ascii=False, indent=2, sort_keys=True)
+            fh.write("\n")
+    print(
+        "joint-policy-freeze: mode=%s lam=%g mu=%g calibration_slo=%d/%d"
+        % (
+            frozen["frozen_for_real_execution"]["externality_mode"],
+            frozen["frozen_for_real_execution"]["lam"],
+            frozen["frozen_for_real_execution"]["mu"],
+            frozen["selected"]["interactive_slo_met"],
+            frozen["selected"]["interactive_slo_total"],
+        )
+    )
+    print("wrote %s" % args.out_calibration)
+    print("wrote %s" % args.out)
+    return 0
+
+
+def _cmd_joint_policy_eval(args: argparse.Namespace, command: str) -> int:
+    repo_root = os.path.abspath(args.repo_root or _repo_root_default())
+    from sim.joint import policy_eval
+    try:
+        record = policy_eval.evaluate(online_path=args.online_raw)
+    except Exception as exc:
+        print("joint-policy-eval: error: %s" % exc, file=sys.stderr)
+        return 2
+    out_path = args.out or os.path.join(
+        repo_root, "reports/015-policy/raw/policy_eval_v1.json"
+    )
+    summary_path = args.summary or os.path.join(
+        repo_root, "reports/015-policy/summary.md"
+    )
+    for path in (out_path, summary_path):
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    wrapped = {
+        "meta": {
+            "generated_at": _utc_now(),
+            "commit": _git_commit(repo_root),
+            "command": command,
+        },
+        "record": record,
+    }
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(wrapped, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        fh.write("\n")
+    with open(summary_path, "w", encoding="utf-8") as fh:
+        fh.write(policy_eval.render_summary(record))
+    print(
+        "joint-policy-eval: traces=%d arms=%d online=%s"
+        % (len(record["metrics"]), len(record["metrics"]["competition"]),
+           "audited" if record.get("online") else "missing")
+    )
+    print("wrote %s" % out_path)
+    print("wrote %s" % summary_path)
+    return 0
+
+
 def _cmd_joint_offline(args: argparse.Namespace, command: str) -> int:
     repo_root = os.path.abspath(args.repo_root or _repo_root_default())
     from sim.joint import offline, scenarios
@@ -397,6 +497,7 @@ def _cmd_joint_sweep(args: argparse.Namespace, command: str) -> int:
                 "command": command,
             },
             "sweep": sweep.sweep(),
+            "flexible": sweep.sweep(scenario_name="scn-flexible-02", batch_counts=(1, 2)),
         }
     except Exception as exc:
         print("joint-sweep: error: %s" % exc, file=sys.stderr)
@@ -423,7 +524,7 @@ def _cmd_joint_sweep(args: argparse.Namespace, command: str) -> int:
             "meta": {
                 "generated_at": _utc_now(),
                 "commit": _git_commit(repo_root),
-                "command": "python3 -m sim.cli joint-sweep --ablations",
+                "command": command,
             },
             "ablations": sweep.ablations(),
         }
@@ -920,17 +1021,46 @@ def build_parser() -> argparse.ArgumentParser:
     )
     jr.add_argument("--slots-per-worker", type=int, default=1)
     jr.add_argument("--max-group", type=int, default=3)
-    jr.add_argument("--lam", type=float, default=0.0)
-    jr.add_argument("--mu", type=float, default=0.0)
+    jr.add_argument("--lam", type=float, default=1.0)
+    jr.add_argument("--mu", type=float, default=0.5)
     jr.add_argument("--starvation-cap-ms", type=int, default=60000)
     jr.add_argument("--defer-horizon-ms", type=int, default=250)
     jr.add_argument("--periodic-replan-ms", type=int, default=None)
     jr.add_argument("--repo-root", default=None, help="repository root")
     jr.add_argument(
         "--out", default=None,
-        help="output JSON path (default: <repo>/reports/015-scheduling-core/raw/...)",
+        help="output JSON path (default: <repo>/reports/015-round2/raw/...)",
     )
     jr.set_defaults(func=_cmd_joint_run)
+
+    jpa = sub.add_parser(
+        "joint-policy-online-audit",
+        help="independently recompute OnlineB frozen policy calibration and new holdout",
+    )
+    jpa.add_argument("--online-raw", required=True)
+    jpa.add_argument("--original-raw", required=True)
+    jpa.add_argument("--freeze", required=True)
+    jpa.add_argument("--out", required=True)
+    jpa.set_defaults(func=_cmd_joint_policy_online_audit)
+
+    jpf = sub.add_parser(
+        "joint-policy-freeze",
+        help="select lambda using only OnlineB frozen profiles and calibration trace",
+    )
+    jpf.add_argument("--online-raw", required=True)
+    jpf.add_argument("--out-calibration", required=True)
+    jpf.add_argument("--out", required=True)
+    jpf.set_defaults(func=_cmd_joint_policy_freeze)
+
+    jpe = sub.add_parser(
+        "joint-policy-eval",
+        help="standalone scarcity counterexamples, one-factor ablations and optional OnlineB holdout audit",
+    )
+    jpe.add_argument("--repo-root", default=None, help="repository root")
+    jpe.add_argument("--online-raw", default=None, help="OnlineB online_v2.json to audit read-only")
+    jpe.add_argument("--out", default=None, help="output JSON path")
+    jpe.add_argument("--summary", default=None, help="output Markdown summary path")
+    jpe.set_defaults(func=_cmd_joint_policy_eval)
 
     jo = sub.add_parser(
         "joint-offline",
@@ -953,7 +1083,7 @@ def build_parser() -> argparse.ArgumentParser:
     jo.add_argument("--repo-root", default=None, help="repository root")
     jo.add_argument(
         "--out", default=None,
-        help="output JSON path (default: <repo>/reports/015-scheduling-core/raw/...)",
+        help="output JSON path (default: <repo>/reports/015-round2/raw/...)",
     )
     jo.set_defaults(func=_cmd_joint_offline)
 
@@ -997,7 +1127,7 @@ def build_parser() -> argparse.ArgumentParser:
     jrt = sub.add_parser(
         "joint-report",
         help=(
-            "render reports/015-scheduling-core/{summary.md,cmd.txt} from "
+            "render reports/015-round2/{summary.md,cmd.txt} from "
             "joint raw (missing raw renders skipped)"
         ),
     )

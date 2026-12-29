@@ -92,7 +92,8 @@ class SchedulingLossTests(unittest.TestCase):
         self.assertIsNotNone(entry["makespan_ms"])
         self.assertAlmostEqual(entry["regret_vs_best_policy"], 0.0)
         # ring-executed plans may legitimately beat the standalone abstraction
-        self.assertIsInstance(entry["loss_vs_offline"], float)
+        self.assertFalse(entry["offline_comparable"])
+        self.assertIsNone(entry["loss_vs_offline"])
 
 
 class ReplayE2Tests(unittest.TestCase):
@@ -137,6 +138,9 @@ class ReplayE2Tests(unittest.TestCase):
             self.assertEqual(entry["n_samples"], 5)
             self.assertEqual(entry["cost_model_feasibility_replay"], "profile_pending")
             self.assertEqual(len(entry["requests"]), 5)
+            held = [r for r in entry["requests"] if r["split"] == "validation"]
+            self.assertEqual(len(held), 3)
+            self.assertEqual(entry["n_validation"], 3)
             for r in entry["requests"]:
                 self.assertAlmostEqual(
                     r["signed_err_ms"],
@@ -178,10 +182,30 @@ class SweepTests(unittest.TestCase):
 
     def test_best_policy_is_a_policy(self):
         cell = self.rec["cells"][0]
-        self.assertIn(cell["best_by_sum_finish"], cell["by_policy"])
+        totals = {p: m["sum_finish_ms"] for p, m in cell["by_policy"].items()}
+        self.assertEqual(cell["best_by_sum_finish"],
+                         sorted(p for p in totals if totals[p] == min(totals.values())))
+        self.assertGreater(len(cell["best_by_sum_finish"]), 1)
 
 
 class AblationTests(unittest.TestCase):
+    def test_reference_matches_main_and_strict_flips_only(self):
+        grid = sweep.sweep(batch_counts=(1, 2))
+        cells = {c["cell"]: c for c in grid["cells"]}
+        for name, arms in sweep.ablations()["cells"].items():
+            self.assertEqual(cells[name]["by_policy"]["l1-joint"], arms["l1-base"]["metrics"])
+        for flip in grid["ranking_flips"]:
+            a, b = flip["pair"]
+            def diff(key):
+                rows = cells[flip[key]]["by_policy"]
+                return rows[a]["sum_finish_ms"] - rows[b]["sum_finish_ms"]
+            self.assertLess(diff("from_cell") * diff("to_cell"), 0)
+
+    def test_flexible_fixture_has_two_standalone_options(self):
+        sc = scenarios.scenario("scn-flexible-02")
+        matrix = scenarios.service_matrix(sc["tasks"], sc["pool"], sc["model_key"])
+        self.assertEqual({d for d, value in matrix["B1"].items() if value}, {"node-a", "node-b"})
+
     def test_arms_and_effective_params(self):
         rec = sweep.ablations(variants=("reverse",), batch_count=1)
         self.assertEqual(rec["schema"], "hcp-joint-ablation-v0")
@@ -203,6 +227,8 @@ class ReportingTests(unittest.TestCase):
         self.assertIn("(skipped: raw/joint_sweep_v1.json missing", md)
         self.assertIn("(skipped: raw/joint_ablation_v1.json missing)", md)
         self.assertIn("## 结论", md)
+        self.assertNotIn("PASS", md)
+        self.assertNotIn("5/0", md)
 
     def test_sweep_section_has_offline_caveat(self):
         sc, run = _l1_run(batch_count=0)
@@ -218,7 +244,7 @@ class ReportingTests(unittest.TestCase):
                 "distinct_decision_sequences": 2, "policies": 1, "pass": True}},
             "cells": [{
                 "cell": "forward/batch0",
-                "best_by_sum_finish": scheduler.L1_POLICY_NAME,
+                "best_by_sum_finish": [scheduler.L1_POLICY_NAME],
                 "scheduling_loss": loss,
                 "by_policy": {scheduler.L1_POLICY_NAME: {
                     "sum_finish_ms": 1.0,
@@ -232,7 +258,7 @@ class ReportingTests(unittest.TestCase):
             {"commit": "x"},
         )
         self.assertIn("离线最优†", md)
-        self.assertIn("不是界被违反", md)
+        self.assertIn("单域独占", md)
         rows = [ln for ln in md.splitlines() if ln.startswith("| forward/batch0 | l1-joint ")]
         self.assertEqual(len(rows), 1)
         self.assertTrue(rows[0].endswith("| 1 | 5 |"), rows[0])

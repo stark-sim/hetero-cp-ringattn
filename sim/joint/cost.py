@@ -223,7 +223,7 @@ def _slots_check(pool: DevicePool, device_id: str, plan: Dict[str, Any],
     limit = slots_available.get(device_id)
     if limit is None:
         return
-    if pool.active_count(device_id) + int(plan["slots"]) > int(limit):
+    if int(plan["slots"]) > int(limit):
         raise _Pending("slots_exceeded:%s" % device_id)
 
 
@@ -280,6 +280,8 @@ def estimate(
     queue_ms: float = 0.0,
     slots_available: Optional[Dict[str, int]] = None,
     pending_tasks: Optional[Dict[str, int]] = None,
+    pending_work: Optional[Sequence[Dict[str, Any]]] = None,
+    externality_mode: str = "count",
     stage_ms: Optional[Dict[str, float]] = None,
     lam: float = 0.0,
     mu: float = 0.0,
@@ -349,9 +351,20 @@ def estimate(
             reasons.append(pending.reason)
 
     feasible = not reasons
+    if externality_mode not in ("none", "count", "opportunity"):
+        raise JointSchemaError("unknown externality_mode %r" % externality_mode)
     if feasible:
-        externality_ms = _externality(pool, plan, per_device, pending_tasks, params)
-        risk_ms = _risk(task, plan, pool, terms, params, ring, per_device)
+        if externality_mode == "opportunity":
+            externality_ms = _opportunity_cost(
+                per_device, pending_work, now_ms, params
+            )
+        elif externality_mode == "count":
+            externality_ms = _externality(
+                pool, plan, per_device, pending_tasks, params
+            )
+        else:
+            externality_ms = 0.0
+        risk_ms = _risk(task, plan, pool, terms, params, ring, per_device, now_ms)
         score_ms = (
             terms["finish_ms"] + lam * externality_ms + mu * risk_ms
         )
@@ -426,6 +439,11 @@ def _estimate_intra_task(task, plan, pool, now_ms, ring, model_key, terms,
     decode_step_max = 0.0
     peak_max = 0.0
     for device_id, chunk in sorted(zip(devices, chunks)):
+        geom = pool.model_info(device_id, load["model_key"])
+        if geom.get("max_position_embeddings") is not None and (
+            load["prompt"] + load["output"] > geom["max_position_embeddings"]
+        ):
+            raise _Pending("context_wall_exceeded:%s" % device_id)
         kv_tokens = int(chunk) + int(load["output"])
         peak = _memory_check(pool, device_id, load["model_key"], kv_tokens,
                              allow_projected, params)
@@ -564,6 +582,68 @@ def _handoff_bytes(stage_from, stage_to, task, load, pool, device_id, params):
 # --------------------------------------------------------------------------
 
 
+def _opportunity_cost(per_device, pending_work, now_ms, params) -> float:
+    """Added visible wait + lateness caused by occupying the selected devices.
+
+    ``pending_work`` contains only already-arrived entries and their candidates
+    at the same decision instant. Future arrivals are excluded by construction.
+    """
+    if not pending_work or not per_device:
+        return 0.0
+    busy = {
+        device: float(entry.get("busy_ms", 0.0))
+        for device, entry in per_device.items()
+    }
+    total = 0.0
+    for entry in pending_work:
+        executable = [
+            c for c in entry.get("candidates") or []
+            if c.get("feasible")
+            and c["plan"]["action"] in ("standalone", "intra_task", "fallback")
+        ]
+        if not executable:
+            continue
+        task = entry["task"]
+
+        def objective(c, delayed):
+            terms = c["estimate"]["terms"]
+            devices = set(c["plan"]["devices"])
+            delay = max((busy[d] for d in devices if d in busy), default=0.0) if delayed else 0.0
+            finish = float(terms["finish_ms"]) + delay
+            first_tokens = [
+                float(e["first_token_ms"]) + delay
+                for d, e in c["estimate"].get("per_device", {}).items()
+                if "first_token_ms" in e
+            ]
+            lateness = 0.0
+            slo = task.get("slo_ttft_ms")
+            if slo is not None and first_tokens:
+                ttft = now_ms - int(task["arrival_ms"]) + max(first_tokens)
+                lateness += max(0.0, ttft - float(slo))
+            deadline = task.get("deadline_ms")
+            if deadline is not None:
+                lateness += max(
+                    0.0, now_ms + finish - int(task["arrival_ms"]) - float(deadline)
+                )
+            return finish + lateness, finish, lateness
+
+        before = min((objective(c, False) for c in executable), key=lambda v: v[0])
+        after = min((objective(c, True) for c in executable), key=lambda v: v[0])
+        opportunity = after[0] - before[0]
+        if opportunity <= 0:
+            continue
+        task_id = entry["task_id"]
+        params["externality.opportunity.%s.added_wait_ms" % task_id] = _param(
+            round(after[1] - before[1], 6), "projected", "visible-task marginal wait"
+        )
+        params["externality.opportunity.%s.added_lateness_ms" % task_id] = _param(
+            round(after[2] - before[2], 6), "projected",
+            "visible-task marginal SLO/deadline lateness"
+        )
+        total += opportunity
+    return total
+
+
 def _externality(pool, plan, per_device, pending_tasks, params) -> float:
     """Shadow cost: one busy window imposed on each queued task per device."""
     if not pending_tasks:
@@ -582,7 +662,7 @@ def _externality(pool, plan, per_device, pending_tasks, params) -> float:
     return total
 
 
-def _risk(task, plan, pool, terms, params, ring, per_device) -> float:
+def _risk(task, plan, pool, terms, params, ring, per_device, now_ms) -> float:
     risk = 0.0
     if plan["action"] == "intra_task" and ring is not None:
         devices = plan["devices"]
@@ -603,14 +683,14 @@ def _risk(task, plan, pool, terms, params, ring, per_device) -> float:
     ]
     slo = task.get("slo_ttft_ms")
     if slo is not None and first_tokens:
-        over = max(first_tokens) - float(slo)
+        over = now_ms - task["arrival_ms"] + max(first_tokens) - float(slo)
         if over > 0:
             params["risk.slo_ttft_over_ms"] = _param(round(over, 6), "calibrated",
                                                      "predicted TTFT past SLO")
             risk += over
     deadline = task.get("deadline_ms")
     if deadline is not None:
-        over = terms["finish_ms"] - (int(task["arrival_ms"]) + int(deadline))
+        over = now_ms + terms["finish_ms"] - (int(task["arrival_ms"]) + int(deadline))
         if over > 0:
             params["risk.deadline_over_ms"] = _param(round(over, 6), "calibrated",
                                                      "predicted finish past deadline")

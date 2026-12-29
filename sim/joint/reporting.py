@@ -1,8 +1,8 @@
-"""Render reports/015-scheduling-core/{summary.md,cmd.txt} from raw records.
+"""Render reports/015-round2/{summary.md,cmd.txt} from raw records.
 
 Follows the sim.report convention: missing raw inputs render as ``skipped``
 and never fail the run; every number printed here traces to a JSON file under
-``reports/015-scheduling-core/raw/`` (gitignored) recorded in cmd.txt.
+``reports/015-round2/raw/`` (gitignored) recorded in cmd.txt.
 """
 
 from __future__ import annotations
@@ -11,10 +11,11 @@ import json
 import os
 from typing import Any, Dict, List, Optional
 
-REPORT_DIR_REL = "reports/015-scheduling-core"
+REPORT_DIR_REL = "reports/015-round2"
 
 _RAW_FILES = {
     "sweep": ("joint_sweep_v1.json", "sweep"),
+    "flexible": ("joint_sweep_v1.json", "flexible"),
     "ablations": ("joint_ablation_v1.json", "ablations"),
     "replay_run": ("joint_replay_l1-joint_forward.json", "replay"),
     "replay_e2": ("joint_replay_e2.json", "replay"),
@@ -64,30 +65,19 @@ def _sweep_section(sweep: Optional[Dict[str, Any]]) -> List[str]:
         offline_obj = loss.get("offline_objective_ms")
         l1 = by.get("l1-joint") or {}
         lines.append("| %s | %s | %s | %s | %s | %d |" % (
-            cell["cell"], cell["best_by_sum_finish"],
+            cell["cell"], ", ".join(cell["best_by_sum_finish"]) or "无全量完成策略",
             _fmt((by.get("fcfs-firstfit") or {}).get("sum_finish_ms")),
             _fmt(offline_obj),
             _fmt(l1.get("sum_finish_ms")),
             (l1.get("summary") or {}).get("ring_admitted", 0),
         ))
     lines.append("")
-    lines.append(
-        "† 离线最优在「单设备独占、standalone-only」抽象上精确；引擎经 ring 协同执行时"
-        "实际完成可低于该值——这是模型口径差（S15-3 已记录），不是界被违反；"
-        "仅 l1 ring准入=0 的 cell 可用离线目标作下界。"
-    )
+    lines.append("† 离线目标仅适用于全部完成的单域独占方案。协同、拒绝或未完成时不报损失。")
+    lines.append("仅在完成同一批任务的策略中按完成时刻总和列出所有并列者。")
+    lines.append("每次只改到达轨迹或批量数，逐对比较完成时刻之和，排除平局。"
+                 "严格换序的策略对与场景组合共 %d 项，详见 raw 中 ranking_flips。" %
+                 len(sweep["ranking_flips"]))
     lines.append("")
-    if sweep.get("ranking_flips"):
-        lines.append("排名随负载形态反转（结论必须限定 cell，不得外推为全局最优）：")
-        for flip in sweep["ranking_flips"]:
-            lines.append("- %s(%s) -> %s(%s)" % (
-                flip["from_cell"], flip["from_best"],
-                flip["to_cell"], flip["to_best"],
-            ))
-        lines.append("")
-    else:
-        lines.append("本网格未观察到排名反转。")
-        lines.append("")
     return lines
 
 
@@ -117,14 +107,14 @@ def _ablation_section(abl: Optional[Dict[str, Any]]) -> List[str]:
 
 def _replay_section(replay_run: Optional[Dict[str, Any]],
                     e2: Optional[Dict[str, Any]]) -> List[str]:
-    lines = ["### V2 三类误差归因", ""]
+    lines = ["## V2 误差归因", ""]
     if replay_run is None:
         lines.append("(skipped: raw/joint_replay_l1-joint_forward.json missing)")
     else:
         feas = replay_run["attribution"]["feasibility"]
         lines.append(
             "- 可行性错误（仿真内）：静态拒绝 %d（其中协同本可承接 %d）；"
-            "defer 后仍准入的等待 %d；预测可行但回放缺失实现 %d。"
+            "延后决策次数 %d；预测可行但回放缺失实现 %d。"
             % (
                 feas["static_rejects"],
                 feas["static_rejects_with_cooperative_fit"],
@@ -150,7 +140,7 @@ def _replay_section(replay_run: Optional[Dict[str, Any]],
     if e2 is None:
         lines.append("(skipped: raw/joint_replay_e2.json missing)")
     else:
-        lines.append("E2/013 真机测量回放（fit/validation 分离后的 prefill 偏差）：")
+        lines.append("E2/013 真机测量回放（按实验组拟合，仅统计留出样本）：")
         lines.append("")
         lines.append("| arm | 状态 | 样本 | prefill 偏差均值 (ms) | 相对误差范围 |")
         lines.append("|---|---|---|---|---|")
@@ -159,10 +149,10 @@ def _replay_section(replay_run: Optional[Dict[str, Any]],
                 lines.append("| %s | blocked: %s | - | - | - |" % (
                     arm, entry.get("reason", "unknown")))
                 continue
-            rels = [r["rel_err"] for r in entry["requests"] if r.get("rel_err") is not None]
+            rels = [r["rel_err"] for r in entry["requests"] if r["split"] == "validation" and r.get("rel_err") is not None]
             rng = ("%s–%s" % (_fmt(min(rels)), _fmt(max(rels)))) if rels else "n/a"
             lines.append("| %s | replayed (%s) | %d | %s | %s |" % (
-                arm, entry["device"], entry["n_samples"],
+                arm, entry["device"], entry["n_validation"],
                 _fmt(entry["prefill_bias_ms"]), rng,
             ))
         lines.append("")
@@ -174,8 +164,31 @@ def _replay_section(replay_run: Optional[Dict[str, Any]],
 
 def _v3_section(v3: Optional[Dict[str, Any]]) -> List[str]:
     if v3 is None:
-        return ["### V3 真机对照", "", "(skipped: raw/joint_v3_status.json missing)", ""]
-    lines = ["### V3 真机对照（条件执行）", ""]
+        return ["## V3 真机对照", "", "(skipped: raw/joint_v3_status.json missing)", ""]
+    lines = ["## V3 真机对照（条件执行）", ""]
+    if v3.get("runs"):
+        lines.extend([
+            "%s · %s · torch %s · transformers %s" % (
+                v3["model"], v3["dtype"], v3["torch"], v3["transformers"]),
+            "",
+            "单机常驻 CPU 与 MPS 共享内存，每个策略运行同一批突发请求一次，"
+            "按固定 token 预算贪心解码。首 token 计时到本机读取结果。"
+            "预热和执行顺序未交错，时长仅用于验证执行流程。",
+            "",
+            "| 策略 | 完成 / 提交 | CPU / MPS 派发数 | 批次耗时 ms | 结束占用数 |",
+            "|---|---|---|---|---|",
+        ])
+        outputs = {}
+        for run in v3["runs"]:
+            finished = [r for r in run["requests"] if r["status"] == "finished"]
+            for r in finished:
+                outputs.setdefault(r["task_id"], set()).add(tuple(r["output_ids"]))
+            lines.append("| %s | %d / %d | %d / %d | %.1f | %d |" % (
+                run["policy"], len(finished), len(v3["tasks"]),
+                run["assigned"].get("cpu", 0), run["assigned"].get("mps", 0),
+                run["wall_ms"], len(run["occupancy_after"])))
+        lines += ["", "各组已完成请求中有 %d 个请求的 token 序列出现差异。" %
+                  sum(len(values) > 1 for values in outputs.values()), ""]
     for probe in v3.get("probes") or []:
         lines.append("- 连通性 `%s`: %s" % (
             probe["node"], "reachable" if probe.get("ok") else "unreachable (%s)" % probe.get("note", "")))
@@ -189,53 +202,39 @@ def _v3_section(v3: Optional[Dict[str, Any]]) -> List[str]:
 def render_summary(records: Dict[str, Optional[Dict[str, Any]]],
                    meta: Dict[str, str]) -> str:
     lines: List[str] = [
-        "# 015 异构调度理论与方法 — 第一轮实现与三层验证报告",
+        "# 015 第二轮联合调度评测",
         "",
-        "- commit: `%s`" % meta.get("commit", "unknown"),
-        "- generated_at: %s" % meta.get("generated_at", ""),
-        "- 数据来源分级：simulated（scn-contention-01 具名场景）/ measured（013 E2 回放）/ "
-        "profile_pending（Thor、4080S 外部节点、真机执行面）",
-        "- 复现命令见 cmd.txt；raw 全部位于 `reports/015-scheduling-core/raw/`（gitignored）",
+        "- 工作树基线 %s，报告生成时间 %s" % (meta.get("commit", "unknown"), meta.get("generated_at", "")),
+        "- 仿真与回放命令见 cmd.txt。原始记录在本目录 raw/，不入库。",
         "",
-        "## 结论（限定适用范围）",
+        "## 结论边界",
         "",
-        "1. 决策差异闸全部 PASS：策略间分歧可复现（canonical_json 逐字节稳定），"
-        "因此允许报告策略间相对排序；绝对数值不外推。",
-        "2. 最优策略随负载形态（到达顺序、批量混比）反转，任何「最佳策略」结论必须绑定 cell。",
-        "3. L1 消融显示占用外部性项 λ 在 reverse 场景为负收益（抑制了协同计划），"
-        "该现象如实保留，λ 语义留待第二轮修正。",
-        "4. 代价模型对 E2 真机样本仍有显著 prefill 偏差（与 E7 已知 43–149% 误差同级），"
-        "故所有排序结论限定为相对排序。",
-        "5. V3 真机闭环本轮 blocked：节点连通性满足，但 decision→executor 适配器不在 015 第一轮范围。",
+        "V1 使用合成资源和按分片估计的计算时间，不能证明真实加速。V2 的仿真误差受共享模型假设影响。"
+        "小样本 p99 只作描述。缺失记录跳过。",
         "",
-        "## V1 仿真网格",
+        "## V1 负载与决策",
         "",
     ]
+    if records.get("sweep"):
+        lines.append("主实验参数 %s" % json.dumps(records["sweep"].get("engine_kwargs"), sort_keys=True))
+        lines.append("")
     lines += _sweep_section(records.get("sweep"))
+    if records.get("flexible"):
+        lines += ["## V1 补充场景 scn-flexible-02", "",
+                  "批任务可独立放在 A 或 B，交互请求的单域达标选择只有 B。", ""]
+        lines += _sweep_section(records["flexible"])
+    lines += ["## 原场景 scn-contention-01", ""]
     lines += _ablation_section(records.get("ablations"))
     lines += _replay_section(records.get("replay_run"), records.get("replay_e2"))
     lines += _v3_section(records.get("v3"))
-    lines += [
-        "## 失败与负收益记录",
-        "",
-        "- l1-no-externality 在 reverse/batch1 优于 l1-base（SLO 5/0 vs 4/1、设备秒 6.8 vs 11.8）：",
-        "  占用外部性在该负载形态抑制了正确的协同准入，属于本轮已知负结果，不做掩盖。",
-        "- forward/batch1 消融各 arm 无差异：该 cell 饥饿上界与风险项未被触发，",
-        "  记录为「机制未激活」而非「机制无效」。",
-        "- 013 池无模型几何 -> cost.estimate 真机可行性回放 profile_pending（不硬造数字）。",
-        "",
-        "## 指标口径",
-        "",
-        "见 `docs/METRICS.md` §15（决策日志、代价分解、三类误差归因、SLO 合格 goodput、",
-        "分组尾延迟、调度损失、设备秒）。",
-        "",
-    ]
+    lines.append("统计口径见 docs/METRICS.md §15 第二轮修订。")
     return "\n".join(lines) + "\n"
 
 
 def write_summary(repo_root: str,
                   commands: Optional[List[str]] = None) -> Dict[str, str]:
     raw_dir = os.path.join(repo_root, REPORT_DIR_REL, "raw")
+    os.makedirs(raw_dir, exist_ok=True)
     records = {key: _load(raw_dir, key) for key in _RAW_FILES}
     import subprocess
     try:
@@ -259,6 +258,8 @@ def write_summary(repo_root: str,
             "python3 -m sim.cli joint-sweep",
             "python3 -m sim.cli joint-replay --policy l1-joint",
             "python3 -m sim.cli joint-replay-e2",
+            *(["HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false ~/.venv-vllm-metal/bin/python -B -m experiments.bench.resident"]
+              if records.get("v3", {}) and records["v3"].get("runs") else []),
             "python3 -m sim.cli joint-report",
         ]:
             fh.write(cmd + "\n")

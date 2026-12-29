@@ -147,7 +147,7 @@ class PlanChoiceTests(unittest.TestCase):
             policies.choose_plan("fastest-first", entry)["plan"]["candidate_id"],
             "c-standalone-fast")
 
-    def test_min_cp_prefers_cooperative_when_shorter(self):
+    def test_min_cp_minimizes_devices_even_when_cooperation_is_shorter(self):
         pool = _pool()
         task = make_inference_task("t1", 0, "m", 1000, 11, load_class="batch")
         cands = generate(task, pool, 0, ring=RING, max_group=2)
@@ -155,6 +155,8 @@ class PlanChoiceTests(unittest.TestCase):
         entry["task"] = task
         entry["candidates"] = cands
         chosen = policies.choose_plan("min-cp", entry)
+        self.assertEqual(chosen["plan"]["action"], "standalone")
+        chosen = policies.choose_plan("cost-aware-eft", entry)
         self.assertEqual(chosen["plan"]["action"], "intra_task")
         self.assertEqual(chosen["plan"]["devices"], ["fast", "slow"])
         # standalone fastest stays the pick when cooperation cannot help
@@ -163,14 +165,14 @@ class PlanChoiceTests(unittest.TestCase):
         self.assertEqual(
             policies.choose_plan("min-cp", entry)["plan"]["devices"], ["fast"])
 
-    def test_cost_aware_eft_uses_score(self):
+    def test_cost_aware_eft_excludes_l1_penalties(self):
         entry = self._entry([
             _fake("fast", 1200, score=9000.0),
             _fake("slow", 2400, score=3000.0),
         ])
         self.assertEqual(
             policies.choose_plan("cost-aware-eft", entry)["plan"]["candidate_id"],
-            "c-standalone-slow")
+            "c-standalone-fast")
 
     def test_static_partition_groups(self):
         entry = self._entry([_fake("fast", 1200), _fake("slow", 2400)], seq=1)

@@ -24,6 +24,7 @@ feasibility judgement belongs to ``candidates``/``cost`` (FR-1502+).
 
 from __future__ import annotations
 
+from copy import copy
 import json
 import os
 from statistics import median
@@ -33,7 +34,7 @@ from experiments.bench.capacity import DEFAULT_RESERVE_MB
 from sim.joint import RESOURCE_VIEW_SCHEMA_VERSION
 from sim.joint.schema import JointSchemaError, canonical_json
 
-BACKENDS = ("cuda", "hip", "mps")
+BACKENDS = ("cuda", "hip", "mps", "cpu")
 
 _KB_PER_S_TO_BYTES_PER_S = 1000.0
 _MBIT_S_TO_BYTES_PER_S = 125_000.0  # 1 Mbit/s = 10^6 bit/s = 125_000 B/s
@@ -380,6 +381,8 @@ class DevicePool:
                     "source": "measured:013_ledger",
                 }
         rule = device["raw_capacity_rule"]
+        if rule == "configured_limit" and device["memory_free_mib"] is not None:
+            return {"value_mib": float(device["memory_free_mib"]), "source": "projected:configured_limit"}
         if rule == "mps_total_ram_over_2" and device["system_ram_mib"] is not None:
             return {
                 "value_mib": float(device["system_ram_mib"]) / 2.0,
@@ -526,7 +529,7 @@ class DevicePool:
                 "intercept_ms": profile["intercept_ms"],
                 "ms_per_token": profile["ms_per_token"],
                 "decode_ms_per_step": profile["decode_ms_per_step"],
-                "source": "e7-calibration",
+                "source": profile.get("source", "e7-calibration"),
             }
         self._revision += 1
 
@@ -537,6 +540,12 @@ class DevicePool:
     # ------------------------------------------------------------------
     # occupancy accounting
     # ------------------------------------------------------------------
+
+    def idle_view(self) -> "DevicePool":
+        """Read-only profile view for planning after all current jobs release."""
+        idle = copy(self)
+        idle._occupancy = {}
+        return idle
 
     def commit(self, task_id: str, alloc_mib: Dict[str, float]) -> None:
         task_id = task_id.strip()

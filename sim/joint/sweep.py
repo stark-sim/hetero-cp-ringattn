@@ -19,11 +19,12 @@ deliberately excluded (machine noise, not a scheduling quantity).
 
 from __future__ import annotations
 
+from itertools import combinations
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from sim.joint import joint_engine, policies, replay, scenarios, scheduler
 
-SWEEP_SCHEMA_VERSION = "hcp-joint-sweep-v0"
+SWEEP_SCHEMA_VERSION = "hcp-joint-sweep-v1"
 
 VARIANTS: Tuple[str, ...] = ("forward", "reverse")
 BATCH_COUNTS: Tuple[int, ...] = (0, 1, 2)
@@ -99,27 +100,31 @@ def run_metrics(
         ),
         "sum_finish_ms": sum(r["finished_ms"] for r in finished),
         "goodput_per_s": metrics["throughput"]["goodput_per_s"],
-        "fingerprint": [list(step) for step in scenarios.sequence_of(run)],
+        "fingerprint": [list(step) for step in scenarios.sequence_of(run)
+                        if step[1] is None or "defer" not in step[1]],
+        "partitions": run["partitions"],
+        "l1_weights": run["l1_weights"],
     }
 
 
 def sweep(
     *,
+    scenario_name: str = "scn-contention-01",
     variants: Sequence[str] = VARIANTS,
     batch_counts: Sequence[int] = BATCH_COUNTS,
     policies_list: Sequence[str] = ALL_POLICIES,
     engine_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Full V1 grid; returns the ``hcp-joint-sweep-v0`` record."""
-    engine_kwargs = engine_kwargs or {}
+    """Full V1 grid; returns the ``hcp-joint-sweep-v1`` record."""
+    engine_kwargs = {**_BASE_L1, **(engine_kwargs or {})}
     cells: List[Dict[str, Any]] = []
     gates: Dict[str, Any] = {}
     flips: List[Dict[str, Any]] = []
-    best_prev: Optional[Tuple[str, str, str]] = None
+    previous = {}
     for variant in variants:
         for batch_count in batch_counts:
             sc = scenarios.scenario(
-                reverse_arrivals=variant == "reverse", batch_count=batch_count
+                scenario_name, reverse_arrivals=variant == "reverse", batch_count=batch_count
             )
             runs: Dict[str, Dict[str, Any]] = {}
             by_policy: Dict[str, Any] = {}
@@ -142,22 +147,19 @@ def sweep(
                 "policies": len(policies_list),
                 "pass": distinct >= 2,
             }
-            best = min(
-                by_policy,
-                key=lambda p: (
-                    by_policy[p]["sum_finish_ms"],
-                    -by_policy[p]["summary"]["finished"],
-                    p,
-                ),
-            )
-            if best_prev and best_prev[2] != best:
-                flips.append({
-                    "from_cell": "%s/%s" % (best_prev[0], best_prev[1]),
-                    "from_best": best_prev[2],
-                    "to_cell": gate_key,
-                    "to_best": best,
-                })
-            best_prev = (variant, str(batch_count), best)
+            # Never rank partial work by a sum over only the successes.
+            totals = {p: m["sum_finish_ms"] for p, m in by_policy.items()
+                      if m["summary"]["finished"] == len(sc["tasks"])}
+            best = sorted(p for p, total in totals.items() if total == min(totals.values()))
+            # Compare pairs changing only one dimension. Ties have no sign.
+            for (v, b), (other_key, other) in previous.items():
+                if v != variant and b != batch_count:
+                    continue
+                for left, right in combinations(sorted(totals.keys() & other.keys()), 2):
+                    if (totals[left] - totals[right]) * (other[left] - other[right]) < 0:
+                        flips.append({"from_cell": other_key, "to_cell": gate_key,
+                                      "pair": [left, right]})
+            previous[variant, batch_count] = gate_key, totals
             loss = None
             if len(sc["tasks"]) <= 5:
                 # keep the exact enumeration inside the documented guard
@@ -181,6 +183,7 @@ def sweep(
             })
     return {
         "schema": SWEEP_SCHEMA_VERSION,
+        "scenario": scenario_name,
         "cells": cells,
         "divergence_gate": gates,
         "ranking_flips": flips,

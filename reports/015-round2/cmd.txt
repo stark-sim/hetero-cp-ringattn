@@ -1,0 +1,5 @@
+python3 -m sim.cli joint-sweep
+python3 -m sim.cli joint-replay --policy l1-joint
+python3 -m sim.cli joint-replay-e2
+HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false ~/.venv-vllm-metal/bin/python -B -m experiments.bench.resident
+python3 -m sim.cli joint-report

@@ -1,0 +1,214 @@
+"""Independent recomputation of OnlineB's frozen real-policy execution."""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Dict, List, Sequence
+
+
+def _pctl(values: Sequence[float], q: float):
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = max(0, min(len(ordered) - 1, int(q * len(ordered) + 0.999999) - 1))
+    return ordered[index]
+
+
+def _arm(run):
+    if run.get("arm"):
+        return run["arm"]
+    policy = run["policy"]
+    if policy != "l1-joint":
+        return policy
+    requests = run.get("requests") or []
+    basis = (requests[0].get("decision_basis") or {}) if requests else {}
+    mode = run.get("externality_mode", basis.get("externality_mode", "count"))
+    lam = run.get("lam", basis.get("lam", 1.0))
+    return "l1-joint/%s/lam=%g" % (mode, float(lam))
+
+
+def _mode_lam(run):
+    requests = run.get("requests") or []
+    basis = (requests[0].get("decision_basis") or {}) if requests else {}
+    return (
+        run.get("externality_mode", basis.get("externality_mode", "count")),
+        float(run.get("lam", basis.get("lam", 1.0))),
+    )
+
+
+def recompute(run, tasks, window_ms):
+    by_id = {t["task_id"]: t for t in tasks}
+    requests = run["requests"]
+    finished = [r for r in requests if r.get("status") == "finished"]
+    interactive = [
+        r for r in finished
+        if by_id[r["task_id"]]["load_class"] == "interactive"
+        and by_id[r["task_id"]].get("slo_ttft_ms") is not None
+    ]
+    no_slo = [
+        r for r in finished
+        if by_id[r["task_id"]]["load_class"] == "interactive"
+        and by_id[r["task_id"]].get("slo_ttft_ms") is None
+    ]
+    met = [
+        r for r in interactive
+        if r["ttft_ms"] <= by_id[r["task_id"]]["slo_ttft_ms"]
+    ]
+    batch_wait = [
+        float(r["admission_ms"]) - float(by_id[r["task_id"]]["arrival_ms"])
+        for r in requests if by_id[r["task_id"]]["load_class"] == "batch" and r.get("admission_ms") is not None
+    ]
+    ttft = {}
+    for cls in sorted({t["load_class"] for t in tasks}):
+        values = [float(r["ttft_ms"]) for r in finished if by_id[r["task_id"]]["load_class"] == cls]
+        ttft[cls] = {"n": len(values), "p50_ms": _pctl(values, 0.5),
+                     "p99_ms": _pctl(values, 0.99), "max_ms": max(values, default=None)}
+    return {
+        "run_id": run["run_id"],
+        "trace_id": run["trace_id"],
+        "arm": _arm(run),
+        "repeat": run.get("repeat"),
+        "submitted": len(tasks),
+        "finished": len(finished),
+        "rejected": sum(r.get("status") == "rejected" for r in requests),
+        "failed": sum(r.get("status") == "failed" for r in requests),
+        "unfinished": sum(r.get("status") not in ("finished", "rejected", "failed") for r in requests),
+        "interactive_slo_met": len(met),
+        "interactive_slo_total": sum(
+            t["load_class"] == "interactive" and t.get("slo_ttft_ms") is not None
+            for t in by_id.values()
+        ),
+        "interactive_no_slo_finished": len(no_slo),
+        "interactive_goodput_per_s": len(met) / (float(window_ms) / 1000.0),
+        "batch_wait_max_ms": max(batch_wait, default=None),
+        "device_seconds": sum(float(r["service_ms"]) / 1000.0 for r in finished),
+        "decision_total_ms": sum(float(r.get("decision_ms", 0.0)) for r in requests),
+        "ttft_by_load_class": ttft,
+        "occupancy_after": run.get("occupancy_after"),
+    }
+
+
+def _stats(values):
+    return {
+        "min": min(values) if values else None,
+        "max": max(values) if values else None,
+        "mean": sum(values) / len(values) if values else None,
+    }
+
+
+def _aggregate(rows):
+    groups = {}
+    for row in rows:
+        groups.setdefault((row["trace_id"], row["arm"]), []).append(row)
+    numeric = (
+        "submitted", "finished", "rejected", "failed", "unfinished",
+        "interactive_slo_met", "interactive_no_slo_finished",
+        "interactive_goodput_per_s", "batch_wait_max_ms", "device_seconds",
+        "decision_total_ms",
+    )
+    out = []
+    for (trace, arm), items in sorted(groups.items()):
+        entry = {
+            "trace_id": trace, "arm": arm, "repeats": len(items),
+            "run_ids": [r["run_id"] for r in items],
+        }
+        for key in numeric:
+            values = [float(r[key]) for r in items if r[key] is not None]
+            entry[key] = _stats(values)
+        out.append(entry)
+    return out
+
+
+def _prediction_rows(run):
+    rows = []
+    for request in run["requests"]:
+        if request.get("status") != "finished":
+            continue
+        selected = next(c for c in request["candidates"] if c["plan"]["devices"] == [request["device"]])
+        first = max(float(e["first_token_ms"]) for e in selected["estimate"]["per_device"].values())
+        task = next(t for t in run.get("_trace_tasks", []) if t["task_id"] == request["task_id"])
+        predicted_ttft = float(request["admission_ms"]) - float(task["arrival_ms"]) + first
+        rows.append({
+            "run_id": run["run_id"], "task_id": request["task_id"],
+            "service_signed_ms": float(request["predicted_service_ms"]) - float(request["service_ms"]),
+            "ttft_signed_ms": predicted_ttft - float(request["ttft_ms"]),
+        })
+    return rows
+
+
+def audit(real: Dict[str, Any], freeze: Dict[str, Any], original: Dict[str, Any]) -> Dict[str, Any]:
+    traces = real["traces"]
+    window = real["observation_window_ms"]
+    rows = []
+    prediction_rows = []
+    errors = []
+    frozen = freeze["frozen_for_real_execution"]
+    for run in real["runs"]:
+        trace_id = run["trace_id"]
+        if trace_id not in traces:
+            errors.append("unknown trace: %s" % trace_id)
+            continue
+        run = dict(run, _trace_tasks=traces[trace_id])
+        rows.append(recompute(run, traces[trace_id], window))
+        prediction_rows.extend(_prediction_rows(run))
+        if run.get("occupancy_after"):
+            errors.append("occupancy not empty: %s" % run["run_id"])
+        if trace_id == "policy-holdout" and run["policy"] == "l1-joint":
+            mode, lam = _mode_lam(run)
+            basis = (run["requests"][0].get("decision_basis") or {}) if run["requests"] else {}
+            mu = float(basis.get("mu", 0.5))
+            if mode == frozen["externality_mode"] and (
+                lam != float(frozen["lam"]) or mu != float(frozen["mu"])
+            ):
+                errors.append("frozen opportunity parameters changed: %s" % run["run_id"])
+            if mode == "count" and lam == 0 and mu != float(frozen["mu"]):
+                errors.append("count risk differs from frozen arm: %s" % run["run_id"])
+    holdout_runs = [r for r in real["runs"] if r["trace_id"] == "policy-holdout"]
+    if not any(_mode_lam(r)[0] == "opportunity" for r in holdout_runs if r["policy"] == "l1-joint"):
+        errors.append("policy-holdout has no opportunity arm")
+    if not any(_mode_lam(r)[0] == "count" and _mode_lam(r)[1] == 0 for r in holdout_runs if r["policy"] == "l1-joint"):
+        errors.append("policy-holdout has no matched count arm")
+    distinct = traces.get("policy-holdout") != original["traces"]["holdout"]
+    if not distinct:
+        errors.append("policy-holdout duplicates original holdout")
+    prediction_holdout = [r for r in prediction_rows if r["run_id"] in {run["run_id"] for run in holdout_runs}]
+    prediction = {}
+    for term in ("service_signed_ms", "ttft_signed_ms"):
+        values = [r[term] for r in prediction_holdout]
+        prediction[term] = {
+            "n": len(values), "bias_ms": sum(values) / len(values) if values else None,
+            "mae_ms": sum(abs(v) for v in values) / len(values) if values else None,
+        }
+
+    attribution = []
+    by_repeat = {}
+    for run in holdout_runs:
+        if run["policy"] == "l1-joint":
+            by_repeat.setdefault(run.get("repeat"), {})[_mode_lam(run)[0]] = run
+    for repeat, arms in sorted(by_repeat.items()):
+        if "count" not in arms or "opportunity" not in arms:
+            continue
+        count = {r["task_id"]: r for r in arms["count"]["requests"]}
+        for request in arms["opportunity"]["requests"]:
+            other = count[request["task_id"]]
+            attribution.append({
+                "repeat": repeat, "task_id": request["task_id"],
+                "count_device": other.get("device"), "opportunity_device": request.get("device"),
+                "count_ttft_ms": other.get("ttft_ms"), "opportunity_ttft_ms": request.get("ttft_ms"),
+                "delta_ttft_ms": None if request.get("ttft_ms") is None or other.get("ttft_ms") is None else request["ttft_ms"] - other["ttft_ms"],
+            })
+    return {
+        "schema": "hcp-policy-online-audit-v1",
+        "data_source": "real_machine_measured_by_OnlineB_independently_recomputed_by_A",
+        "observation_window_ms": window,
+        "freeze": frozen,
+        "new_holdout_distinct_from_original": distinct,
+        "original_holdout_role": "pre-selection prediction audit only; not blind post-freeze validation",
+        "validation_errors": errors,
+        "verdict": "recomputed-pass" if not errors else "recomputed-fail",
+        "runs": rows,
+        "first_table_recomputed": _aggregate(rows),
+        "policy_holdout_prediction": prediction,
+        "count_vs_opportunity_attribution": attribution,
+        "mac_coordination": real.get("mac_coordination", real.get("performance_lock", "not_recorded")),
+    }

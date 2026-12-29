@@ -146,7 +146,7 @@ def replay_run(
                     pending_tasks={d: 0 for d in pool.device_ids()},
                     lam=0.0, mu=0.0, allow_projected=True,
                 )
-                if any(c["feasible"] for c in gen):
+                if any(c["feasible"] and c["plan"]["action"] == "intra_task" for c in gen):
                     feasibility["static_rejects_with_cooperative_fit"] += 1
 
     return {
@@ -179,21 +179,27 @@ def scheduling_loss(
             if r["finished_ms"] is not None
         ]
         total = float(sum(finishes))
+        complete = len(finishes) == len(task_ids)
+        comparable = (complete and not best["rejected"]
+                      and not run["summary"]["ring_admitted"]
+                      and run["slots_per_worker"] == 1)
         table[policy] = {
+            "complete": complete,
+            "offline_comparable": comparable,
             "sum_finish_ms": total,
             "makespan_ms": max(finishes) if finishes else None,
-            "loss_vs_offline": total - best["objective_ms"],
+            "loss_vs_offline": total - best["objective_ms"] if comparable else None,
             "loss_ratio": (
-                total / best["objective_ms"] if best["objective_ms"] > 0 else None
+                total / best["objective_ms"] if comparable and best["objective_ms"] > 0 else None
             ),
         }
     best_realized = min(
-        (value["sum_finish_ms"] for value in table.values()), default=None
+        (value["sum_finish_ms"] for value in table.values() if value["complete"]), default=None
     )
     for value in table.values():
         value["regret_vs_best_policy"] = (
             value["sum_finish_ms"] - best_realized
-            if best_realized is not None
+            if value["complete"] and best_realized is not None
             else None
         )
     return {
@@ -270,9 +276,28 @@ def replay_e2(
                 "reason": "too few measured samples (%d)" % len(samples),
             }
             continue
-        device = assigned.get(arm) or ("white" if arm in ("cp1", "adaptive") else "ring")
+        # E2 domain 0 = mac, domain 1 = laptop (005 summary, topology).
+        # Mixed arms have too few rows to fit per device. Fit the arm only.
+        trace_file = os.path.join(root, "reports/005-e2-dispatch-comparison/raw",
+                                  arm + "_trace.jsonl")
+        placements = {}
+        if arm not in assigned:
+            if not os.path.isfile(trace_file):
+                out["arms"][arm] = {"status": "blocked", "reason": "placement trace missing"}
+                continue
+            with open(trace_file, encoding="utf-8") as trace:
+                for line in trace:
+                    event = json.loads(line)
+                    reserved = event["reserved_bytes"]
+                    if len(reserved) != 2:
+                        raise JointSchemaError("unexpected E2 topology")
+                    placements[event["request_id"]] = [
+                        d for d, count in zip(("mac", "laptop"), reserved) if count > 0
+                    ]
+        device = assigned.get(arm) or "mac+laptop (arm-level)"
+        holdout_step = 2
         try:
-            fitted = cost.calibrate_profiles({device: samples})
+            fitted = cost.calibrate_profiles({device: samples}, holdout_step=holdout_step)
         except JointSchemaError as exc:
             out["arms"][arm] = {"status": "blocked", "reason": str(exc)}
             continue
@@ -285,7 +310,13 @@ def replay_e2(
                 + fitted["devices"][device]["profile"]["ms_per_token"]
                 * sample["prompt_tokens"]
             )
+            workers = ([assigned[arm]] if arm in assigned
+                       else placements.get(row.get("coord_request_id")))
+            if not workers:
+                raise JointSchemaError("unmatched E2 coordinator request")
             per_request.append({
+                "devices": workers,
+                "split": "validation" if len(per_request) % holdout_step == 0 else "fit",
                 "trace_request_id": row.get("trace_request_id"),
                 "prompt_tokens": sample["prompt_tokens"],
                 "predicted_prefill_ms": round(pred, 3),
@@ -298,11 +329,13 @@ def replay_e2(
                 "measured_queue_ms": row.get("queue_ms"),
                 "measured_ttft_client_ms": row.get("client_perceived_ttft_ms"),
             })
-        errors = [p["signed_err_ms"] for p in per_request]
+        errors = [p["signed_err_ms"] for p in per_request if p["split"] == "validation"]
         out["arms"][arm] = {
             "status": "replayed",
             "device": device,
             "n_samples": len(samples),
+            "n_validation": len(errors),
+            "model": "qwen2-0.5b",
             "fit_validation": fitted["devices"][device]["validation"],
             "requests": per_request,
             "prefill_bias_ms": (
@@ -310,13 +343,12 @@ def replay_e2(
             ),
             "cost_model_feasibility_replay": "profile_pending",
         }
-    if pool is not None and not any(
-        pool.supports(d, "qwen2.5-0.5b") for d in pool.device_ids()
-    ):
-        out["warnings"].append(
-            "013 pool carries no model geometry -> full cost.estimate replay "
-            "is profile_pending (feasibility class measured on 015 fixture pool only)"
-        )
+    out["geometry_available"] = {
+        d: pool is not None and pool.supports(d, "qwen2-0.5b") for d in ("mac", "laptop")
+    }
+    out["warnings"].append(
+        "Arm-level fit only. Per-device rates and full feasibility replay remain unverified."
+    )
     return out
 
 

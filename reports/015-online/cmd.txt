@@ -1,0 +1,41 @@
+# 工作目录
+
+`/Users/stark_sim/workspace/hetero_projects/hetero-cp-ringattn`
+
+# 定向离线回归
+
+```sh
+python3 -B -m unittest -q experiments.bench.tests.test_resident
+```
+
+结果：7 项通过（修改阈值校准后再次运行仍为 7 项通过）。
+
+# 真机运行
+
+B 在运行前向 `RLQualityC` 协调并取得 Mac 性能运行独占窗口。两次运行使用独立输出，未覆盖历史报告。
+
+```sh
+python3 -B -m experiments.bench.resident \
+  --out reports/015-online/raw/online_v1.json \
+  --repeats 2 --observation-window-ms 10000
+
+python3 -B -m experiments.bench.resident \
+  --out reports/015-online/raw/online_v2.json \
+  --repeats 2 --observation-window-ms 10000
+```
+
+`online_v1` 的独立探针未复现“仅一台达标”，作为负结果保留；`online_v2` 仅调整独立校准探针的阈值选择后重跑，留出轨迹没有参与阈值选择。两次执行均为 `local-pass`。
+
+# StandalonePolicy 冻结参数联调
+
+A 先冻结 `reports/015-policy/raw/policy_freeze_v1.json`，B 取得 C 的明确 Mac 性能锁后运行，结束后已释放。原 holdout 未重跑；新 policy-holdout 在 calibration 真机闸通过后生成，参数未回改。
+
+```sh
+python3 -B -m experiments.bench.resident \
+  --policy-freeze reports/015-policy/raw/policy_freeze_v1.json \
+  --profile-source reports/015-online/raw/online_v2.json \
+  --out reports/015-online/raw/policy_online_v1.json \
+  --repeats 2 --observation-window-ms 10000
+```
+
+结果：`local-pass`，20 runs。详见 `policy_summary.md` 与 `raw/policy_online_v1.json`。

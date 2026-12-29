@@ -13,7 +13,7 @@ from sim.joint.candidates import (
     candidate_id,
     generate,
     make_reject_plan,
-    static_feasible,
+    idle_options,
 )
 from sim.joint.cost import estimate
 from sim.joint.resource import DevicePool
@@ -161,12 +161,12 @@ class RejectAndStaticTests(unittest.TestCase):
         self.assertEqual(plan["reject_reason"], "capacity_exceeded")
         self.assertEqual(plan["candidate_id"], candidate_id("reject", []))
 
-    def test_static_feasible_mirrors_e7_budget_check(self):
+    def test_idle_options_mirrors_e7_budget_check(self):
         pool = _pool()
-        self.assertTrue(static_feasible(_task(), pool, "m"))
+        self.assertTrue(idle_options(_task(), pool, "m"))
         # demand > every single-device budget -> E7 would reject at arrival
         huge = _task(prompt=30000, output=10)  # 30010 * 63/64 MiB >> 6656
-        self.assertFalse(static_feasible(huge, pool, "m"))
+        self.assertFalse(idle_options(huge, pool, "m"))
 
     def test_model_key_required(self):
         task = make_inference_task("t9", 0, "m", 10, 1)

@@ -85,13 +85,13 @@ class DecisionDivergenceGateTests(unittest.TestCase):
         )
 
     def test_reverse_enables_cooperation_division(self):
-        # free pool early -> cooperative plans win for min-cp / cost-aware
-        seq_min_cp = self.reverse["min-cp"]
+        # EFT can cooperate while Min-CP uses standalone
+        eft = self.reverse["cost-aware-eft"]
         self.assertTrue(
-            any("intra_task" in (c or "") for _, c in seq_min_cp),
-            seq_min_cp,
+            any("intra_task" in (c or "") for _, c in eft),
+            eft,
         )
-        self.assertNotEqual(self.reverse["min-cp"], self.reverse["fcfs-firstfit"])
+        self.assertNotEqual(self.reverse["min-cp"], eft)
         self.assertNotEqual(
             self.reverse["fastest-first"], self.reverse["fcfs-firstfit"]
         )
@@ -268,9 +268,31 @@ class EngineGuardTests(unittest.TestCase):
         with self.assertRaises(JointSchemaError):
             _run(sc, "no-such-policy")
 
+    def test_cooperation_only_and_temporary_occupancy(self):
+        sc = scenarios.scenario()
+        one = dict(sc["tasks"][0], prompt_tokens=7000, max_output_tokens=10)
+        two = dict(one, task_id="second", arrival_ms=1)
+        sc["tasks"] = [one, two]
+        for policy in ("l1-joint", "min-cp", "cost-aware-eft"):
+            run = _run(sc, policy)
+            self.assertEqual(run["summary"]["finished"], 2)
+            self.assertEqual(run["summary"]["ring_admitted"], 2)
+            first, second = run["requests"]
+            self.assertGreaterEqual(second["admitted_ms"], first["finished_ms"])
+            self.assertEqual(sc["pool"].snapshot(0)["occupancy"], {})
+        self.assertEqual(_run(sc, "l1-joint", max_group=1)["summary"]["rejected"], 2)
+        sc["tasks"] = [dict(one, allowed_actions=["standalone"])]
+        self.assertEqual(_run(sc, "l1-joint")["summary"]["rejected"], 1)
+
+    def test_static_partition_is_fixed(self):
+        run = _run(scenarios.scenario(), "static-partition")
+        for r in run["requests"]:
+            self.assertEqual(r["status"], "finished")
+            self.assertEqual(1 in r["workers"], r["request_id"].startswith("B"))
+
     def test_intra_admission_commits_and_releases(self):
         sc = scenarios.scenario(reverse_arrivals=True)
-        run = _run(sc, "min-cp")
+        run = _run(sc, "cost-aware-eft")
         ring_rows = [r for r in run["requests"] if r["planned_mode"] == "ring"]
         self.assertTrue(ring_rows)
         for row in ring_rows:

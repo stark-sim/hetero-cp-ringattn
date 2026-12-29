@@ -102,9 +102,12 @@ class L1Scheduler:
         defer_horizon_ms: int = 250,
         periodic_replan_ms: Optional[int] = None,
         allow_projected: bool = True,
+        externality_mode: str = "count",
     ) -> None:
         if float(lam) < 0 or float(mu) < 0:
             raise JointSchemaError("lam/mu must be >= 0")
+        if externality_mode not in ("none", "count", "opportunity"):
+            raise JointSchemaError("unknown externality_mode %r" % externality_mode)
         if int(defer_horizon_ms) <= 0:
             raise JointSchemaError("defer_horizon_ms must be > 0")
         if starvation_cap_ms is not None and int(starvation_cap_ms) <= 0:
@@ -120,6 +123,7 @@ class L1Scheduler:
         self.defer_horizon_ms = int(defer_horizon_ms)
         self.periodic_replan_ms = periodic_replan_ms
         self.allow_projected = bool(allow_projected)
+        self.externality_mode = externality_mode
         self.last_revision = pool.revision
         self.last_replan_ms: Optional[int] = None
         self._decision_seq = 0
@@ -135,7 +139,7 @@ class L1Scheduler:
         now_ms: int,
         *,
         active: Dict[str, int],
-        pending_count: int,
+        pending: Sequence[Dict[str, Any]],
     ) -> None:
         entry["candidates"] = candidate_gen.generate(
             entry["task"], self.pool, int(now_ms),
@@ -144,10 +148,33 @@ class L1Scheduler:
             allow_defer=True,
             defer_ready_ms=int(now_ms) + self.defer_horizon_ms,
             slots_available=self.slots_available(active),
-            pending_tasks={d: pending_count for d in self.pool.device_ids()},
+            pending_tasks={
+                d: sum(d in other["required_devices"] for other in pending if other is not entry)
+                for d in self.pool.device_ids()
+            },
+            pending_work=[other for other in pending if other is not entry],
+            externality_mode=self.externality_mode,
             lam=self.lam, mu=self.mu,
             allow_projected=self.allow_projected,
         )
+
+    def refresh_pending(
+        self,
+        pending: List[Dict[str, Any]],
+        now_ms: int,
+        *,
+        active: Dict[str, int],
+    ) -> None:
+        """Refresh all visible entries, then score their marginal interactions.
+
+        The first pass ensures opportunity scoring never depends on pending-list
+        order or stale candidates. Only entries already in ``pending`` are used.
+        """
+        for entry in pending:
+            self.refresh(entry, now_ms, active=active, pending=pending)
+        if self.externality_mode == "opportunity":
+            for entry in pending:
+                self.refresh(entry, now_ms, active=active, pending=pending)
 
     # ---- triggers -----------------------------------------------------------
 

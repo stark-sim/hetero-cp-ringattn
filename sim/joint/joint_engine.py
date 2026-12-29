@@ -17,6 +17,7 @@ inference-only and fail-closed otherwise.
 from __future__ import annotations
 
 import heapq
+from time import perf_counter
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from experiments.bench.metrics import aggregate
@@ -24,6 +25,7 @@ from experiments.bench.schema import make_event
 from sim.joint import JOINT_DATA_SOURCE, JOINT_SCHEMA_VERSION
 from sim.joint import candidates as candidate_gen
 from sim.joint import policies
+from sim.joint import policy_api
 from sim.joint import scheduler
 from sim.joint.resource import DevicePool
 from sim.joint.schema import (
@@ -79,16 +81,15 @@ class _State:
 
 def _ring_bandwidth_kbytes(pool: DevicePool, devices: Sequence[str]) -> Optional[float]:
     """Conservative ring bandwidth for a group: worst median over ordered pairs."""
-    worst: Optional[float] = None
-    ordered = sorted(devices)
-    for i in range(len(ordered) - 1):
-        summary = pool.link_summary(ordered[i], ordered[i + 1])
-        if summary is None or summary.get("bytes_per_s_median") is None:
-            return None
-        kbytes = float(summary["bytes_per_s_median"]) / 1000.0
-        if worst is None or kbytes < worst:
-            worst = kbytes
-    return worst if worst and worst > 0 else None
+    rates = []
+    for a in devices:
+        for b in devices:
+            if a != b:
+                rate = (pool.link_summary(a, b) or {}).get("bytes_per_s_median")
+                if not rate:
+                    return None
+                rates.append(rate / 1000.0)
+    return min(rates, default=None)
 
 
 def run_joint(
@@ -101,13 +102,16 @@ def run_joint(
     slots_per_worker: int = 1,
     max_group: int = 3,
     partitions: Optional[Sequence[Sequence[str]]] = None,
-    lam: float = 0.0,
-    mu: float = 0.0,
+    lam: float = 1.0,
+    mu: float = 0.5,
     allow_projected: bool = True,
     device_indices: Optional[Dict[str, int]] = None,
     starvation_cap_ms: Optional[int] = 60_000,
     defer_horizon_ms: int = 250,
     periodic_replan_ms: Optional[int] = None,
+    externality_mode: str = "count",
+    measure_decision_overhead: bool = False,
+    group_simultaneous_arrivals: bool = False,
 ) -> Dict[str, Any]:
     """Simulate ``tasks`` under ``policy``; returns the joint run record."""
     is_l1 = policy == scheduler.L1_POLICY_NAME
@@ -115,6 +119,18 @@ def run_joint(
         raise JointSchemaError("unknown joint policy %r" % policy)
     st = _State(pool, model_key, slots_per_worker)
     cooperative = is_l1 or policy in policies._COOPERATIVE_PLANS  # noqa: SLF001
+    if slots_per_worker < 1 or max_group < 1:
+        raise JointSchemaError("slots and group size must be positive")
+    if policy == "static-partition" and partitions is None:
+        # Batch owns the largest device, interactive work owns the remainder.
+        largest = max(st.devices, key=st.budget_bytes.get)
+        partitions = [[largest], [d for d in st.devices if d != largest]]
+        if len(st.devices) == 1:
+            partitions = [[largest]]
+    if policy == "static-partition":
+        flat = [d for part in partitions for d in part]
+        if not partitions or not all(partitions) or sorted(flat) != st.devices:
+            raise JointSchemaError("partitions must cover each device exactly once")
     idx_of = device_indices or {d: i for i, d in enumerate(st.devices)}
     sched = (
         scheduler.L1Scheduler(
@@ -124,6 +140,7 @@ def run_joint(
             defer_horizon_ms=defer_horizon_ms,
             periodic_replan_ms=periodic_replan_ms,
             allow_projected=allow_projected,
+            externality_mode=externality_mode,
         )
         if is_l1
         else None
@@ -132,6 +149,10 @@ def run_joint(
     events: List[Dict[str, Any]] = []
     rows: List[Dict[str, Any]] = []
     decisions: List[Dict[str, Any]] = []
+    decision_details: List[Dict[str, Any]] = []
+    decision_outcomes: List[Dict[str, Any]] = []
+    outcome_by_request: Dict[str, Dict[str, Any]] = {}
+    decision_overhead: List[Dict[str, Any]] = []
     pending: List[Dict[str, Any]] = []
     heap: List[Tuple[float, int, str, Dict[str, Any]]] = []
     seq = 0
@@ -164,7 +185,7 @@ def run_joint(
         if sched is not None:
             sched.refresh(
                 entry, int(round(now)),
-                active=st.active, pending_count=len(pending),
+                active=st.active, pending=pending,
             )
             return
         entry["candidates"] = candidate_gen.generate(
@@ -172,16 +193,18 @@ def run_joint(
             model_key=model_key, ring=ring,
             allow_intra=cooperative, max_group=max_group,
             slots_available={d: st.slots - st.active[d] for d in st.devices},
-            pending_tasks={d: len(pending) for d in st.devices},
-            lam=lam, mu=mu, allow_projected=allow_projected,
+            allow_projected=allow_projected,
         )
 
-    def try_schedule(now: float, trigger: str) -> None:
+    def _try_schedule(now: float, trigger: str) -> None:
         if sched is not None:
             sched.note_replan(int(round(now)))
         while pending:
-            for entry in pending:
-                refresh(entry, now)
+            if sched is not None:
+                sched.refresh_pending(pending, int(round(now)), active=st.active)
+            else:
+                for entry in pending:
+                    refresh(entry, now)
             if sched is not None:
                 out = sched.decide(pending, int(round(now)))
                 if out is None:
@@ -204,6 +227,18 @@ def run_joint(
             entry_index, cand = choice
             entry = pending.pop(entry_index)
             _admit(entry, cand, now, trigger)
+
+    def try_schedule(now: float, trigger: str) -> None:
+        started = perf_counter() if measure_decision_overhead else None
+        try:
+            _try_schedule(now, trigger)
+        finally:
+            if started is not None:
+                decision_overhead.append({
+                    "at_ms": int(round(now)),
+                    "trigger": trigger,
+                    "elapsed_ms": (perf_counter() - started) * 1000.0,
+                })
 
     def _admit(entry: Dict[str, Any], cand: Dict[str, Any], now: float,
                trigger: str,
@@ -234,8 +269,13 @@ def run_joint(
             bw = _ring_bandwidth_kbytes(pool, devices)
             if bw is None or ring is None:
                 raise JointSchemaError("intra plan selected without ring view")
-            prefill_ms = ring_prefill_ms(entry["prompt"], chunks, ring, bw)
-            step_ms = ring_decode_step_ms(len(devices), ring, bw)
+            execution = ring
+            if ring.get("compute_from_shards"):
+                execution = dict(ring, prefill_compute_ms=max(
+                    cp1_prefill_ms(st.speed[d], chunk) for d, chunk in zip(devices, chunks)
+                ), decode_compute_ms=max(cp1_decode_step_ms(st.speed[d]) for d in devices))
+            prefill_ms = ring_prefill_ms(entry["prompt"], chunks, execution, bw)
+            step_ms = ring_decode_step_ms(len(devices), execution, bw)
             domain = "ring:" + "+".join(str(idx_of[d]) for d in devices)
             row["planned_mode"] = "ring"
             row["workers"] = [idx_of[d] for d in devices]
@@ -266,6 +306,34 @@ def run_joint(
                 plan["candidate_id"],
                 reason_codes or [policy, "admit"],
             )
+        reasons = reason_codes or [policy, "admit"]
+        detail = policy_api.decision_detail(
+            policy=policy,
+            decision_id=decisions[-1]["decision_id"],
+            now_ms=int(round(now)),
+            entry=entry,
+            candidate=cand,
+            reason_codes=reasons,
+            visible_task_ids=[entry["task_id"]] + [e["task_id"] for e in pending],
+            lam=lam,
+            mu=mu,
+            externality_mode=externality_mode,
+        )
+        decision_details.append(detail)
+        outcome = {
+            "decision_id": detail["decision_id"],
+            "task_id": entry["task_id"],
+            "selected_candidate_id": plan["candidate_id"],
+            "predicted": dict(detail["predicted"]),
+            "realized": {
+                "start_ms": ts_ms,
+                "first_token_ms": None,
+                "finish_ms": None,
+                "service_ms": None,
+            },
+        }
+        decision_outcomes.append(outcome)
+        outcome_by_request[entry["request_id"]] = outcome
         push(now + prefill_ms, "prefill_done",
              {"index": entry["index"], "step_ms": step_ms, "alloc": alloc})
 
@@ -277,6 +345,8 @@ def run_joint(
                 "joint engine S15-3 runs inference tasks only; got %r"
                 % task["kind"]
             )
+        if task["model_key"] != model_key:
+            raise JointSchemaError("task model differs from loaded model")
         prompt = int(task["prompt_tokens"])
         max_out = int(task["max_output_tokens"])
         rows.append(
@@ -317,7 +387,18 @@ def run_joint(
             )
             prompt = row["prompt_tokens"]
             max_out = row["max_output_tokens"]
-            if not candidate_gen.static_feasible(task, pool, model_key):
+            partition = None
+            if policy == "static-partition":
+                partition = (0 if task["load_class"] == "batch" else 1) % len(partitions)
+            # Use the same legal plans at arrival as at dispatch. Ignore temporary
+            # occupancy here only, never during the actual reservation.
+            options = candidate_gen.idle_options(
+                task, pool, model_key, ring=ring,
+                allow_intra=cooperative, max_group=max_group,
+                devices=partitions[partition] if partition is not None else None,
+                allow_projected=allow_projected,
+            )
+            if not options:
                 row["status"] = "rejected"
                 row["planned_mode"] = "rejected"
                 events.append(
@@ -338,17 +419,26 @@ def run_joint(
                 slo_ttft_ms=row["slo_ttft_ms"],
                 slo_tpot_ms=row["slo_tpot_ms"],
             )
+            entry["required_devices"] = set.intersection(*options)
+            if partition is not None:
+                entry["partition"] = partition
             entry["index"] = payload["index"]
             entry["request_id"] = row["request_id"]
             entry["prompt"] = prompt
             entry["max_tokens"] = max_out
             pending.append(entry)
-            try_schedule(now, "arrival")
+            # All arrivals at this timestamp become visible before a choice.
+            # This preserves burst semantics without exposing later arrivals.
+            if not group_simultaneous_arrivals or not (
+                heap and heap[0][0] == now and heap[0][2] == "arrival"
+            ):
+                try_schedule(now, "arrival")
         elif kind == "prefill_done":
             row = rows[payload["index"]]
             ts_ms = int(round(now))
             row["first_token_ms"] = ts_ms
             row["ttft_ms"] = ts_ms - row["arrival_ms"]
+            outcome_by_request[row["request_id"]]["realized"]["first_token_ms"] = ts_ms
             events.append(make_event(row["request_id"], "first_token", ts_ms))
             steps = max(0, int(row["max_output_tokens"]) - 1)
             push(now + steps * float(payload["step_ms"]), "finished",
@@ -358,6 +448,9 @@ def run_joint(
             ts_ms = int(round(now))
             row["finished_ms"] = ts_ms
             row["status"] = "finished"
+            realized = outcome_by_request[row["request_id"]]["realized"]
+            realized["finish_ms"] = ts_ms
+            realized["service_ms"] = ts_ms - int(realized["start_ms"])
             output_tokens = int(row["max_output_tokens"])
             events.append(
                 make_event(row["request_id"], "finished", ts_ms,
@@ -397,11 +490,24 @@ def run_joint(
         "schema": JOINT_SCHEMA_VERSION,
         "source": JOINT_DATA_SOURCE,
         "policy": policy,
+        "partitions": partitions,
+        "l1_weights": {"lam": lam, "mu": mu} if is_l1 else None,
         "model_key": model_key,
         "slots_per_worker": int(slots_per_worker),
         "events": events,
         "requests": rows,
         "decisions": decisions,
+        "decision_details": decision_details,
+        "decision_outcomes": decision_outcomes,
+        "decision_overhead": {
+            "measured": bool(measure_decision_overhead),
+            "clock": "perf_counter",
+            "scope": "candidate refresh plus all choices in each scheduling pass",
+            "passes": decision_overhead,
+            "total_ms": sum(p["elapsed_ms"] for p in decision_overhead),
+            "max_pass_ms": max((p["elapsed_ms"] for p in decision_overhead), default=0.0),
+        },
+        "externality_mode": externality_mode if is_l1 else None,
         "summary": {
             "total": len(rows),
             "finished": finished,

@@ -7,8 +7,8 @@ thesis ablations use:
   ``sim/policy.py:73``), E7 ``capacity-greedy`` / ``slo-aware`` ranking keys
   ported verbatim, plus EDD / SRTF ordering;
 * **where / how it runs** (``choose_plan``): first-fit over the enumerated
-  candidates (the E7 placement), fastest standalone, minimum critical path
-  across cooperation groups, cost-model argmin, or first-fit inside a static
+  candidates (the E7 placement), fastest standalone, minimum device count
+  among feasible candidates, cost-model argmin, or first-fit inside a static
   partition.
 
 An entry is *admissible* when ``candidates`` contains at least one feasible
@@ -135,19 +135,16 @@ def choose_plan(
         return min(pool_c, key=lambda c: (c["estimate"]["terms"]["finish_ms"],
                                           c["plan"]["candidate_id"]))
     if policy in _COOPERATIVE_PLANS:
-        key = (
-            "terms" if policy == "min-cp" else "score"
-        )
-        def rank(c: Dict[str, Any]) -> Tuple[float, str]:
-            if key == "terms":
-                return (c["estimate"]["terms"]["finish_ms"], c["plan"]["candidate_id"])
-            score = c["estimate"]["score_ms"]
-            return (float("inf") if score is None else float(score),
-                    c["plan"]["candidate_id"])
-        return min(cands, key=rank)
+        # EFT is deliberately free of L1 risk and occupancy penalties.
+        return min(cands, key=lambda c: (
+            len(c["plan"]["devices"]) if policy == "min-cp" else 0,
+            c["estimate"]["terms"]["finish_ms"], c["plan"]["candidate_id"],
+        ))
     if policy == "static-partition":
-        groups = partitions or [sorted({d for c in cands for d in c["plan"]["devices"]})]
-        group = set(groups[int(entry["seq"]) % len(groups)])
+        if not partitions:
+            raise JointSchemaError("static-partition requires fixed groups")
+        group = set(partitions[entry["partition"] if "partition" in entry
+                               else int(entry["seq"]) % len(partitions)])
         inside = [c for c in _standalone(cands) if set(c["plan"]["devices"]) <= group]
         return inside[0] if inside else None
     raise JointSchemaError("unknown joint policy %r" % policy)
@@ -160,6 +157,12 @@ def decide(
     partitions: Optional[Sequence[Sequence[str]]] = None,
 ) -> Optional[Tuple[int, Dict[str, Any]]]:
     """``(entry_index, candidate)`` for the next admission, or ``None``."""
+    if policy == "static-partition":
+        for index, entry in enumerate(entries):
+            choice = choose_plan(policy, entry, partitions=partitions)
+            if choice is not None:
+                return index, choice
+        return None
     index = select(policy, entries)
     if index is None:
         return None

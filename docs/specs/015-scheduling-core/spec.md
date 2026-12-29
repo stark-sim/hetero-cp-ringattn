@@ -1,6 +1,6 @@
 # 015 scheduling-core — 异构调度方法与调度器原型（E11）
 
-状态：closed（2026-12-28 第一轮完成；V3 真机对照 blocked(scope)，第二轮与 021 校准合并推进）
+状态：active（2026-12-29 第三轮 A+B 真机联调完成；跨机与真实协作未关闭。首轮归档于 6b77222，V3 提前执行，021 同步校准。）
 来源：`docs/thesis/plan.md` 第三节「015 的第一轮工作」/ E11 行 / 第五节；`docs/thesis/blueprint.md` 核心主线（协同粒度选择）、研究一（可行性与收益判定）、研究二（弹性异构 CP 调度）；根图 `task-thesis-scheduling-scope-20261228`、`decision-thesis-scheduling-scope-20261228`、`revision-thesis-015-focus-20261228`（2026-12-28 范围恢复裁决）；既有实现 `sim/`（010 E7）、`experiments/bench/`（002/013）、`rl/`（007）、`thesis/`（011/012）。
 
 ## 1. 问题与研究对象
@@ -80,3 +80,22 @@
 - 校准集/验证集分离；样本外未验证的配置不外推结论；跨版本（E7 旧口径 vs 015 新口径）数字不直接合并。
 - 真机 V3 范围受硬件现实约束（当前四节点 + 待接入外部节点），范围外写 blocked，不重试刷结果。
 - 单测全绿（新增 `sim/tests/test_joint_*.py` + sim 168 / bench 189 / rl 71 / thesis 57 无回归）；`thesis manifest/consistency` 登记通过；METRICS 新增 §15 口径。
+
+## 6. 第二轮变更与验收
+
+本节优先于首轮 §4、§5。仿真与离线复算使用标准库，真实推理可使用已有 PyTorch 和 Transformers。保留首轮输入与摘要，第二轮独立输出。Rust 保持不变。
+
+- A 先验证准入、占用、基线和回放。仅协作可行须允许进入候选集，暂忙须等待，永久不可行须明确拒绝。展示并列和相同动作，未全部完成不得因少算工作而获胜。显式区分验证集、历史测量与仿真。缺输入不得生成肯定结论。
+- B 单机不同计算后端先验证常驻推理、候选选择、首 token 计时、释放与重用。多机独立放置与真实协同切换另验。跨后端共享物理内存时禁止当成独立容量。
+- C 之后研究预测偏差与资源替代性的影响，基于实测决定是否更换评分。保留简单方法胜出的场景。
+
+## 7. 第三轮 A+B 稀缺策略与真机联调（2026-12-29）
+
+本轮只研究每请求一个设备，不将结果外推为协作调度收益。A 在 `sim/joint/` 增加软稀缺机会成本、同刻可见性控制、统一 `StandalonePolicy` 入口和同规则消融；B 在常驻执行器接入该入口。离线反例、参数输入与冻结记录、独立复算分别保存于 `reports/015-policy/raw/policy_eval_v1.json`、`policy_calibration_input_v1.json`、`policy_freeze_v1.json`、`policy_online_audit_v1.json`。
+
+- 离线反例证实原硬交集计数遗漏软稀缺：同刻样例 count=0 ms、机会成本=300 ms；决策后到达的交互请求不影响首次选择。λ=20 仅为该组合成场景的敏感性值，不作为真机参数。
+- 真机选择只使用 B 的独立冻结画像与 calibration 轨迹，λ 网格 0/1/5/20、μ=0.5。按预先声明的达标数、批等待、设备秒和较小 λ 顺序，opportunity 仅 λ=0 达到仿真 2/2、batch wait=0，故冻结 λ=0；λ=1/5/20 均为 0/2、batch wait=75 ms。λ=0 实质关闭 externality 对评分的贡献。原 holdout 已用于此前预测审计，不再冒充调参后的盲验。
+- B 冻结后构造不同的 `policy-holdout`，真机先 calibration 后新留出，每臂两次交错，未跑原 holdout、未据新结果回改。A 独立复算 20 runs 为 `recomputed-pass`，无验证错误、终态无占用。Mac 性能运行由 OnlineB 与 RLQualityC 错峰，协调记录补录在 B raw，无可用时间戳。
+- 新留出的 FCFS/EFT/L1-reference/countλ0/opportunityλ0 交互达标均值依次为 0.5/0/1/1/1，统一 10 s 窗口合格吞吐分别为 0.05/0/0.1/0.1/0.1 request/s。count 与 opportunity 的 14 个逐请求配对决策相同；λ=0 不启用外部性，二者达标相同是预期结果。opportunity/count 决策总耗时均值 1.496/0.844 ms，额外开销无对应机制收益。真机同序列只证明调用闭环与额外开销，不是机制有效性的正证据。
+- 新留出全部 70 条完成请求的真机预测误差：service bias/MAE=-25.38/26.93 ms，TTFT bias/MAE=-14.35/15.25 ms。两轮小样本只描述本机和本轨迹，不证明排名稳定。
+- A+B 定向与 resident 组合检查共 128 项通过；B 最终 `test_resident + test_joint_policy_api` 12 项通过。共享口径见 `docs/METRICS.md` §15.8。C 交付后三线组合检查 143 项与 RL 三档 `--check` 均通过；跨机与真实协作仍未关闭，C 的质量边界见 018 spec。

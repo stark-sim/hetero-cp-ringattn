@@ -31,8 +31,7 @@ _SPEED_PROFILES = {
 _RING = {
     "layers": 24,
     "wire_bytes_per_token_per_layer": 3584,
-    "prefill_compute_ms": 57.515,
-    "decode_compute_ms": None,
+    "compute_from_shards": True,
 }
 
 _DEVS = (
@@ -177,7 +176,7 @@ def scenario(
     batch_count: int = 1,
 ) -> Dict[str, Any]:
     """Return ``{name, tasks, pool, ring, model_key, device_indices}``."""
-    if name != "scn-contention-01":
+    if name not in ("scn-contention-01", "scn-flexible-02"):
         raise JointSchemaError("unknown scenario %r" % name)
     if int(batch_count) < 0:
         raise JointSchemaError("batch_count must be >= 0")
@@ -186,6 +185,11 @@ def scenario(
         arrival_base=_REVERSE_BATCH_BASE if reverse_arrivals else 0,
     )
     interactive = _interactive_tasks(reverse=reverse_arrivals)
+    if name == "scn-flexible-02":
+        # Batch can move to A or B. Interactives can only meet their SLO on B
+        # when running standalone. No scheduler can observe future arrivals.
+        batch = [dict(t, prompt_tokens=1200) for t in batch]
+        interactive = [dict(t, slo_ttft_ms=1250) for t in interactive]
     tasks = batch + interactive
     devices = sorted(d[0] for d in _DEVS)
     return {
@@ -197,6 +201,53 @@ def scenario(
         "ring": dict(_RING),
         "model_key": MODEL_KEY,
         "device_indices": {d: i for i, d in enumerate(devices)},
+    }
+
+
+def policy_counterexample(kind: str = "competition") -> Dict[str, Any]:
+    """Standalone scarcity traces derived from ``scn-flexible-02``.
+
+    A 100-token batch has three legal placements. A 2000-token interactive
+    request can also run on A or B, but only B meets its 2200 ms TTFT bound.
+    ``future`` delays that interactive request until after the batch decision;
+    it is a visibility control, not an online lookahead treatment.
+    """
+    base = scenario("scn-flexible-02", batch_count=1)
+    batch = dict(
+        base["tasks"][0], task_id="B-soft", arrival_ms=0,
+        prompt_tokens=100, max_output_tokens=1,
+    )
+    interactive = dict(
+        base["tasks"][1], task_id="I-soft", arrival_ms=0,
+        prompt_tokens=2000, max_output_tokens=5, slo_ttft_ms=2200,
+    )
+    if kind == "low-load":
+        interactive["arrival_ms"] = 5000
+    elif kind == "future":
+        interactive["arrival_ms"] = 1
+    elif kind == "reverse":
+        interactive["arrival_ms"] = 0
+        batch["arrival_ms"] = 4000
+    elif kind == "burst":
+        batches = [
+            dict(batch, task_id="B-soft-%d" % i)
+            for i in range(4)
+        ]
+        interactives = [
+            dict(interactive, task_id="I-soft-%d" % i)
+            for i in range(4)
+        ]
+        tasks = batches + interactives
+    elif kind not in ("competition", "batch-only"):
+        raise JointSchemaError("unknown policy counterexample %r" % kind)
+    if kind != "burst":
+        tasks = [batch] if kind == "batch-only" else [batch, interactive]
+    return {
+        **base,
+        "name": "scn-flexible-02/%s" % kind,
+        "variant": kind,
+        "tasks": tasks,
+        "visibility": "post_decision_arrival" if kind == "future" else "visible_at_arrival",
     }
 
 
