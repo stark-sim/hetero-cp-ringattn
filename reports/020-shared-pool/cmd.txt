@@ -1,0 +1,36 @@
+# SharedPool020 实际执行命令
+
+所有命令在仓库根目录执行。预注册 `preregistration.json` 先于真实模型性能运行落盘；离线定向测试不生成性能结论。
+
+```sh
+python3 -B -m unittest -q experiments.bench.tests.test_shared_pool rl.tests.test_shared_pool
+# Ran 9 tests in 0.610s — OK（首轮发现租约事件 kind 参数冲突，修复后通过）
+
+python3 -B -m py_compile experiments/bench/shared_pool.py experiments/bench/tests/test_shared_pool.py rl/shared_pool.py rl/tests/test_shared_pool.py rl/resident.py
+# exit 0
+
+python3 -B -m experiments.bench.shared_pool --model-dir models/Qwen2-0.5B --out reports/020-shared-pool --seed 7 --batches 4 --prompts 1 --held 8 --repeats 2
+python3 -B -m experiments.bench.shared_pool --check --out reports/020-shared-pool
+```
+
+真实标准输出/错误保存为 `runtime.log`，raw 为 `raw/run.json`，摘要以 raw 复算生成。
+
+实际有效测量在 564.86 秒内完成全部 8 个 run；每个 run 的逐臂 JSON 摘要见 `runtime.log`。首轮最终校验因把“另一并发 KV 仍活动”误判为“本 KV 未释放”而 exit 1，原始 raw/log 保存在 `invalid/final-validator/`。未重跑模型，修正检查器后同一 raw 通过 `validate()`，最终只改 verdict/failure 元数据。
+
+最终实际复核：
+
+```sh
+python3 -B -m experiments.bench.shared_pool --check --out reports/020-shared-pool
+# 020: isolation, four arms, events, samples, quality, device seconds, and cleanup agree
+
+python3 -B -m unittest -q experiments.bench.tests.test_shared_pool rl.tests.test_shared_pool
+# Ran 11 tests in 0.664s — OK
+
+python3 -B -m py_compile experiments/bench/shared_pool.py experiments/bench/tests/test_shared_pool.py rl/shared_pool.py rl/tests/test_shared_pool.py rl/resident.py
+# exit 0
+
+python3 -B -m unittest -q rl.tests.test_resident rl.tests.test_dynamic
+# Ran 13 tests in 1.258s — OK
+```
+
+最终输出见 `verification.log`，证据边界见 `verification.md`。此前基础摘要和 KV registry 的三次开发失败也保留在 `invalid/`，未计入两轮有效重复。

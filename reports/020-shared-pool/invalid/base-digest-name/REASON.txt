@@ -1,0 +1,1 @@
+Invalid development load: base SHA256 included the LoRA-added .base path component. No online request or RL batch executed. Canonical-name fix and regression test preceded the valid run.

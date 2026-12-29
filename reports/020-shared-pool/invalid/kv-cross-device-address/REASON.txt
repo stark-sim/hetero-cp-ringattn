@@ -1,0 +1,1 @@
+Invalid development run: fixed CPU rollout and MPS online had equal numeric data_ptr values on different devices. KV registry now scopes storage identity by device; same-device aliases still fail. Excluded from valid repetitions.

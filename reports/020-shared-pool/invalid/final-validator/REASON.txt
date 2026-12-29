@@ -1,0 +1,1 @@
+All eight real runs completed. Initial final validation incorrectly required global active_kv=0 at each individual cache release. Original failed-verdict raw is preserved here; final raw changes only verdict/failure metadata after the corrected validator passed all measurements.

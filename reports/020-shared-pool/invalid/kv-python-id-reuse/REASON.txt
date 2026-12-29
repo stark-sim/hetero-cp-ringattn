@@ -1,0 +1,1 @@
+Development failure: diagnostic showed equal Python tensor ids with empty device+storage intersection. Registry now retains live tensor wrappers until release to prevent id reuse; excluded from valid repetitions.

@@ -1,0 +1,1 @@
+Complete real control/recovery run retained as development evidence: OnlineTrace.model kept the persistent MPS model alive, so post-cleanup current memory stayed near the full model size. Protocol measurements passed; cleanup ownership and validation were fixed before the final run.

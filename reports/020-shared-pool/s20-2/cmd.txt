@@ -1,0 +1,39 @@
+# SharedPool020 S20-2 实际执行命令
+
+所有命令在仓库根目录执行。`s20-2/preregistration.json` 在真实故障/恢复测量前落盘；S20-1 `raw/run.json` 不覆盖。
+
+```sh
+python3 -B -m unittest -q experiments.bench.tests.test_shared_pool_recovery rl.tests.test_shared_pool_recovery
+# Ran 7 tests in 1.045s — OK
+python3 -B -m py_compile experiments/bench/shared_pool_recovery.py experiments/bench/tests/test_shared_pool_recovery.py rl/shared_pool_recovery.py rl/tests/test_shared_pool_recovery.py
+# exit 0
+
+# 同一控制进程持久持有 online 实例，依次启动独立 RL worker PID。
+python3 -B -m experiments.bench.shared_pool_recovery --model-dir models/Qwen2-0.5B --out reports/020-shared-pool/s20-2
+python3 -B -m experiments.bench.shared_pool_recovery --check --out reports/020-shared-pool/s20-2
+```
+
+控制器内部实际 RL worker 形式为：
+
+```sh
+python3 -B -m rl.shared_pool_recovery --worker control --model-dir models/Qwen2-0.5B --out reports/020-shared-pool/s20-2
+python3 -B -m rl.shared_pool_recovery --worker recover --model-dir models/Qwen2-0.5B --out reports/020-shared-pool/s20-2
+python3 -B -m rl.shared_pool_recovery --worker resume --model-dir models/Qwen2-0.5B --out reports/020-shared-pool/s20-2
+```
+
+最终真实运行耗时 174.88 秒，control/recovered 与独立 recover→resume 子进程均 exit 0，`runtime.log` 保存逐臂摘要。checkpoint PID 31433，resume PID 31485；ready batch 2 未重新生成。
+
+最终复核：
+
+```sh
+python3 -B -m experiments.bench.shared_pool_recovery --check --out reports/020-shared-pool/s20-2
+# 020 recovery: TTL, boundary faults, online retry, ready restore, PID, quality, and cleanup agree
+
+python3 -B -m unittest -q experiments.bench.tests.test_shared_pool_recovery rl.tests.test_shared_pool_recovery experiments.bench.tests.test_shared_pool rl.tests.test_shared_pool rl.tests.test_resident rl.tests.test_dynamic rl.tests.test_recovery
+# Ran 36 tests in 0.660s — OK
+
+python3 -B -m py_compile experiments/bench/shared_pool_recovery.py experiments/bench/tests/test_shared_pool_recovery.py rl/shared_pool_recovery.py rl/tests/test_shared_pool_recovery.py
+# exit 0
+```
+
+首次完整运行因 controller 仍持有 online 模型引用，post-cleanup MPS current 未下降；完整保留在 `invalid/controller-model-retention/`。修正所有权后按同一预注册重跑得到最终 raw，最终 controller MPS current=0。详细证据和 checkpoint 空 optimizer state 的预算限制见 `verification.md`。
