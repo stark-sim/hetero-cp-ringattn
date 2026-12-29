@@ -351,13 +351,20 @@ def estimate(
             reasons.append(pending.reason)
 
     feasible = not reasons
-    if externality_mode not in ("none", "count", "opportunity"):
+    if externality_mode not in ("none", "count", "opportunity", "mcoc"):
         raise JointSchemaError("unknown externality_mode %r" % externality_mode)
     if feasible:
-        if externality_mode == "opportunity":
+        # lam=0 zeroes the externality term, so skip its (potentially O(P^2))
+        # computation entirely -- identical score, less work (A1 6.4). This is a
+        # pure short-circuit: it never changes semantics, only avoids waste.
+        if lam == 0.0 or externality_mode == "none":
+            externality_ms = 0.0
+        elif externality_mode == "opportunity":
             externality_ms = _opportunity_cost(
                 per_device, pending_work, now_ms, params
             )
+        elif externality_mode == "mcoc":
+            externality_ms = _mcoc(per_device, pending_work, now_ms, params)
         elif externality_mode == "count":
             externality_ms = _externality(
                 pool, plan, per_device, pending_tasks, params
@@ -582,19 +589,23 @@ def _handoff_bytes(stage_from, stage_to, task, load, pool, device_id, params):
 # --------------------------------------------------------------------------
 
 
-def _opportunity_cost(per_device, pending_work, now_ms, params) -> float:
-    """Added visible wait + lateness caused by occupying the selected devices.
+def _pending_marginals(per_device, pending_work, now_ms):
+    """Per-visible-task marginal harm from occupying the selected devices.
 
-    ``pending_work`` contains only already-arrived entries and their candidates
-    at the same decision instant. Future arrivals are excluded by construction.
+    Returns a list of dicts ``{task_id, arrival_ms, opportunity, added_wait,
+    added_lateness}`` -- one per executable pending entry whose best plan is
+    degraded by the busy window. ``opportunity`` is ``after - before`` where both
+    minimise over the entry's OWN feasible candidates, so a task that can switch
+    to an idle substitute contributes ~0 (substitutability is captured). Future
+    arrivals are excluded by construction (``pending_work`` is already-arrived).
     """
     if not pending_work or not per_device:
-        return 0.0
+        return []
     busy = {
         device: float(entry.get("busy_ms", 0.0))
         for device, entry in per_device.items()
     }
-    total = 0.0
+    marginals = []
     for entry in pending_work:
         executable = [
             c for c in entry.get("candidates") or []
@@ -632,15 +643,80 @@ def _opportunity_cost(per_device, pending_work, now_ms, params) -> float:
         opportunity = after[0] - before[0]
         if opportunity <= 0:
             continue
-        task_id = entry["task_id"]
+        marginals.append({
+            "task_id": entry["task_id"],
+            "arrival_ms": int(task["arrival_ms"]),
+            "opportunity": opportunity,
+            "added_wait": after[1] - before[1],
+            "added_lateness": after[2] - before[2],
+        })
+    return marginals
+
+
+def _opportunity_cost(per_device, pending_work, now_ms, params) -> float:
+    """Sum of every visible task's marginal wait + lateness (v0 mechanism).
+
+    Retained for traceability. Known pathology (A1 diagnosis, claim E): K
+    non-substitutable tasks sharing ONE busy window each contribute the full
+    window and are summed, so the shadow cost grows ~linearly in K even though the
+    window is imposed once and drains serially. See ``_mcoc`` for the corrected,
+    rank-discounted aggregation.
+    """
+    total = 0.0
+    for m in _pending_marginals(per_device, pending_work, now_ms):
+        task_id = m["task_id"]
         params["externality.opportunity.%s.added_wait_ms" % task_id] = _param(
-            round(after[1] - before[1], 6), "projected", "visible-task marginal wait"
+            round(m["added_wait"], 6), "projected", "visible-task marginal wait"
         )
         params["externality.opportunity.%s.added_lateness_ms" % task_id] = _param(
-            round(after[2] - before[2], 6), "projected",
+            round(m["added_lateness"], 6), "projected",
             "visible-task marginal SLO/deadline lateness"
         )
-        total += opportunity
+        total += m["opportunity"]
+    return total
+
+
+def _mcoc(per_device, pending_work, now_ms, params, rank_discount="harmonic") -> float:
+    """Marginal Critical Opportunity Cost (A1 improved externality, v1).
+
+    Same per-task marginal as ``_opportunity_cost`` (substitutability preserved:
+    only tasks whose best plan is degraded -- i.e. for which the selected devices
+    are *critical* -- contribute). The fix is the AGGREGATION: instead of summing
+    the full marginal over all K contending tasks (which over-counts a single
+    shared busy window ~linearly), each task is discounted by ``1/rank`` in
+    arrival order::
+
+        mcoc = sum_{k=1..K} (1/k) * marginal_k
+
+    Rationale: a busy window is imposed ONCE and drains the queue serially, so
+    the head task (rank 1) absorbs the full marginal delay while later tasks wait
+    behind predecessors and their decision is already captured in their own
+    future scoring. The harmonic weight bounds growth to O(log K) instead of O(K)
+    and keeps the term in the SAME units as a single task's lateness, so a fixed
+    ``lam`` no longer has to trade off low- vs high-load regimes -- the failure
+    mode that drove calibration to ``lam=0`` for count/opportunity.
+    """
+    marginals = _pending_marginals(per_device, pending_work, now_ms)
+    if not marginals:
+        return 0.0
+    # FIFO rank among contending visible tasks; ties broken by task_id for a
+    # deterministic, order-independent result.
+    ordered = sorted(marginals, key=lambda m: (m["arrival_ms"], m["task_id"]))
+    total = 0.0
+    for rank, m in enumerate(ordered, start=1):
+        weight = 1.0 / rank if rank_discount == "harmonic" else 1.0
+        task_id = m["task_id"]
+        params["externality.mcoc.%s.rank" % task_id] = _param(
+            rank, "projected", "FIFO contention rank (1 = head)"
+        )
+        params["externality.mcoc.%s.weight" % task_id] = _param(
+            round(weight, 6), "projected", "1/rank harmonic discount"
+        )
+        params["externality.mcoc.%s.marginal_ms" % task_id] = _param(
+            round(m["opportunity"], 6), "projected",
+            "substitutability-aware marginal (added wait + lateness)"
+        )
+        total += weight * m["opportunity"]
     return total
 
 

@@ -172,7 +172,10 @@ class L1Scheduler:
         """
         for entry in pending:
             self.refresh(entry, now_ms, active=active, pending=pending)
-        if self.externality_mode == "opportunity":
+        # A second pass makes opportunity/mcoc marginals independent of pending
+        # order. When lam==0 the externality term is zeroed, so the second pass
+        # is pure waste -- skip it (identical decisions, ~2x less candidate work).
+        if self.lam != 0.0 and self.externality_mode in ("opportunity", "mcoc"):
             for entry in pending:
                 self.refresh(entry, now_ms, active=active, pending=pending)
 
