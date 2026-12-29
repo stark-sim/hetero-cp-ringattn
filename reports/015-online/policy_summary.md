@@ -69,6 +69,14 @@ METRICS §15.8 规定预测 signed error 为 `predicted − actual`。A 的 `joi
 
 70 条记录全部存在差异，均值仅差 0.5555 ms，但决策前口径才是调度器在选序/放置时可依据的因果信息；准入后重构把决策时不可知的实际排队当作预测，不能用于校准。`policy_online_analysis._prediction_rows` 现以 `predicted` 块为主口径（`first_token_signed_ms`、`ttft_signed_ms`，二者因到达偏移相消而相等），并把准入后重构单列为 `ttft_reconstruct_signed_ms` 保留衔接。无 `predicted` 块的归档记录自动回退到重构并以 `first_token_signed_ms=None` 标记。`joint-policy-online-audit` 复跑（`raw/policy_online_audit_v3.json`）`recomputed-pass`、0 errors。服务时间、决策前首 token、从到达起算 TTFT 三者分开报告，预测时点均为决策前。
 
+### 决策前预测的缺失边界（A0.2 补正，2026-12-30）
+
+复核发现：在内存中删去一条请求的 `predicted` 块后，`first_token_signed_ms.n=69` 而 `ttft_signed_ms.n=70`——旧 legacy 回退把准入后重构值填进了决策前 TTFT 总体，造成两口径样本数不一致、决策前统计被重构值污染。修正后决策前两项（`first_token_signed_ms`、`ttft_signed_ms`）在缺 `predicted` 块时**同时**为 `None`，重构值只留在 `ttft_reconstruct_signed_ms`；审计对两个决策前项输出 `coverage{population, with_decision_prediction, missing_reason}`。本记录 70 条全部带 `predicted` 块，故 `first_token`/`ttft` 决策前 `n=70`、bias 均 −14.9017，与 v3 一致；差异仅在未来遇到 legacy 归档时不再泄漏。
+
+### 配对归因的顺序无关性（A0.1 补正，2026-12-30）
+
+复核发现：`count_vs_opportunity_attribution` 的配对键此前只用 `externality_mode`，使参考臂 count λ=1 与匹配臂 count λ=0 落入同一 `"count"` 桶、后到者覆盖先到者。正序记录里 λ=0 恰好在 λ=1 之后，结果侥幸正确；把 `runs` 反转后 λ=1 覆盖 λ=0，14/14 条归因全部改变，而 verdict 仍 `recomputed-pass`（配对错误不进 validation_errors）。修正后配对身份为完整策略签名 `(externality_mode, lam, mu)`，opportunity 臂只与**冻结参数匹配的 count λ=0 臂**配对，λ=1 参考臂永不参与；缺臂/重复臂/任务缺失记入 `attribution_notes` 而非静默跳过。证明：对同一 `policy_online_v1.json` 正序与反转序 `audit()`，14 条归因逐条相同、count 身份恒为 `('count', 0.0, 0.5)`。因正序记录本就配对 λ=0，修复对既有数值结论**无影响**，只消除潜在顺序依赖。`joint-policy-online-audit` 复跑（`raw/policy_online_audit_v4.json`）`recomputed-pass`、0 errors、14 归因、0 notes。
+
 ## 边界
 
 本轮证明 StandalonePolicy 的 decision→execution→outcome→release 闭环及新独立轨迹上的实测结果，不证明 opportunity 的收益。CPU/MPS 共享物理内存，样本量小；跨机、协作执行、故障恢复的新臂复测均未做。旧 `online_v1/v2` 与其结论保持不变。

@@ -75,9 +75,84 @@ class PolicyOnlineAnalysisTests(unittest.TestCase):
         del req["predicted"]  # legacy archive shape
         run = {"run_id": "legacy-r1", "requests": [req]}
         row = _prediction_rows(run)[0]
+        # No decision-time prediction exists: BOTH decision-time terms are None,
+        # the reconstruction never leaks into them.
+        self.assertFalse(row["has_decision_prediction"])
         self.assertIsNone(row["first_token_signed_ms"])
-        # ttft_signed degrades to the admission-reconstructed figure.
-        self.assertEqual(row["ttft_signed_ms"], row["ttft_reconstruct_signed_ms"])
+        self.assertIsNone(row["ttft_signed_ms"])
+        # The reconstruction still lives in its own dedicated term.
+        self.assertEqual(row["ttft_reconstruct_signed_ms"], -10.0)
+
+    def test_attribution_is_independent_of_run_order(self):
+        """Reversing the run list must not change the paired attribution."""
+        tasks = [_task("b", "batch", 0), _task("i", "interactive", 20, 90)]
+        # Include a count lam=1 reference arm so a mode-only key would collide
+        # with the matched count lam=0 arm depending on order.
+        def _run(mode, lam, repeat, tag):
+            return {
+                "run_id": "h-r%d-%s-lam%g" % (repeat, tag, lam),
+                "trace_id": "policy-holdout", "policy": "l1-joint",
+                "repeat": repeat, "lam": lam, "externality_mode": mode,
+                "occupancy_after": {},
+                "requests": [
+                    dict(_request(t), decision_basis={
+                        "externality_mode": mode, "lam": lam, "mu": 0.5})
+                    for t in tasks
+                ],
+            }
+        forward = []
+        rev_src = []
+        for repeat in (1, 2):
+            forward += [
+                _run("count", 1.0, repeat, "ref"),
+                _run("count", 0.0, repeat, "frozen"),
+                _run("opportunity", 0.0, repeat, "frozen"),
+            ]
+        rev_src = list(reversed(forward))
+        freeze = {"frozen_for_real_execution": {
+            "externality_mode": "opportunity", "lam": 0.0, "mu": 0.5}}
+        original = {"traces": {"holdout": [_task("old", "batch", 0)]}}
+        def _real(runs):
+            return {"traces": {"policy-holdout": tasks}, "runs": runs,
+                    "observation_window_ms": 1000, "first_table": [],
+                    "mac_coordination": {"holder": "OnlineB"}}
+        a_fwd = audit(_real(forward), freeze, original)["count_vs_opportunity_attribution"]
+        a_rev = audit(_real(rev_src), freeze, original)["count_vs_opportunity_attribution"]
+        self.assertEqual(a_fwd, a_rev)
+        # Every attribution pairs the frozen count lam=0 arm, never the lam=1 ref.
+        for row in a_fwd:
+            self.assertEqual(row["count_arm"]["identity"], ["count", 0.0, 0.5])
+            self.assertEqual(row["opportunity_arm"]["identity"], ["opportunity", 0.0, 0.5])
+        self.assertEqual(len(a_fwd), 4)  # 2 repeats x 2 tasks
+
+    def test_ambiguous_or_missing_paired_arm_is_reported(self):
+        tasks = [_task("b", "batch", 0)]
+        def _run(mode, lam, repeat, tag):
+            return {
+                "run_id": "h-r%d-%s" % (repeat, tag), "trace_id": "policy-holdout",
+                "policy": "l1-joint", "repeat": repeat, "lam": lam,
+                "externality_mode": mode, "occupancy_after": {},
+                "requests": [dict(_request(t), decision_basis={
+                    "externality_mode": mode, "lam": lam, "mu": 0.5}) for t in tasks],
+            }
+        # repeat 1: two identical count lam=0 arms -> ambiguous; repeat 2: no count arm.
+        runs = [
+            _run("opportunity", 0.0, 1, "opp"),
+            _run("count", 0.0, 1, "c1"),
+            _run("count", 0.0, 1, "c2"),
+            _run("opportunity", 0.0, 2, "opp"),
+        ]
+        freeze = {"frozen_for_real_execution": {
+            "externality_mode": "opportunity", "lam": 0.0, "mu": 0.5}}
+        original = {"traces": {"holdout": [_task("old", "batch", 0)]}}
+        real = {"traces": {"policy-holdout": tasks}, "runs": runs,
+                "observation_window_ms": 1000, "first_table": [],
+                "mac_coordination": {"holder": "OnlineB"}}
+        result = audit(real, freeze, original)
+        self.assertEqual(result["count_vs_opportunity_attribution"], [])
+        reasons = {n["repeat"]: n["reason"] for n in result["attribution_notes"]}
+        self.assertEqual(reasons[1], "ambiguous-or-missing-paired-arm")
+        self.assertEqual(reasons[2], "ambiguous-or-missing-paired-arm")
 
 
 if __name__ == "__main__":

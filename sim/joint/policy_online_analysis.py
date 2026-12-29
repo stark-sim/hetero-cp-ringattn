@@ -145,10 +145,12 @@ def _prediction_rows(run):
             row["first_token_signed_ms"] = float(p_first) - float(request["first_token_ms"])
             row["ttft_signed_ms"] = (float(p_first) - arrival) - float(request["ttft_ms"])
         else:
-            # Legacy records without a predicted block fall back to the
-            # reconstruction, flagged by first_token_signed_ms = None.
+            # Legacy records without a predicted block carry no decision-time
+            # prediction; the admission reconstruction stays in its own term and
+            # must never enter the decision-time populations.
             row["first_token_signed_ms"] = None
-            row["ttft_signed_ms"] = reconstruct_ttft - float(request["ttft_ms"])
+            row["ttft_signed_ms"] = None
+        row["has_decision_prediction"] = p_first is not None
         rows.append(row)
     return rows
 
@@ -190,27 +192,73 @@ def audit(real: Dict[str, Any], freeze: Dict[str, Any], original: Dict[str, Any]
         errors.append("policy-holdout duplicates original holdout")
     prediction_holdout = [r for r in prediction_rows if r["run_id"] in {run["run_id"] for run in holdout_runs}]
     prediction = {}
+    total_rows = len(prediction_holdout)
+    with_decision_pred = sum(1 for r in prediction_holdout if r.get("has_decision_prediction"))
     for term in ("service_signed_ms", "first_token_signed_ms", "ttft_signed_ms",
                  "ttft_reconstruct_signed_ms"):
         values = [r[term] for r in prediction_holdout if r.get(term) is not None]
-        prediction[term] = {
+        entry = {
             "n": len(values), "bias_ms": sum(values) / len(values) if values else None,
             "mae_ms": sum(abs(v) for v in values) / len(values) if values else None,
         }
+        if term in ("first_token_signed_ms", "ttft_signed_ms"):
+            # Decision-time terms: coverage is bounded by records that carry a
+            # `predicted` block; missing ones must never be filled by the
+            # admission reconstruction.
+            entry["coverage"] = {
+                "population": total_rows, "with_decision_prediction": with_decision_pred,
+                "missing_reason": "legacy record without policy_api.decision_detail `predicted` block",
+            }
+        prediction[term] = entry
 
     attribution = []
-    by_repeat = {}
+    attribution_notes = []
+    frozen_mode = frozen["externality_mode"]
+    frozen_lam = float(frozen["lam"])
+    frozen_mu = float(frozen["mu"])
+    # Pair identity is the FULL policy signature (externality_mode, lam, mu), not
+    # mode alone: count lam=1 (reference baseline) and count lam=0 (the arm
+    # matched to the frozen opportunity parameters) are distinct policies and
+    # must never collapse into one bucket. Pairing must be independent of the
+    # order in which runs appear in the record.
+    by_identity: Dict[Any, Dict[tuple, List[Dict[str, Any]]]] = {}
     for run in holdout_runs:
-        if run["policy"] == "l1-joint":
-            by_repeat.setdefault(run.get("repeat"), {})[_mode_lam(run)[0]] = run
-    for repeat, arms in sorted(by_repeat.items()):
-        if "count" not in arms or "opportunity" not in arms:
+        if run["policy"] != "l1-joint":
             continue
-        count = {r["task_id"]: r for r in arms["count"]["requests"]}
-        for request in arms["opportunity"]["requests"]:
-            other = count[request["task_id"]]
+        mode, lam = _mode_lam(run)
+        basis = (run["requests"][0].get("decision_basis") or {}) if run["requests"] else {}
+        mu = float(basis.get("mu", frozen_mu))
+        ident = (mode, lam, mu)
+        by_identity.setdefault(run.get("repeat"), {}).setdefault(ident, []).append(run)
+    opp_ident = (frozen_mode, frozen_lam, frozen_mu)
+    count_ident = ("count", frozen_lam, frozen_mu)
+    for repeat in sorted(by_identity, key=lambda r: (r is None, r)):
+        arms = by_identity[repeat]
+        opp_runs = arms.get(opp_ident, [])
+        count_runs = arms.get(count_ident, [])
+        if len(opp_runs) != 1 or len(count_runs) != 1:
+            attribution_notes.append({
+                "repeat": repeat,
+                "reason": "ambiguous-or-missing-paired-arm",
+                "opportunity_runs": [r["run_id"] for r in opp_runs],
+                "count_runs": [r["run_id"] for r in count_runs],
+            })
+            continue
+        opp_run = opp_runs[0]
+        count_run = count_runs[0]
+        count_by_task = {r["task_id"]: r for r in count_run["requests"]}
+        for request in sorted(opp_run["requests"], key=lambda r: r["task_id"]):
+            other = count_by_task.get(request["task_id"])
+            if other is None:
+                attribution_notes.append({
+                    "repeat": repeat, "task_id": request["task_id"],
+                    "reason": "task-missing-in-count-arm",
+                })
+                continue
             attribution.append({
                 "repeat": repeat, "task_id": request["task_id"],
+                "count_arm": {"run_id": count_run["run_id"], "identity": list(count_ident)},
+                "opportunity_arm": {"run_id": opp_run["run_id"], "identity": list(opp_ident)},
                 "count_device": other.get("device"), "opportunity_device": request.get("device"),
                 "count_ttft_ms": other.get("ttft_ms"), "opportunity_ttft_ms": request.get("ttft_ms"),
                 "delta_ttft_ms": None if request.get("ttft_ms") is None or other.get("ttft_ms") is None else request["ttft_ms"] - other["ttft_ms"],
@@ -228,5 +276,6 @@ def audit(real: Dict[str, Any], freeze: Dict[str, Any], original: Dict[str, Any]
         "first_table_recomputed": _aggregate(rows),
         "policy_holdout_prediction": prediction,
         "count_vs_opportunity_attribution": attribution,
+        "attribution_notes": attribution_notes,
         "mac_coordination": real.get("mac_coordination", real.get("performance_lock", "not_recorded")),
     }
