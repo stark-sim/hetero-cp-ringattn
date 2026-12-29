@@ -607,3 +607,49 @@ prefill_start/prefill_end/first_token/decode_start/decode_end/finished/error`）
 ### 15.6 V3 真机对照（条件执行）
 
 - 前置探针（ssh 连通、GPU/加速卡可用）通过后才执行；本轮结论为 `blocked (scope)`：white/pearl 连通与算力满足，但 decision→executor 适配器超出 015 第一轮（rust/ 零改动约束），真机闭环与 021 校准合并下一轮。
+
+### 15.7 第二轮修订（2026-12-29，优先于 §15.1–15.6）
+
+首轮报告保留原样。第二轮输出在 reports/015-round2，使用新口径，禁止跨轮直接比较。主表与消融均以 λ=1、μ=0.5、最多三设备为基准。影子代价只计其他待调度任务中所有空闲可行方案都必须用到该设备的任务数。SLO 风险含已等时间。通信按组内最慢方向，合成计算耗时按最慢分片和每步最慢设备估计。共享假设下的仿真残差不能验证预测能力。
+
+Min-CP 在当前可执行方案中先最少设备再最早完成，EFT 只看完成时间。静态分区把最大预算设备划给批任务，其余处理交互。动作指纹忽略 defer，只有全量完成的策略参加总完成时刻排序，平局全部列出。仅同一场景单轴变化下的严格两两反转记入 ranking_flips。离线参照仅用于独占单域、同一任务集且双方全部完成的情形。SLO 表单列有 TTFT 目标的请求，设备秒为整组总量。预测 queue_ms 是决策到准入的增量，不含此前等待。
+
+E2 根据 005 原始保留字节和 coordinator 请求号映射 Mac/laptop，模型 qwen2-0.5b。按臂拟合，偶数索引留出，报告仅统计留出行，设备级预测仍待独立数据。新真机结果按具体执行后端、实际输出和计时范围单列。
+
+### 15.8 稀缺策略与冻结真机联调（2026-12-29）
+
+第三轮策略证据在 `reports/015-policy`，真机原始记录由 B 写入 `reports/015-online/raw/policy_online_v1.json`。首轮单设备规则固定 `max_group=1`。FCFS+first-fit 固定选序和放置；order-only 仅改选序；FCFS+EFT 固定队首、仅改放置；联合规则同时选序和放置。EFT 与联合规则不直接相减归因，externality/risk 消融在同一联合规则内进行。
+
+硬容量稀缺是空闲可行设备集合只有一个；软稀缺是多个设备可执行但只有子集能满足请求时限。`required_devices` 仍表示硬交集，不把事后时限结果写入在线可行性。计数外部性沿用 §15.7。机会成本只遍历决策时已经到达且仍在 pending 的任务，定义为占用候选设备后这些任务最优可见方案的 `Σ(新增预计完成等待 + 新增 SLO/deadline 超限)`；新增等待和超限分别记录在 `estimate.params`。决策时尚未到达的请求不进入候选刷新或机会成本，同刻反例只能作为延迟到达轨迹的事后反事实。
+
+真机参数协议：只使用独立服务画像和 calibration 轨迹，在预先声明的 λ 网格上以交互达标数、批任务最长等待、设备秒、较小 λ 的顺序选择；risk μ 与饥饿上限同时冻结。已看过原 holdout 后不得再把它作为调参后的盲验。冻结后构造不同的 `policy-holdout`，先跑 calibration 验证调用链，再运行冻结配置；不得根据新留出结果回改。原始 `run_id/policy/task_id/decision_id` 串联事件，A 从任务 SLO、逐请求事件和资源终态独立复算，不直接采用执行器汇总。
+
+真机合格吞吐只计有 TTFT 目标且在统一观察窗口内达标的交互请求，无时限请求单列。设备秒为已完成请求实际服务时间之和；决策耗时为逐请求 `decision_ms` 之和。count 与 opportunity 只有决策序列不同才可把结果差异归因于机制；λ=0 时 externality 数值不生效，即使耗时或测量波动不同也不得宣称机制收益。预测 signed error 为 predicted−actual，service 与 TTFT 分开报告 bias/MAE/n；仿真自洽残差不计入真机误差。
+
+## 16. 016 跨机、KV wire 与 ring 口径
+
+Mac 控制器在同一 `perf_counter` 时间轴记录 `arrival/send/first-received/finish/release` 和 roundtrip；远端只报告本机单调时钟的 `remote_ttft_ms/service_ms`。禁止相减不同机器的本地时钟，不把 Mac roundtrip 当作远端服务时间。动态选择使用预注册轮转顺序下 3 次 Mac roundtrip 的中位数，进程/模型启动不计入请求 roundtrip；小样本中位数只描述本次设备、链路和负载。
+
+KV 交接分别记录导出、实际传输、导入、prefill 和接续 decode，传输字节来自实际 wire/manifest 记录，不用 token 估算冒充实测。ring 的 prefill received micro_block 合计只代表指定 worker 日志方向，不是全网总字节；hop、SyncGlobalSeqLen 和 reserved/released bytes 分别核对。HF 独立/KV 以同实现 token id 对齐，Rust ring 以 standalone Rust 文本对齐，两种等价证明不混用。
+
+正常 ring 请求要求 `group_state=released` 且 `reserved_bytes=released_bytes`。注入失败若 `group_state=failed、released_bytes=[]`，只能记录后续精确 PID 进程 teardown 和控制器占用清空，不得写成 ring 内正常释放。故障触发标为 synthetic，真实 EOF/QUIC/predecessor 错误和独立回退执行分别记录；回退成功不抵销失败释放缺口。
+
+## 19. 019 动态调度、重派与恢复守恒
+
+动态放置同时保存 ready queue 深度、learner busy、quota、理由和实际设备；固定配置不得改名 dynamic。常规逐批及终态使用 `generated=accepted+discarded+pending`，consumed 按稳定 sample id 去重；终态要求 pending/ready/active lease/rollout/learner 占用为零。backpressure、TTL discard 和永久 stale discard 分开计数，未触发项不得写成已验证。
+
+恢复账本区分实际执行与唯一发布：`executed=accepted+expired+unpublished`（本 recovered 轨迹）；唯一发布 `generated=accepted+discarded+pending`。发布前失败计 unpublished，ack 重放计 duplicate_publications，均不得重复增加 generated 或 consumed。重派保持 sample id、增加 attempt id；终态核对 lost=0、duplicate_consumption=0。
+
+checkpoint/resume 必须记录不同 PID、模型/AdamW/版本/ledger、非空 ready queue 与下一批。恢复窗口包含独立命令间外部间隔，只描述可用性，不作性能指标。恢复或动态组与对照的固定留出质量分开报告；同分或单次耗时差异不构成质量、吞吐或恢复收益。
+
+## 20. 020 共享池隔离、设备秒与恢复口径
+
+每次运行区分 frozen online、rollout actor 和 learner 实例。online 无 adapter；actor/learner 基础权重和 LoRA 存储独立，只有 learner LoRA 属于持续 AdamW。基础 tensor 对象/存储交集、初末 SHA256、adapter/optimizer identity 和 KV tensor/data_ptr/device/shape/dtype/bytes 进入 raw。活动 KV identity 不得相交，终态逐操作注销；函数内 `post_cleanup` 的非零 RSS/MPS driver 原样保留，不解释为进程全部内存或可用显存归零。
+
+四臂均为正常独立 online decode，不用 ring。fixed 不迁移，online-priority 只给 learner 在线优先租约，idle-borrow 仅在 pending/active 均为空时借用，elastic-shared 只使用当时可见 pending/active/SLO/backlog。借用批、pause、reclaim request/release、MPS owner/waiter 和在线 reclaim wait 分开计数；online-priority 的 0 回收触发是未触发边界，不补造事件。
+
+在线合格吞吐按固定观察窗口内满足 TTFT SLO 的请求计；设备秒按 online/rollout/learner/evaluation 的真实执行区间逐 CPU/MPS 求和，不能用 wall time 替代。MPS lease 秒、adapter sync、切换等待与 reclaim wait 单列，同一 MPS 执行区间不得重叠。CPU learner 与 MPS learner 的最终 adapter 分组报告，不把设备数值差异写成调度质量提升。
+
+恢复继续区分唯一发布 `generated=accepted+discarded+pending` 与实际执行 `executed=accepted+expired+unpublished`（本 recovered 轨迹）；执行前失败计 preexecute failure 且不产生样本，ack 重放只增加 duplicate_publications。online retry 必须保持逻辑 request、online PID/实例和参考输出，失败未发布输出与重试输出分别保存。
+
+checkpoint 需直接报告 optimizer state entries/tensors/steps。若 checkpoint 时 `state_entries=0、steps=[]`，只验证空 state、超参数、LoRA、版本和队列恢复，不宣称非空 AdamW moment 恢复。online 连续性用控制进程单调时钟，跨进程恢复窗口只用 wall clock 且含外部间隔；恢复成功、相同 SLO 或质量不构成性能优势。
