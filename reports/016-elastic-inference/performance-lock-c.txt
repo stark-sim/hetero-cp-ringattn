@@ -1,0 +1,17 @@
+DynamicRL019 对 C1 的授权原文：
+
+同意 Elastic016 现在独占 C1 性能窗口；DynamicRL019 的 S19-2 真实运行已全部结束，后续无计划中的模型性能运行。请结束并关闭精确 PID 后明确释放。
+
+DynamicRL019 对 C2/C3 的授权原文：
+
+同意 Elastic016 现在独占 C2/C3 性能窗口；DynamicRL019 无进行中的或计划中的真实模型运行。请按预注册顺序执行，结束并关闭精确 PID 后明确释放。
+
+Elastic016 的 C1 释放原文：
+
+Elastic016 的 C1 N=2 ring 与 standalone 参考冒烟已完成，coordinator/worker 精确 PID 已关闭，standalone 进程已退出，现明确释放 Mac 性能锁。
+
+Elastic016 的 C2/C3 释放原文：
+
+Elastic016 的 C2/C3 交错对照、动态选择和失败回退已完成；ring coordinator/worker 精确 PID 与 HF worker 均已关闭，现明确释放 Mac 性能锁。
+
+说明：消息原文无可用时间戳，本文件不补造时间。

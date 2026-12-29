@@ -1,0 +1,27 @@
+python3 ~/.agents/skills/infrastructure-inventory/scripts/lookup.py white --from mac-local
+python3 ~/.agents/skills/infrastructure-inventory/scripts/lookup.py laptop --from mac-local
+
+python3 -B -m unittest experiments.bench.tests.test_elastic -v
+
+python3 -B -m experiments.bench.elastic \
+  --out reports/016-elastic-inference/raw/cross-host-v4 \
+  --node white=/home/stark/miniconda3/envs/comfyenv/bin/python=/home/stark/.cache/huggingface/hub/models--Qwen--Qwen2-0.5B/snapshots/91d2aff3f957f99e4c74c962f2f408dcc88a18d8=cuda \
+  --node laptop=/home/stark/miniconda3/envs/vllm-v1/bin/python=/home/stark/models/Qwen2-0.5B=cuda \
+  --reference white --other laptop --tokens 12
+
+python3 -B -m unittest experiments.bench.tests.test_elastic experiments.bench.tests.test_kv_wire -v
+
+python3 -B -m experiments.bench.elastic_handoff \
+  --out reports/016-elastic-inference/raw/kv-handoff-v2 \
+  --node white=/home/stark/miniconda3/envs/comfyenv/bin/python=/home/stark/.cache/huggingface/hub/models--Qwen--Qwen2-0.5B/snapshots/91d2aff3f957f99e4c74c962f2f408dcc88a18d8=cuda \
+  --node laptop=/home/stark/miniconda3/envs/vllm-v1/bin/python=/home/stark/models/Qwen2-0.5B=cuda \
+  --tokens 12
+
+python3 -B -m experiments.bench.elastic_ring \
+  --out reports/016-elastic-inference/raw/ring-smoke-v1 --tokens 4
+
+python3 -B -m experiments.bench.elastic_dynamic \
+  --out reports/016-elastic-inference/raw/dynamic-v3 \
+  --node white=/home/stark/miniconda3/envs/comfyenv/bin/python=/home/stark/.cache/huggingface/hub/models--Qwen--Qwen2-0.5B/snapshots/91d2aff3f957f99e4c74c962f2f408dcc88a18d8=cuda \
+  --node laptop=/home/stark/miniconda3/envs/vllm-v1/bin/python=/home/stark/models/Qwen2-0.5B=cuda \
+  --tokens 12

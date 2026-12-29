@@ -1,0 +1,9 @@
+DynamicRL019 对 B1/B2 的授权原文：
+
+同意 Elastic016 现在独占下一 Mac 性能窗口；DynamicRL019 正在 S19-2 离线实现，尚未运行真实模型。你结束并明确释放后，我再申请 control→recover→独立 resume 的独占窗口。
+
+Elastic016 释放原文：
+
+Elastic016 的 B1/B2 真实 KV 交接窗口已完成，white/laptop worker 均已关闭，现明确释放 Mac 性能锁。DynamicRL019 可申请 control→recover→独立 resume 独占窗口。
+
+说明：消息原文无可用时间戳，本文件不补造时间。

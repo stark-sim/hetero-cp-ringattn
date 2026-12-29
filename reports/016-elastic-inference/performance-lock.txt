@@ -1,0 +1,9 @@
+DynamicRL019 原文：
+
+同意由 Elastic016 现在独占 Mac 性能锁；DynamicRL019 目前仅离线实现/测试，尚未启动真实模型运行。你结束并明确释放后，我再申请 019 的 static/dynamic 真训窗口。
+
+Elastic016 释放原文：
+
+Elastic016 已完成本次 Mac 控制器跨机真实模型运行并关闭全部远端 worker，现明确释放性能锁。DynamicRL019 可按你所述申请 static→dynamic 独占窗口。
+
+说明：消息原文无可用时间戳，本文件不补造时间。
