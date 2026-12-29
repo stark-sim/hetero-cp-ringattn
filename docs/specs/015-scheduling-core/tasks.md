@@ -47,4 +47,4 @@
 
 ## 2026-12-30 第四轮（交接 P0 修复）
 
-- [x] **A0 预测误差方向对齐**：审计口径 `predicted − actual`（§15.8）与旧 raw `prediction_error_ms`（`actual − predicted`）逐条对账。新留出 70 条：service bias −25.3846 ms、MAE 26.9252；first-token bias −14.3462 ms、MAE 15.2495；两口径绝对值一致仅反号。`joint-policy-online-audit` 复跑（`raw/policy_online_audit_v2.json`）prediction 块与 v1 逐字段一致，`recomputed-pass`。执行器写侧方向留待 B0；报告与 METRICS 已固化换算说明。
+- [x] **A0 预测误差方向与时点对齐**：审计与报告口径统一为 METRICS §15.8 的 `predicted − actual`；旧 raw `prediction_error_ms`（`actual − predicted`）逐条对账。新留出 70 条：service bias −25.3846、MAE 26.9252。复核发现首 token/TTFT 混用预测时点——纠正为**决策前** `predicted.first_token_ms` 口径（bias −14.9017、MAE 15.7081），准入后重构（−14.3462、15.2495）单列仅作对账。`policy_online_analysis._prediction_rows` 输出 `first_token_signed_ms`/`ttft_signed_ms`（决策前）+ `ttft_reconstruct_signed_ms`，无 `predicted` 块回退并标记。`joint-policy-online-audit` 复跑（`raw/policy_online_audit_v3.json`）`recomputed-pass` 0 errors。测试夹具加决策前 `predicted` 块使两口径可区分，sim 344 项 OK。执行器写侧方向留待 B0。

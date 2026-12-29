@@ -124,15 +124,32 @@ def _prediction_rows(run):
     for request in run["requests"]:
         if request.get("status") != "finished":
             continue
+        arrival = float(request["arrival_ms"])
         selected = next(c for c in request["candidates"] if c["plan"]["devices"] == [request["device"]])
-        first = max(float(e["first_token_ms"]) for e in selected["estimate"]["per_device"].values())
-        task = next(t for t in run.get("_trace_tasks", []) if t["task_id"] == request["task_id"])
-        predicted_ttft = float(request["admission_ms"]) - float(task["arrival_ms"]) + first
-        rows.append({
+        first = max(float(e["first_token_ms"]) for e in selected["estimate"].get("per_device", {}).values())
+        # Admission-reconstructed TTFT uses the *actual* admission delay, not
+        # known at decision time; kept only to reconcile pre-fix audit figures.
+        reconstruct_ttft = float(request["admission_ms"]) - arrival + first
+        row = {
             "run_id": run["run_id"], "task_id": request["task_id"],
+            # service_ms is a queue-independent plan term, so the raw
+            # predicted_service_ms is already the decision-time estimate.
             "service_signed_ms": float(request["predicted_service_ms"]) - float(request["service_ms"]),
-            "ttft_signed_ms": predicted_ttft - float(request["ttft_ms"]),
-        })
+            "ttft_reconstruct_signed_ms": reconstruct_ttft - float(request["ttft_ms"]),
+        }
+        # Primary first-token / TTFT terms use the decision-time absolute
+        # prediction from policy_api.decision_detail (predicted block), which
+        # already folds in the queue the policy expected before admission.
+        p_first = (request.get("predicted") or {}).get("first_token_ms")
+        if p_first is not None:
+            row["first_token_signed_ms"] = float(p_first) - float(request["first_token_ms"])
+            row["ttft_signed_ms"] = (float(p_first) - arrival) - float(request["ttft_ms"])
+        else:
+            # Legacy records without a predicted block fall back to the
+            # reconstruction, flagged by first_token_signed_ms = None.
+            row["first_token_signed_ms"] = None
+            row["ttft_signed_ms"] = reconstruct_ttft - float(request["ttft_ms"])
+        rows.append(row)
     return rows
 
 
@@ -173,8 +190,9 @@ def audit(real: Dict[str, Any], freeze: Dict[str, Any], original: Dict[str, Any]
         errors.append("policy-holdout duplicates original holdout")
     prediction_holdout = [r for r in prediction_rows if r["run_id"] in {run["run_id"] for run in holdout_runs}]
     prediction = {}
-    for term in ("service_signed_ms", "ttft_signed_ms"):
-        values = [r[term] for r in prediction_holdout]
+    for term in ("service_signed_ms", "first_token_signed_ms", "ttft_signed_ms",
+                 "ttft_reconstruct_signed_ms"):
+        values = [r[term] for r in prediction_holdout if r.get(term) is not None]
         prediction[term] = {
             "n": len(values), "bias_ms": sum(values) / len(values) if values else None,
             "mae_ms": sum(abs(v) for v in values) / len(values) if values else None,

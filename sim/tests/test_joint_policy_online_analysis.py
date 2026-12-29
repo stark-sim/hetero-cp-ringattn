@@ -15,10 +15,15 @@ def _task(task_id, cls, arrival, slo=None):
 
 
 def _request(task, device="mps"):
+    arrival = task["arrival_ms"]
     return {
         "task_id": task["task_id"], "device": device, "status": "finished",
-        "admission_ms": task["arrival_ms"] + 10.0, "service_ms": 200.0,
+        "arrival_ms": arrival, "admission_ms": arrival + 10.0, "service_ms": 200.0,
         "predicted_service_ms": 190.0, "ttft_ms": 80.0, "decision_ms": 0.2,
+        "first_token_ms": arrival + 80.0,
+        # Decision-time absolute prediction (arrival clock): predicts the first
+        # token 5 ms early, independent of the actual admission delay.
+        "predicted": {"first_token_ms": arrival + 75.0, "service_ms": 190.0},
         "decision_basis": {"externality_mode": "opportunity", "lam": 0.0, "mu": 0.5},
         "candidates": [{
             "plan": {"devices": [device]},
@@ -53,8 +58,26 @@ class PolicyOnlineAnalysisTests(unittest.TestCase):
         self.assertEqual(result["runs"][0]["interactive_goodput_per_s"], 1.0)
         self.assertEqual(result["runs"][0]["batch_wait_max_ms"], 10.0)
         self.assertEqual(result["policy_holdout_prediction"]["service_signed_ms"]["bias_ms"], -10.0)
-        self.assertEqual(result["policy_holdout_prediction"]["ttft_signed_ms"]["bias_ms"], -10.0)
+        # Decision-time prediction (predicted block) differs from the
+        # admission-reconstructed figure, proving the two timepoints are kept
+        # separate rather than mixing in the actual admission delay.
+        self.assertEqual(result["policy_holdout_prediction"]["first_token_signed_ms"]["bias_ms"], -5.0)
+        self.assertEqual(result["policy_holdout_prediction"]["ttft_signed_ms"]["bias_ms"], -5.0)
+        self.assertEqual(result["policy_holdout_prediction"]["ttft_reconstruct_signed_ms"]["bias_ms"], -10.0)
+        self.assertNotEqual(result["policy_holdout_prediction"]["ttft_signed_ms"]["bias_ms"],
+                            result["policy_holdout_prediction"]["ttft_reconstruct_signed_ms"]["bias_ms"])
         self.assertNotEqual(result["first_table_recomputed"], real["first_table"])
+
+    def test_legacy_record_without_predicted_block_falls_back(self):
+        from sim.joint.policy_online_analysis import _prediction_rows
+        task = _task("b", "batch", 0)
+        req = _request(task)
+        del req["predicted"]  # legacy archive shape
+        run = {"run_id": "legacy-r1", "requests": [req]}
+        row = _prediction_rows(run)[0]
+        self.assertIsNone(row["first_token_signed_ms"])
+        # ttft_signed degrades to the admission-reconstructed figure.
+        self.assertEqual(row["ttft_signed_ms"], row["ttft_reconstruct_signed_ms"])
 
 
 if __name__ == "__main__":

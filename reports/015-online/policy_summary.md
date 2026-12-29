@@ -58,7 +58,16 @@ METRICS §15.8 规定预测 signed error 为 `predicted − actual`。A 的 `joi
 | 审计 `predicted − actual`（本文，§15.8） | + | **−25.3846** | 26.9252 |
 | 旧 raw `prediction_error_ms` `actual − predicted` | 反 | +25.3846 | 26.9252 |
 
-两口径绝对值与 MAE 完全一致，仅符号相反；`predicted_service_ms` 与绝对 `predicted.service_ms` 零偏差。负值表示引擎**低估**了实际服务时间。首 token 口径同理为 `predicted − actual`，均值 −14.3462 ms、MAE 15.2495 ms。`joint-policy-online-audit` 复跑（`raw/policy_online_audit_v2.json`）的 prediction 块与既有 `policy_online_audit_v1.json` 逐字段一致。服务时间、首 token 时刻、从到达起算的 TTFT 三者分开报告，预测均发生于准入前决策点。旧 raw 的 `prediction_error_ms` 按此说明换算，不重跑真机。
+两口径绝对值与 MAE 完全一致，仅符号相反；`predicted_service_ms` 与绝对 `predicted.service_ms` 零偏差。负值表示引擎**低估**了实际服务时间。旧 raw 的 `prediction_error_ms` 按此说明换算，不重跑真机。
+
+**首 token 预测时点（A0 复核补正）。** service_ms 是与排队无关的计划项，`predicted_service_ms` 天然就是决策前估计。但 TTFT/首 token 涉及准入时刻，存在两个不同口径，此前审计误将二者混用：
+
+| 首 token 口径 | 预测来源 | bias (ms) | MAE (ms) |
+|---|---|---:|---:|
+| 决策前（正确，本文采用） | `policy_api.decision_detail` 写入 `predicted.first_token_ms`（决策时点 `now_ms`+预测 queue），`− actual` | **−14.9017** | 15.7081 |
+| 准入后重构（仅供与旧数对账） | `(admission_ms − arrival_ms) + candidate.per_device.first_token_ms`，用了**实际**准入延迟 | −14.3462 | 15.2495 |
+
+70 条记录全部存在差异，均值仅差 0.5555 ms，但决策前口径才是调度器在选序/放置时可依据的因果信息；准入后重构把决策时不可知的实际排队当作预测，不能用于校准。`policy_online_analysis._prediction_rows` 现以 `predicted` 块为主口径（`first_token_signed_ms`、`ttft_signed_ms`，二者因到达偏移相消而相等），并把准入后重构单列为 `ttft_reconstruct_signed_ms` 保留衔接。无 `predicted` 块的归档记录自动回退到重构并以 `first_token_signed_ms=None` 标记。`joint-policy-online-audit` 复跑（`raw/policy_online_audit_v3.json`）`recomputed-pass`、0 errors。服务时间、决策前首 token、从到达起算 TTFT 三者分开报告，预测时点均为决策前。
 
 ## 边界
 
