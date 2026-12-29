@@ -19,3 +19,5 @@ third_party_libs/
 !reports/repro_manifest.json
 tmp/repro_run.json
 tmp/repro/
+!reports/LOCAL_ARTIFACTS.md
+!reports/LOCAL_ARTIFACTS.sha256
