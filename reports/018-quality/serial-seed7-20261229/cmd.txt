@@ -1,0 +1,4 @@
+HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false python3 -B -m rl.resident --arms serial --seed 7 --batches 12 --prompts 4 --held 32 --eval-every 4 --out reports/018-quality/serial-seed7-20261229
+python3 -B -m rl.resident --check --out reports/018-quality/serial-seed7-20261229
+python3 -B -m unittest -q rl.tests.test_resident rl.tests.test_task
+python3 -B -m rl.resident --check

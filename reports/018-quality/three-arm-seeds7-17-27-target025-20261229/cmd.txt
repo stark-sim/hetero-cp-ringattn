@@ -1,0 +1,2 @@
+HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false python3 -B -m rl.resident --seeds 7 17 27 --arms serial static pipeline --quality-target 0.25 --batches 12 --prompts 4 --held 32 --eval-every 4 --out reports/018-quality/three-arm-seeds7-17-27-target025-20261229
+python3 -B -m rl.resident --check --out reports/018-quality/three-arm-seeds7-17-27-target025-20261229

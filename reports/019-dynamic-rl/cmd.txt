@@ -1,0 +1,22 @@
+# DynamicRL019 实际执行命令
+
+以下命令均在仓库根目录执行；离线测试未占用 Mac 模型性能锁。
+
+```sh
+python3 -B -m unittest -q rl.tests.test_dynamic
+# Ran 6 tests ... OK
+
+python3 -B -m py_compile rl/dynamic.py rl/tests/test_dynamic.py
+# exit 0
+```
+
+Elastic016 明确释放性能锁后，DynamicRL019 取得独占窗口并实际执行；结束后已释放。真实命令与输出同时保存在 `runtime.log`：
+
+```sh
+python3 -B -m rl.dynamic --model-dir models/Qwen2-0.5B --out reports/019-dynamic-rl --seed 7 --batches 4 --prompts 2 --held 32 --eval-every 4 --queue-capacity 1 --rollout-quota 1 --learner-quota 1 --max-staleness 1
+# static: 32 generated/accepted/consumed, 3 backpressure, 1 AdamW, quality 0.09375 -> 0.09375
+# dynamic: 32 generated/accepted/consumed, 3 backpressure, 3 busy CPU placements, 1 AdamW, quality 0.09375 -> 0.09375
+
+python3 -B -m rl.dynamic --check --out reports/019-dynamic-rl
+# 019: dynamic decisions, samples, versions, quality, and terminal resources agree
+```

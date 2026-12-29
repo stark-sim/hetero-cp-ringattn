@@ -1,0 +1,2 @@
+HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false ~/.venv-vllm-metal/bin/python -B -m rl.resident
+python3 -B -m rl.resident --check

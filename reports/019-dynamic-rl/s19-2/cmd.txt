@@ -1,0 +1,26 @@
+# S19-2 实际命令
+
+仓库根目录执行。离线检查（已完成，11 项包含 S19-1 回归）：
+
+```sh
+python3 -B -m unittest -q rl.tests.test_recovery rl.tests.test_dynamic
+# Ran 11 tests ... OK
+python3 -B -m py_compile rl/recovery.py rl/tests/test_recovery.py
+# exit 0
+```
+
+Elastic016 明确释放后，DynamicRL019 取得独占窗口并实际按以下三个独立进程顺序执行，结束后已释放；完整输出分别见 `control.log`、`recover.log`、`resume.log`：
+
+```sh
+python3 -B -m rl.recovery --control --model-dir models/Qwen2-0.5B --out reports/019-dynamic-rl/s19-2 --seed 7 --batches 4 --prompts 2 --held 32
+# control: 32 executed/generated/accepted/consumed, 3 AdamW, quality 0.09375 -> 0.09375
+
+python3 -B -m rl.recovery --recover --model-dir models/Qwen2-0.5B --out reports/019-dynamic-rl/s19-2 --seed 7 --batches 4 --prompts 2 --held 32
+# RECOVERY_STOPPED pid 75990 next_batch 2 ready_batches [2]
+
+python3 -B -m rl.recovery --resume --model-dir models/Qwen2-0.5B --out reports/019-dynamic-rl/s19-2 --seed 7 --batches 4 --prompts 2 --held 32
+# resume pid 76042: 48 executed, 40 published, 32 accepted/consumed, 8 expired, 8 unpublished, 8 replay duplicates
+
+python3 -B -m rl.recovery --check --out reports/019-dynamic-rl/s19-2
+# 019 recovery: TTL, retries, replay, process resume, samples, optimizer, and quality agree
+```

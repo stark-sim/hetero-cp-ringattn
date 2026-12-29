@@ -1,0 +1,5 @@
+python3 -B -m unittest -q rl.tests.test_resident
+python3 -B -m unittest -q rl.tests.test_task
+python3 -B -m rl.resident --check
+python3 -B -m rl.resident --check --out reports/018-quality/serial-seed7-20261229
+python3 -B -m rl.resident --check --out reports/018-quality/three-arm-seeds7-17-27-target025-20261229-v2
